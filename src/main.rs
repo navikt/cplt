@@ -8410,6 +8410,10 @@ fn assemble_sandbox(
     }
     agent::check_nested_writable_dirs(&agent_dirs, unsafe { libc::getuid() })
         .map_err(anyhow::Error::msg)?;
+    if active_agent == agent::Agent::Copilot {
+        agent::check_copilot_hooks_dir(home_dir, unsafe { libc::getuid() })
+            .map_err(anyhow::Error::msg)?;
+    }
     // Pre-create agent directories before entering sandbox.
     // Agents like OpenCode crash if their data/config dirs don't exist,
     // and the sandbox may block mkdir on parent paths.

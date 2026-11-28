@@ -4356,6 +4356,65 @@ int main(int argc, char **argv) {
         }
     }
 
+    /// #1282: a script in `~/.copilot/hooks` runs, but the dir cannot be
+    /// written, renamed aside or replaced from inside a session.
+    #[test]
+    fn real_profile_runs_copilot_hooks_from_a_pinned_write_denied_dir() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        // Exec is denied under the temp dirs by design: keep HOME out of them.
+        let temp_home = tempfile::Builder::new()
+            .prefix(".cplt-hooks-home-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+        let hooks = home.join(".copilot/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let script = hooks.join("h.sh");
+        fs::write(&script, "#!/bin/sh\necho HOOKRAN\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let agent_dirs = cplt::agent::Agent::Copilot.config_dirs(&home);
+        let mut opts = default_opts(&project, &home);
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+        let run = |cmd: String| run_sandboxed(&profile, &cmd).0;
+        let exec = run(format!("'{}'; echo EXIT:$?", script.display()));
+        let write = run(format!(
+            "echo x >> '{}' 2>&1; echo EXIT:$?",
+            script.display()
+        ));
+        let plant = run(format!(
+            "echo x > '{}/new.sh' 2>&1; echo EXIT:$?",
+            hooks.display()
+        ));
+        let aside = home.join(".copilot/hooks.old");
+        let rename = run(format!(
+            "mv '{}' '{}' 2>&1; echo EXIT:$?",
+            hooks.display(),
+            aside.display()
+        ));
+        let replace = run(format!(
+            "rm -rf '{}' 2>&1; mkdir '{}' 2>&1; echo EXIT:$?",
+            hooks.display(),
+            hooks.display()
+        ));
+        let home_aside = run(format!(
+            "mv '{}' '{}/c' 2>&1; echo EXIT:$?",
+            home.join(".copilot").display(),
+            home.display()
+        ));
+        fs::remove_file(&profile).ok();
+        assert!(exec.contains("HOOKRAN"), "{exec}");
+        assert!(!write.contains("EXIT:0"), "{write}");
+        assert!(
+            !plant.contains("EXIT:0") && !hooks.join("new.sh").exists(),
+            "{plant}"
+        );
+        assert!(!rename.contains("EXIT:0") && !aside.exists(), "{rename}");
+        assert!(script.exists(), "replace: {replace}");
+        assert!(!home_aside.contains("EXIT:0"), "{home_aside}");
+    }
+
     /// #1282: under a scratch HOME, Copilot inside macOS Seatbelt can write
     /// `~/.copilot/agents/x.md`, while writing a credential file fails.
     #[test]

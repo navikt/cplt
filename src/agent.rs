@@ -2437,6 +2437,27 @@ impl Agent {
                 // until the key has been out long enough to flip.
                 let root = home.join(".copilot");
                 let mut dirs = copilot_hook_script_grants(&root, home);
+                // #1282: hooks run from `hooks/` itself, read + exec, never
+                // write (it is a `host_persistence_denies` entry, and the exec
+                // grant adds its own write deny). An `allow.exec` there is
+                // refused because it overlaps the writable `~/.copilot`, so
+                // cplt grants it. Only a plain dir the user owns: launch
+                // refuses anything else ([`check_copilot_hooks_dir`]).
+                let hooks = root.join("hooks");
+                if check_copilot_hooks_dir(home, unsafe { libc::getuid() }).is_ok()
+                    && hooks.is_dir()
+                {
+                    dirs.push(AgentDir {
+                        is_file: false,
+                        path: hooks,
+                        write: false,
+                        map_exec: false,
+                        process_exec: true,
+                        write_files: vec![],
+                        create_dirs: vec![],
+                        via: vec![],
+                    });
+                }
                 dirs.insert(
                     0,
                     AgentDir {
@@ -3709,6 +3730,23 @@ pub fn check_nested_writable_dirs(dirs: &[AgentDir], uid: u32) -> Result<(), Str
     Ok(())
 }
 
+/// `~/.copilot/hooks` must be missing or a plain dir owned by `uid`. The
+/// agent can write `~/.copilot`; a symlink there would point the hooks grant
+/// and its write deny at another tree, since both backends resolve links.
+pub fn check_copilot_hooks_dir(home: &Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let hooks = home.join(".copilot/hooks");
+    match std::fs::symlink_metadata(&hooks) {
+        Ok(m) if !m.file_type().is_dir() || m.uid() != uid => Err(format!(
+            "cplt refuses to launch: {} must be a plain directory you own (found a \
+             symlink, a file or another owner's entry). Copilot hooks run from it, so cplt \
+             will not follow it. Remove it, or replace it with a real directory.",
+            hooks.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn canonicalize_agent_dirs(dirs: &mut [AgentDir]) {
     for dir in dirs {
         if let Ok(resolved) = std::fs::canonicalize(&dir.path) {
@@ -4708,6 +4746,33 @@ mod tests {
         });
         drop_script_grants_under(&mut dirs, &[]);
         assert!(dirs.iter().all(|d| d.path != plugin), "{dirs:?}");
+    }
+
+    /// #1282: `~/.copilot/hooks` gets read + exec, no write, when it is a
+    /// plain owned dir; a symlink there refuses launch and gets no grant.
+    #[test]
+    #[cfg(unix)]
+    fn copilot_hooks_dir_is_granted_exec_only_when_plain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let hooks = home.join(".copilot/hooks");
+        let find = || {
+            Agent::Copilot
+                .config_dirs(&home)
+                .into_iter()
+                .find(|d| d.path == hooks)
+        };
+        assert!(find().is_none(), "missing: no grant");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let d = find().expect("plain dir is granted");
+        assert!(d.process_exec && !d.write);
+        let uid = unsafe { libc::getuid() };
+        assert!(check_copilot_hooks_dir(&home, uid).is_ok());
+        assert!(check_copilot_hooks_dir(&home, uid + 1).is_err());
+        std::fs::remove_dir(&hooks).unwrap();
+        std::os::unix::fs::symlink(&home, &hooks).unwrap();
+        assert!(check_copilot_hooks_dir(&home, uid).is_err());
+        assert!(find().is_none(), "symlink: no grant");
     }
 
     /// #1282: a symlinked, non-dir or foreign `agents/` refuses launch.
