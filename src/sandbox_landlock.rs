@@ -3484,7 +3484,7 @@ mod tests {
     /// policy, keeps the v2 GitHub MCP config dir usable despite cplt's own
     /// `auth.json` file rule there. A user file grant inside still refuses.
     #[test]
-    fn opencode_config_dir_check_exempts_only_cplts_own_auth_json() {
+    fn opencode_config_dir_check_exempts_only_cplts_own_plain_files() {
         let tmp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
         let t = std::fs::canonicalize(tmp.path()).unwrap();
         let (home, project) = (t.join("home"), t.join("proj"));
@@ -3501,22 +3501,10 @@ mod tests {
             ("OPENCODE_CONFIG_DIR", None),
         ];
         temp_env::with_vars(vars, || {
-            let full = crate::agent::Agent::OpenCode.config_dirs(&home);
-            // #1282: the default layout writes `opencode.json`, which the
-            // check must count: an entry the agent wrote must not switch on
-            // the proxy.
-            let mut config = test_config(&project, &home);
-            config.agent = crate::agent::Agent::OpenCode;
-            config.agent_dirs = &full;
-            assert_eq!(
-                crate::opencode_v2::config_dir_writable(&generate_policy(&config), &home, &oc),
-                Some(oc.join("opencode.json"))
-            );
-            // The rest: cplt's own non-config rules (`auth.json`) are exempt.
-            let mut dirs = full.clone();
-            for d in &mut dirs {
-                d.write_files.retain(|f| !f.starts_with("opencode.json"));
-            }
+            // #1282: cplt's own `opencode.json` rule is exempt while it is a
+            // plain file (the proxy it can switch on is fixed and read-only);
+            // a link planted there could redirect the read, so it counts.
+            let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
             let mut config = test_config(&project, &home);
             config.agent = crate::agent::Agent::OpenCode;
             config.agent_dirs = &dirs;
@@ -3568,8 +3556,14 @@ mod tests {
             assert_eq!(check(), Some(auth.clone()), "fifo");
             std::fs::remove_file(&auth).unwrap();
             std::fs::write(&auth, "{}").unwrap();
+            let oj = oc.join("opencode.json");
+            std::fs::remove_file(&oj).unwrap();
+            std::os::unix::fs::symlink(oc.join("elsewhere.json"), &oj).unwrap();
+            assert_eq!(check(), Some(oj.clone()), "linked opencode.json");
+            std::fs::remove_file(&oj).unwrap();
+            std::fs::write(&oj, "{}").unwrap();
 
-            let extra = [oc.join("opencode.json")];
+            let extra = [oc.join("plugins")];
             let mut config = test_config(&project, &home);
             config.agent = crate::agent::Agent::OpenCode;
             config.agent_dirs = &dirs;
@@ -3577,7 +3571,7 @@ mod tests {
             let policy = generate_policy(&config);
             assert_eq!(
                 crate::opencode_v2::config_dir_writable(&policy, &home, &oc),
-                Some(oc.join("opencode.json"))
+                Some(oc.join("plugins"))
             );
         });
     }
