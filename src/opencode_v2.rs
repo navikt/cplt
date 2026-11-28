@@ -547,24 +547,38 @@ pub fn github_mcp(
     }
     let host_var = |v: &str| reaches(v).then(|| std::env::var_os(v)).flatten();
     let dirs = user_config_dirs(home);
+    // The host's own OPENCODE_CONFIG never reaches v2: the session sets its
+    // own, naming the global file already read from `dirs` (#806).
+    let existing = host_var(VAR).and_then(|v| v.into_string().ok());
+    let names = crate::github_mcp::configured_servers(&dirs, None, existing.as_deref());
+    if names.is_empty() {
+        return false;
+    }
+    // Checked once an entry exists, so other launches stay quiet.
     // #1057: a config the agent can write, or redirect through a writable
     // parent or symlink, would let it switch on the token-holding proxy.
     // `writable` is `check::writable_on_or_under`, so a file grant inside the
     // dir counts too.
     if let Some((dir, tree)) = dirs.iter().find_map(|d| writable(d).map(|t| (d, t))) {
+        if tree.parent() == Some(dir.as_path())
+            && tree
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("opencode.json"))
+        {
+            // #1282: cplt's own grant; the user cannot drop it.
+            crate::ui::warn(&format!(
+                "GitHub MCP in OpenCode left as configured: the agent can edit {}, so an \
+                 entry there cannot switch on cplt's token-holding proxy.",
+                tree.display()
+            ));
+            return false;
+        }
         crate::ui::warn(&format!(
             "GitHub MCP in OpenCode left as configured: the OpenCode config dir {} is writable \
              in the sandbox (grant: {}). Move it out of that grant, or drop the grant.",
             dir.display(),
             tree.display()
         ));
-        return false;
-    }
-    // The host's own OPENCODE_CONFIG never reaches v2: the session sets its
-    // own, naming the global file already read from `dirs` (#806).
-    let existing = host_var(VAR).and_then(|v| v.into_string().ok());
-    let names = crate::github_mcp::configured_servers(&dirs, None, existing.as_deref());
-    if names.is_empty() {
         return false;
     }
     let Some(port) = proxy_port else {
@@ -602,9 +616,11 @@ pub fn github_mcp(
 /// The writable test for the OpenCode config dir `dir` in
 /// [`github_mcp`]: [`crate::check::writable_on_or_under`], except the exact
 /// file-level and agent-subdir write rules cplt's own OpenCode agent dirs put
-/// inside `dir` (legacy `auth.json`, `opencode.json(c)`, `cli.json`, `agent/`,
-/// `agents/`; #1057, #1282). Read from `Agent::config_dirs`, so the exemption
-/// cannot drift from the grant.
+/// inside `dir` that [`crate::github_mcp::configured_servers`] never reads
+/// (legacy `auth.json`, `cli.json`, `agent/`, `agents/`; #1057, #1282). The
+/// agent-writable `opencode.json(c)` is not exempt: an entry the agent wrote
+/// there must not switch on the token-holding proxy. Read from
+/// `Agent::config_dirs`, so the exemption cannot drift from the grant.
 pub fn config_dir_writable(
     policy: &crate::sandbox::LandlockPolicy,
     home: &Path,
@@ -613,7 +629,12 @@ pub fn config_dir_writable(
     let mut own = Vec::new();
     for d in crate::agent::Agent::OpenCode.config_dirs(home) {
         if d.path == dir {
-            own.extend(d.write_files.iter().map(|f| d.path.join(f)));
+            own.extend(
+                d.write_files
+                    .iter()
+                    .filter(|f| !f.starts_with("opencode.json"))
+                    .map(|f| d.path.join(f)),
+            );
         } else if d.write && d.path.starts_with(dir) {
             own.push(d.path);
         }

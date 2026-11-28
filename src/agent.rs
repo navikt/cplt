@@ -599,10 +599,12 @@ fn claude_hook_script_grants(root: &Path, home: &Path, writable: &[PathBuf]) -> 
 
 /// Copilot CLI's equivalent of [`claude_hook_script_grants`] (#704): the
 /// scripts named by user-level hooks (`hooks.<event>[]` with `bash`,
-/// `command`, or `exec` + `args`) in `<root>/settings.json` and
-/// `<root>/hooks/*.json`, and by `mcpServers.<n>.command` + `args` in
-/// `<root>/mcp-config.json`. All three are `host_persistence_denies`
-/// entries, so the agent cannot plant a path in them. A symlinked file or
+/// `command`, or `exec` + `args`) in `<root>/hooks/*.json`, and by
+/// `mcpServers.<n>.command` + `args` in `<root>/mcp-config.json`. Both are
+/// `host_persistence_denies` entries, so the agent cannot plant a path in
+/// them. `<root>/settings.json` is agent-writable (#1282), so hooks named
+/// there earn no grant: the agent could name any file for the next launch.
+/// A launch warns once when it holds hooks ([`warn_copilot_settings_hooks`]). A symlinked file or
 /// `hooks/` dir is not read: Seatbelt matches the resolved path, so the deny
 /// would not cover the target. Project-level config is never read. Same
 /// grant shape and skips as the Claude version; macOS only for the same
@@ -612,7 +614,8 @@ fn copilot_hook_script_grants(root: &Path, home: &Path) -> Vec<AgentDir> {
         return vec![];
     }
     let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
-    let mut files = vec![root.join("settings.json"), root.join("mcp-config.json")];
+    warn_copilot_settings_hooks(&root.join("settings.json"));
+    let mut files = vec![root.join("mcp-config.json")];
     if plain(&root.join("hooks"))
         && let Ok(rd) = std::fs::read_dir(root.join("hooks"))
     {
@@ -673,14 +676,70 @@ fn copilot_hook_script_grants(root: &Path, home: &Path) -> Vec<AgentDir> {
     script_grants(script_paths(commands, home), root, home, &[])
 }
 
+/// Whether the Copilot `settings.json` at `path` names any hook. Read as
+/// untrusted: the agent can write it.
+fn copilot_settings_has_hooks(path: &Path) -> bool {
+    read_small_regular_file(path)
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("hooks")?.as_object().map(|h| !h.is_empty()))
+        .unwrap_or(false)
+}
+
+/// No silent grants: hooks in agent-writable `settings.json` used to earn a
+/// read + exec grant. Say once per launch that they no longer do.
+fn warn_copilot_settings_hooks(path: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if copilot_settings_has_hooks(path) {
+        ONCE.call_once(|| {
+            crate::ui::warn(&format!(
+                "Hooks in {} get no extra sandbox grants: the agent can edit that file. \
+                 Move them to ~/.copilot/hooks/*.json, or grant the hook script's directory \
+                 with `allow.exec` (read + execute) in your cplt config.",
+                path.display()
+            ));
+        });
+    }
+}
+
 /// Read + execute grants for OpenCode's `file://` plugins and local MCP
-/// server commands in the user config (`opencode.json`, `opencode.jsonc`,
-/// `config.json` in `config_dir`), as [`claude_hook_script_grants`] does for
-/// Claude hooks (#703). The config dir is granted read-only, so the agent
-/// cannot plant a path there. Project config is never read. macOS only, for
-/// the same reason as the Claude grant.
+/// server commands in the user config (`config.json` in `config_dir`), as
+/// [`claude_hook_script_grants`] does for Claude hooks (#703). The config dir
+/// is granted read-only, so the agent cannot plant a path there. Project
+/// config is never read. macOS only, for the same reason as the Claude grant.
+///
+/// `opencode.json(c)` are agent-writable (#1282, [`OPENCODE_WRITABLE_CONFIG`]),
+/// so entries there earn no grant: the agent could name any file for the next
+/// launch. A launch warns once when they name a local plugin or MCP command.
 fn opencode_script_grants(config_dir: &Path, home: &Path, writable: &[PathBuf]) -> Vec<AgentDir> {
-    opencode_config_grants(config_dir, true, home, writable)
+    if cfg!(target_os = "macos") {
+        warn_opencode_writable_config(config_dir, home);
+    }
+    opencode_config_grants(config_dir, &["config.json"], true, home, writable)
+}
+
+/// The user-level OpenCode config files the sandbox may write (#1282).
+const OPENCODE_WRITABLE_CONFIG: [&str; 2] = ["opencode.json", "opencode.jsonc"];
+
+/// No silent grants: say once that plugins and MCP commands named in an
+/// agent-writable `opencode.json(c)` get no extra grants.
+fn warn_opencode_writable_config(config_dir: &Path, home: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let named = OPENCODE_WRITABLE_CONFIG.iter().any(|f| {
+        read_small_regular_file(&config_dir.join(f)).is_some_and(|t| {
+            !opencode_script_paths(&t, home).is_empty()
+                || !opencode_v2_plugin_dirs(&t, config_dir).is_empty()
+        })
+    });
+    if named {
+        ONCE.call_once(|| {
+            crate::ui::warn(&format!(
+                "Local plugins and MCP commands in {}/opencode.json get no extra sandbox \
+                 grants: the agent can edit that file. Grant their directory with \
+                 `allow.exec` (read + execute) in your cplt config.",
+                config_dir.display()
+            ));
+        });
+    }
 }
 
 /// [`opencode_script_grants`] for a config dir that is the provenance of the
@@ -688,6 +747,7 @@ fn opencode_script_grants(config_dir: &Path, home: &Path, writable: &[PathBuf]) 
 /// then granted like any other.
 fn opencode_config_grants(
     config_dir: &Path,
+    files: &[&str],
     readable: bool,
     home: &Path,
     writable: &[PathBuf],
@@ -695,7 +755,6 @@ fn opencode_config_grants(
     if !cfg!(target_os = "macos") {
         return vec![];
     }
-    const FILES: [&str; 3] = ["opencode.json", "opencode.jsonc", "config.json"];
     // The config files are trusted only because nothing on their path is
     // agent-writable. Record every location they resolve through: the
     // configured dir, each symlink hop, the resolved dir, and for each file
@@ -713,7 +772,7 @@ fn opencode_config_grants(
     let mut locs: Vec<PathBuf> = resolved(config_dir).collect();
     let mut paths = vec![];
     let mut dirs = vec![];
-    for f in FILES.iter().map(|f| config_dir.join(f)) {
+    for f in files.iter().map(|f| config_dir.join(f)) {
         if let Some(t) = read_small_regular_file(&f) {
             locs.extend(resolved(&f));
             paths.extend(opencode_script_paths(&t, home));
@@ -776,7 +835,13 @@ fn opencode_extra_config_grants(
             );
         }
         if dir.is_dir() {
-            out.extend(opencode_config_grants(&dir, dir == system, home, writable));
+            out.extend(opencode_config_grants(
+                &dir,
+                &["opencode.json", "opencode.jsonc", "config.json"],
+                dir == system,
+                home,
+                writable,
+            ));
         }
     }
     let keychains = home.join("Library/Keychains");
@@ -1949,8 +2014,10 @@ impl Agent {
             // a real path is inert (same as ~/.claude.json/statusline.sh).
             Agent::Antigravity => &["hooks.json", "mcp_config.json", "bin"],
             // Copilot: `settings.json` carries `hooks.<event>[]` entries with
-            // `bash` / `command` / `exec`+`args` that fire at lifecycle points,
-            // and `hooks/*.json` is the same schema in its own directory.
+            // `bash` / `command` / `exec`+`args` that fire at lifecycle points;
+            // it is writable by owner decision (#1282), so its hooks earn no
+            // grant (`copilot_hook_script_grants`). `hooks/*.json` is the same
+            // schema in its own directory and stays denied.
             // `mcp-config.json` (`mcpServers.<n>.command`) and
             // `lsp-config.json` (`lspServers.<n>.command`) both spawn host
             // processes — LSP servers start automatically once the working
@@ -2035,7 +2102,10 @@ impl Agent {
             // new configs (opt-out via `sandbox.allow_copilot_host_persistence`,
             // [`COPILOT_PERSISTENCE_OPT_OUT`]); `hooks/`, `mcp-config.json`,
             // `lsp-config.json`, `extensions/`, `installed-plugins/`, `pkg/`,
-            // and `skills/` stay denied.
+            // and `skills/` stay denied. nav-pilot's `.nav-pilot-state.json`
+            // and `nav-pilot-session/` (its per-launch `--plugin-dir`) are
+            // written by nav-pilot outside the sandbox and trusted by it, so
+            // the agent must not write them either.
             Agent::Copilot => &[
                 "permissions-config.json",
                 "hooks",
@@ -2045,6 +2115,8 @@ impl Agent {
                 "installed-plugins",
                 "pkg",
                 "skills",
+                ".nav-pilot-state.json",
+                "nav-pilot-session",
             ],
             // goose needs no entries: its ONLY auto-execution vector is
             // config.yaml's `extensions:` list, and its config dir is granted
@@ -2456,7 +2528,7 @@ impl Agent {
                     }
                     files
                 };
-                let mut writable_roots = vec![
+                let writable_roots = vec![
                     data_dir.clone(),
                     state_dir.clone(),
                     cache_dir.clone(),
@@ -2464,24 +2536,17 @@ impl Agent {
                     config_dir.join("agents"),
                 ];
                 let custom = opencode_custom_config_dir().filter(|p| *p != config_dir);
-                if let Some(ref custom_dir) = custom {
-                    writable_roots.push(custom_dir.join("agent"));
-                    writable_roots.push(custom_dir.join("agents"));
-                }
                 let mut scripts = opencode_script_grants(&config_dir, home, &writable_roots);
                 // v2 replaces the config dir with `OPENCODE_CONFIG_DIR` and its
                 // overlay links into it; v1 never receives the variable (not in
                 // the env allowlist), so for v1 this grant is unused. Granted
-                // like the default dir, read-only with config files and agent
-                // subdirs writable (#718, #1282), its scripts under the same
-                // provenance rules.
+                // read-only with no writable file or subdir (#718): it may be
+                // nav-pilot's staged payload under `~/.nav-pilot`, which
+                // nav-pilot verifies byte for byte and must never be written
+                // (#1282 keeps its write holes to the default dir). Its
+                // scripts follow the same provenance rules.
                 if let Some(custom) = custom {
                     scripts.extend(opencode_script_grants(&custom, home, &writable_roots));
-                    let custom_write_files = opencode_write_files(&custom, false);
-                    let custom_agent = writable(custom.join("agent"));
-                    let custom_agents = writable(custom.join("agents"));
-                    scripts.insert(0, custom_agents);
-                    scripts.insert(0, custom_agent);
                     scripts.insert(
                         0,
                         AgentDir {
@@ -2490,7 +2555,7 @@ impl Agent {
                             write: false,
                             map_exec: false,
                             process_exec: false,
-                            write_files: custom_write_files,
+                            write_files: vec![],
                             create_dirs: vec![],
                             via: vec![],
                         },
@@ -3479,6 +3544,7 @@ pub const COPILOT_PERSISTENCE_OPT_OUT: &[&str] = &["permissions-config.json"];
 /// empty read-only mount on Linux when it is missing. A name is not enough to
 /// tell: fish's `conf.d` is a directory.
 pub const HOST_PERSISTENCE_FILES: &[&str] = &[
+    ".nav-pilot-state.json",
     "config.fish",
     "cordis.patch.yml",
     "hooks.json",
@@ -3575,8 +3641,17 @@ pub fn drop_opencode_v2_state_dir(dirs: &mut Vec<AgentDir>, home: &Path) {
 pub fn drop_script_grants_under(dirs: &mut Vec<AgentDir>, writable: &[PathBuf]) {
     let mut roots: Vec<PathBuf> = writable
         .iter()
-        .chain(dirs.iter().filter(|d| d.write).map(|d| &d.path))
-        .flat_map(|p| [p.clone(), std::fs::canonicalize(p).unwrap_or_default()])
+        .cloned()
+        .chain(dirs.iter().filter(|d| d.write).map(|d| d.path.clone()))
+        // A file the agent may write (`opencode.json`, #1282) is a root too.
+        .chain(
+            dirs.iter()
+                .flat_map(|d| d.write_files.iter().map(|f| d.path.join(f))),
+        )
+        .flat_map(|p| {
+            let real = std::fs::canonicalize(&p).unwrap_or_default();
+            [p, real]
+        })
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
     roots.dedup();
@@ -3603,6 +3678,35 @@ fn path_under(p: &Path, root: &Path) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     p.starts_with(root)
+}
+
+/// Refuse a writable agent dir nested in a read-only one (OpenCode's
+/// `agent/` and `agents/`, #1282) unless it is missing or a plain dir owned
+/// by `uid`. The agent can replace it during a session; a symlink there
+/// would make [`canonicalize_agent_dirs`] widen the next launch's write
+/// grant to wherever it points, such as the read-only parent.
+pub fn check_nested_writable_dirs(dirs: &[AgentDir], uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    for d in dirs.iter().filter(|d| d.write && !d.is_file) {
+        let nested = dirs
+            .iter()
+            .any(|o| !o.write && o.path != d.path && d.path.starts_with(&o.path));
+        if !nested {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(&d.path) else {
+            continue;
+        };
+        if !m.file_type().is_dir() || m.uid() != uid {
+            return Err(format!(
+                "cplt refuses to launch: {} must be a plain directory you own (found a \
+                 symlink, a file or another owner's entry). The agent can write it, so \
+                 cplt will not follow it. Remove it, or replace it with a real directory.",
+                d.path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn canonicalize_agent_dirs(dirs: &mut [AgentDir]) {
@@ -4142,7 +4246,7 @@ mod tests {
         main(&dotdot, "../secret.sh");
         std::os::unix::fs::symlink(&secret, link.join("index.js")).unwrap();
         std::fs::write(
-            cfg.join("opencode.json"),
+            cfg.join("config.json"),
             r#"{"plugin":["file://~/abs","file://~/dotdot","file://~/link"]}"#,
         )
         .unwrap();
@@ -4239,10 +4343,12 @@ mod tests {
 
         let got = copilot_hook_script_grants(&root, &home);
         let paths: Vec<_> = got.iter().map(|d| d.path.clone()).collect();
-        for want in [&bash, &exec, &setting, &server] {
+        for want in [&bash, &exec, &server] {
             assert!(paths.contains(want), "{want:?} missing: {paths:?}");
         }
-        for not in [&log, &linked, &project, &key, &inside] {
+        // #1282: settings.json is agent-writable, so its hooks earn nothing.
+        assert!(copilot_settings_has_hooks(&root.join("settings.json")));
+        for not in [&log, &linked, &project, &key, &inside, &setting] {
             assert!(!paths.contains(not), "{not:?} granted: {paths:?}");
         }
         assert!(got.iter().all(|d| !d.write && d.process_exec));
@@ -4296,7 +4402,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            cfg.join("opencode.jsonc"),
+            cfg.join("config.json"),
             format!(
                 r#"{{
   // user config
@@ -4318,7 +4424,7 @@ mod tests {
         .unwrap();
         let got = opencode_script_grants(&cfg, &home, &[data]);
         assert!(
-            ["opencode.json", "config.json"]
+            ["opencode.json", "opencode.jsonc"]
                 .iter()
                 .all(|n| !cfg.join(n).exists() && got.iter().all(|d| d.path != cfg.join(n))),
             "missing config files are neither granted nor created"
@@ -4375,7 +4481,7 @@ mod tests {
         f(home.join("index.js"));
         let mcp = f(ext.join("mcp.sh"));
         std::fs::write(
-            cfg.join("opencode.json"),
+            cfg.join("config.json"),
             format!(
                 r#"{{"plugins": ["npm-pkg", "-gone", "file://{srv}", {{"package": "{idx}", "options": {{}}}}, "./rel", "./link", "{pkg}", "{file}", "{w}", "file://{home}", "file://rel"],
   "mcp": {{"timeout": {{"startup": 1}}, "servers": {{
@@ -4558,16 +4664,87 @@ mod tests {
         let cfg2 = home.join(".config/oc2");
         std::fs::create_dir_all(&cfg2).unwrap();
         std::fs::write(proj.join("oc.json"), &conf).unwrap();
-        std::os::unix::fs::symlink(proj.join("oc.json"), cfg2.join("opencode.json")).unwrap();
+        std::os::unix::fs::symlink(proj.join("oc.json"), cfg2.join("config.json")).unwrap();
         assert!(grants(&cfg2).is_empty());
         // 3. Dotfiles symlink outside every writable tree is still trusted.
         let cfg3 = home.join(".config/oc3");
         std::fs::create_dir_all(&cfg3).unwrap();
         std::fs::write(dots.join("oc.json"), &conf).unwrap();
-        std::os::unix::fs::symlink(dots.join("oc.json"), cfg3.join("opencode.json")).unwrap();
+        std::os::unix::fs::symlink(dots.join("oc.json"), cfg3.join("config.json")).unwrap();
         let g = grants(&cfg3);
         assert_eq!(g.len(), 1, "{g:?}");
         assert_eq!(g[0].path, plugin);
+    }
+
+    /// #1282: `opencode.json(c)` is agent-writable, so nothing named there
+    /// is granted, and a grant whose provenance runs through a file in an
+    /// agent dir's `write_files` is dropped.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn opencode_writable_config_earns_no_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let cfg = home.join(".config/opencode");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let plugin = home.join("p.js");
+        std::fs::write(&plugin, "x").unwrap();
+        let conf = format!(r#"{{"plugin":["file://{}"]}}"#, plugin.display());
+        for f in OPENCODE_WRITABLE_CONFIG {
+            std::fs::write(cfg.join(f), &conf).unwrap();
+        }
+        assert!(opencode_script_grants(&cfg, &home, &[]).is_empty());
+        // Provenance through a writable file drops the grant.
+        let mut dirs = opencode_config_grants(&cfg, &["opencode.json"], true, &home, &[]);
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        dirs.push(AgentDir {
+            is_file: false,
+            path: cfg.clone(),
+            write: false,
+            map_exec: false,
+            process_exec: false,
+            write_files: vec!["opencode.json"],
+            create_dirs: vec![],
+            via: vec![],
+        });
+        drop_script_grants_under(&mut dirs, &[]);
+        assert!(dirs.iter().all(|d| d.path != plugin), "{dirs:?}");
+    }
+
+    /// #1282: a symlinked, non-dir or foreign `agents/` refuses launch.
+    #[test]
+    #[cfg(unix)]
+    fn nested_writable_dir_must_be_a_plain_owned_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = |path: PathBuf, write: bool| AgentDir {
+            is_file: false,
+            path,
+            write,
+            map_exec: false,
+            process_exec: false,
+            write_files: vec![],
+            create_dirs: vec![],
+            via: vec![],
+        };
+        let agents = cfg.join("agents");
+        let dirs = [dir(cfg.clone(), false), dir(agents.clone(), true)];
+        let uid = unsafe { libc::getuid() };
+        assert!(
+            check_nested_writable_dirs(&dirs, uid).is_ok(),
+            "missing is fine"
+        );
+        std::fs::create_dir(&agents).unwrap();
+        assert!(check_nested_writable_dirs(&dirs, uid).is_ok());
+        assert!(
+            check_nested_writable_dirs(&dirs, uid + 1).is_err(),
+            "other owner"
+        );
+        std::fs::remove_dir(&agents).unwrap();
+        std::os::unix::fs::symlink(&cfg, &agents).unwrap();
+        assert!(check_nested_writable_dirs(&dirs, uid).is_err(), "symlink");
+        std::fs::remove_file(&agents).unwrap();
+        std::fs::write(&agents, "").unwrap();
+        assert!(check_nested_writable_dirs(&dirs, uid).is_err(), "file");
     }
 
     #[test]
@@ -5080,6 +5257,7 @@ mod tests {
             "git",
             "hooks",
             "installed-plugins",
+            "nav-pilot-session",
             "npm",
             "pkg",
             "plugins",
@@ -5141,7 +5319,9 @@ mod tests {
                 "extensions",
                 "installed-plugins",
                 "pkg",
-                "skills"
+                "skills",
+                ".nav-pilot-state.json",
+                "nav-pilot-session"
             ],
         );
         assert!(

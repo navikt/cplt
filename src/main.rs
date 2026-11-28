@@ -8408,6 +8408,8 @@ fn assemble_sandbox(
             bad.display(),
         );
     }
+    agent::check_nested_writable_dirs(&agent_dirs, unsafe { libc::getuid() })
+        .map_err(anyhow::Error::msg)?;
     // Pre-create agent directories before entering sandbox.
     // Agents like OpenCode crash if their data/config dirs don't exist,
     // and the sandbox may block mkdir on parent paths.

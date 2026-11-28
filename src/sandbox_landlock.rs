@@ -3501,7 +3501,22 @@ mod tests {
             ("OPENCODE_CONFIG_DIR", None),
         ];
         temp_env::with_vars(vars, || {
-            let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
+            let full = crate::agent::Agent::OpenCode.config_dirs(&home);
+            // #1282: the default layout writes `opencode.json`, which the
+            // check must count: an entry the agent wrote must not switch on
+            // the proxy.
+            let mut config = test_config(&project, &home);
+            config.agent = crate::agent::Agent::OpenCode;
+            config.agent_dirs = &full;
+            assert_eq!(
+                crate::opencode_v2::config_dir_writable(&generate_policy(&config), &home, &oc),
+                Some(oc.join("opencode.json"))
+            );
+            // The rest: cplt's own non-config rules (`auth.json`) are exempt.
+            let mut dirs = full.clone();
+            for d in &mut dirs {
+                d.write_files.retain(|f| !f.starts_with("opencode.json"));
+            }
             let mut config = test_config(&project, &home);
             config.agent = crate::agent::Agent::OpenCode;
             config.agent_dirs = &dirs;
@@ -3554,7 +3569,7 @@ mod tests {
             std::fs::remove_file(&auth).unwrap();
             std::fs::write(&auth, "{}").unwrap();
 
-            let extra = [oc.join("plugins")];
+            let extra = [oc.join("opencode.json")];
             let mut config = test_config(&project, &home);
             config.agent = crate::agent::Agent::OpenCode;
             config.agent_dirs = &dirs;
@@ -3562,7 +3577,7 @@ mod tests {
             let policy = generate_policy(&config);
             assert_eq!(
                 crate::opencode_v2::config_dir_writable(&policy, &home, &oc),
-                Some(oc.join("plugins"))
+                Some(oc.join("opencode.json"))
             );
         });
     }

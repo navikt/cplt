@@ -7959,7 +7959,9 @@ mod tests {
 
                 // Symlinked cli.json: refused (not a regular file).
                 std::fs::remove_file(oc.join("cli.json")).unwrap();
-                std::os::unix::fs::symlink(home.join(".netrc"), oc.join("cli.json")).unwrap();
+                // The target exists, so `metadata` (follows) would see a file.
+                std::fs::write(oc.join("opencode.json"), "{}").unwrap();
+                std::os::unix::fs::symlink(oc.join("opencode.json"), oc.join("cli.json")).unwrap();
                 let dirs = Agent::OpenCode.config_dirs(&home);
                 opts.agent_dirs = &dirs;
                 let p_link = generate_profile(&opts, &[]);
