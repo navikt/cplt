@@ -15228,7 +15228,8 @@ mod agent_stubs {
             agent: "copilot",
             bin: "copilot",
             writable: &[".copilot", ".copilot/session-state"],
-            read_only: &[".copilot/settings.json", ".copilot/mcp-config.json"],
+            // settings.json is writable since #1282.
+            read_only: &[".copilot/mcp-config.json", ".copilot/.nav-pilot-state.json"],
             extra_args: "--no-auto-update ",
         });
     }
