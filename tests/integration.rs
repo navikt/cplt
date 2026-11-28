@@ -4308,8 +4308,8 @@ int main(int argc, char **argv) {
             "a new file must not be plantable in a skill directory: {plant_output}"
         );
         assert!(
-            !agent_output.contains("EXIT:0"),
-            "a custom agent's mcp-servers command runs on the host: {agent_output}"
+            agent_output.contains("EXIT:0"),
+            "Copilot custom agents/ is writable by default (#1282): {agent_output}"
         );
         assert!(
             tmp_written,
@@ -4322,6 +4322,64 @@ int main(int argc, char **argv) {
         assert!(
             kept_success && kept_output.contains("EXIT:0"),
             "the opt-in keeps agents/ writable: {kept_output}"
+        );
+    }
+
+    /// #1282: under a scratch HOME, Copilot inside macOS Seatbelt can write
+    /// `~/.copilot/agents/x.md`, while writing a credential file fails.
+    #[test]
+    fn real_profile_allows_copilot_agents_write_and_blocks_credentials() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+
+        let agents = home.join(".copilot/agents");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&ssh).unwrap();
+        let cred = ssh.join("id_ed25519");
+        fs::write(&cred, "ORIGINAL_KEY\n").unwrap();
+
+        let agent_dirs = cplt::agent::Agent::Copilot.config_dirs(&home);
+        let mut opts = default_opts(&project, &home);
+        opts.agent = cplt::agent::Agent::Copilot;
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+
+        let agent_file = agents.join("x.md");
+        let write_agent = format!(
+            "printf 'custom agent\\n' > '{}' 2>&1; echo EXIT:$?",
+            agent_file.display()
+        );
+        let (agent_out, _) = run_sandboxed(&profile, &write_agent);
+
+        let write_cred = format!(
+            "printf 'pwned\\n' > '{}' 2>&1; echo EXIT:$?",
+            cred.display()
+        );
+        let (cred_out, _) = run_sandboxed(&profile, &write_cred);
+
+        fs::remove_file(&profile).ok();
+
+        assert!(
+            agent_out.contains("EXIT:0"),
+            "writing ~/.copilot/agents/x.md must succeed: {agent_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&agent_file).unwrap(),
+            "custom agent\n",
+            "written agent file content must persist"
+        );
+        assert!(
+            !cred_out.contains("EXIT:0")
+                && (cred_out.contains("Operation not permitted") || cred_out.contains("EXIT:1")),
+            "writing a credential file must be denied: {cred_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&cred).unwrap(),
+            "ORIGINAL_KEY\n",
+            "credential file must remain untouched"
         );
     }
 

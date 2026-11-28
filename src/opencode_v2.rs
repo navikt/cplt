@@ -601,25 +601,23 @@ pub fn github_mcp(
 
 /// The writable test for the OpenCode config dir `dir` in
 /// [`github_mcp`]: [`crate::check::writable_on_or_under`], except the exact
-/// file-level write rules cplt's own OpenCode agent dirs put inside `dir`
-/// (legacy `auth.json`, #1057 review). Read from `Agent::config_dirs`, so the
-/// exemption cannot drift from the grant.
+/// file-level and agent-subdir write rules cplt's own OpenCode agent dirs put
+/// inside `dir` (legacy `auth.json`, `opencode.json(c)`, `cli.json`, `agent/`,
+/// `agents/`; #1057, #1282). Read from `Agent::config_dirs`, so the exemption
+/// cannot drift from the grant.
 pub fn config_dir_writable(
     policy: &crate::sandbox::LandlockPolicy,
     home: &Path,
     dir: &Path,
 ) -> Option<PathBuf> {
-    let own: Vec<PathBuf> = crate::agent::Agent::OpenCode
-        .config_dirs(home)
-        .into_iter()
-        .filter(|d| d.path == dir)
-        .flat_map(|d| {
-            d.write_files
-                .iter()
-                .map(|f| d.path.join(f))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut own = Vec::new();
+    for d in crate::agent::Agent::OpenCode.config_dirs(home) {
+        if d.path == dir {
+            own.extend(d.write_files.iter().map(|f| d.path.join(f)));
+        } else if d.write && d.path.starts_with(dir) {
+            own.push(d.path);
+        }
+    }
     crate::check::writable_on_or_under_except(policy, home, dir, &own)
 }
 

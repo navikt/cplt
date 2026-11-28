@@ -2029,10 +2029,15 @@ impl Agent {
             // (an unset key in an existing config). `config.json` stays
             // writable: it holds `firstLaunchAt`, UI flags and login state, so
             // the launch compares `trustedFolders` before and after instead.
+            // #1282 (owner decision): Copilot's own settings (`config.json`,
+            // `settings*`) and custom agent definitions (`agents/`) are
+            // writable by default. `permissions-config.json` stays denied for
+            // new configs (opt-out via `sandbox.allow_copilot_host_persistence`,
+            // [`COPILOT_PERSISTENCE_OPT_OUT`]); `hooks/`, `mcp-config.json`,
+            // `lsp-config.json`, `extensions/`, `installed-plugins/`, `pkg/`,
+            // and `skills/` stay denied.
             Agent::Copilot => &[
-                "agents",
                 "permissions-config.json",
-                "settings.json",
                 "hooks",
                 "mcp-config.json",
                 "lsp-config.json",
@@ -2423,15 +2428,60 @@ impl Agent {
                     .ok()
                     .map_or_else(|| home.join(".cache"), PathBuf::from);
                 let cache_dir = cache_base.join("opencode");
-                let writable = [data_dir.clone(), state_dir.clone(), cache_dir.clone()];
-                let mut scripts = opencode_script_grants(&config_dir, home, &writable);
+                let writable = |path: PathBuf| AgentDir {
+                    is_file: false,
+                    path,
+                    write: true,
+                    map_exec: false,
+                    process_exec: false,
+                    write_files: vec![],
+                    create_dirs: vec![],
+                    via: vec![],
+                };
+                let opencode_write_files = |dir: &Path, include_legacy_auth: bool| {
+                    let mut files = Vec::with_capacity(4);
+                    if include_legacy_auth {
+                        // Legacy auth.json (newer versions use account.json in data dir)
+                        files.push("auth.json");
+                    }
+                    // #1282: OpenCode's own config files are writable by default;
+                    // the config dir itself stays read-only so hooks, plugins,
+                    // commands/scripts, skills, and MCP server defs stay protected.
+                    files.push("opencode.json");
+                    files.push("opencode.jsonc");
+                    if std::fs::symlink_metadata(dir.join("cli.json"))
+                        .is_ok_and(|m| m.file_type().is_file())
+                    {
+                        files.push("cli.json");
+                    }
+                    files
+                };
+                let mut writable_roots = vec![
+                    data_dir.clone(),
+                    state_dir.clone(),
+                    cache_dir.clone(),
+                    config_dir.join("agent"),
+                    config_dir.join("agents"),
+                ];
+                let custom = opencode_custom_config_dir().filter(|p| *p != config_dir);
+                if let Some(ref custom_dir) = custom {
+                    writable_roots.push(custom_dir.join("agent"));
+                    writable_roots.push(custom_dir.join("agents"));
+                }
+                let mut scripts = opencode_script_grants(&config_dir, home, &writable_roots);
                 // v2 replaces the config dir with `OPENCODE_CONFIG_DIR` and its
                 // overlay links into it; v1 never receives the variable (not in
                 // the env allowlist), so for v1 this grant is unused. Granted
-                // like the default dir, read-only, its scripts under the same
-                // provenance rules (#718).
-                if let Some(custom) = opencode_custom_config_dir().filter(|p| *p != config_dir) {
-                    scripts.extend(opencode_script_grants(&custom, home, &writable));
+                // like the default dir, read-only with config files and agent
+                // subdirs writable (#718, #1282), its scripts under the same
+                // provenance rules.
+                if let Some(custom) = custom {
+                    scripts.extend(opencode_script_grants(&custom, home, &writable_roots));
+                    let custom_write_files = opencode_write_files(&custom, false);
+                    let custom_agent = writable(custom.join("agent"));
+                    let custom_agents = writable(custom.join("agents"));
+                    scripts.insert(0, custom_agents);
+                    scripts.insert(0, custom_agent);
                     scripts.insert(
                         0,
                         AgentDir {
@@ -2440,13 +2490,16 @@ impl Agent {
                             write: false,
                             map_exec: false,
                             process_exec: false,
-                            write_files: vec![],
+                            write_files: custom_write_files,
                             create_dirs: vec![],
                             via: vec![],
                         },
                     );
                 }
 
+                let config_write_files = opencode_write_files(&config_dir, true);
+                let config_agent = writable(config_dir.join("agent"));
+                let config_agents = writable(config_dir.join("agents"));
                 let mut dirs = vec![
                     AgentDir {
                         is_file: false,
@@ -2454,11 +2507,12 @@ impl Agent {
                         write: false,
                         map_exec: false,
                         process_exec: false,
-                        // Legacy auth.json (newer versions use account.json in data dir)
-                        write_files: vec!["auth.json"],
+                        write_files: config_write_files,
                         create_dirs: vec![],
                         via: vec![],
                     },
+                    config_agent,
+                    config_agents,
                     AgentDir {
                         is_file: false,
                         path: data_dir,
@@ -3417,8 +3471,8 @@ fn dsh_home(home: &Path) -> PathBuf {
 }
 
 /// The Copilot [`Agent::host_persistence_denies`] entries that
-/// `sandbox.allow_copilot_host_persistence` keeps writable (#906).
-pub const COPILOT_PERSISTENCE_OPT_OUT: &[&str] = &["agents", "permissions-config.json"];
+/// `sandbox.allow_copilot_host_persistence` keeps writable (#906, #1282).
+pub const COPILOT_PERSISTENCE_OPT_OUT: &[&str] = &["permissions-config.json"];
 
 /// The [`Agent::host_persistence_denies`] entries that are files. Every other
 /// entry is a directory, which `sandbox.mask_missing_deny_paths` masks with an
@@ -5080,9 +5134,7 @@ mod tests {
         assert_eq!(
             Agent::Copilot.host_persistence_denies(),
             [
-                "agents",
                 "permissions-config.json",
-                "settings.json",
                 "hooks",
                 "mcp-config.json",
                 "lsp-config.json",
@@ -5208,13 +5260,21 @@ mod tests {
             let dirs = Agent::OpenCode.config_dirs(home);
             assert_eq!(
                 dirs.len(),
-                5,
-                "should have config + data + state + cache + cache/bin"
+                7,
+                "should have config + config/agent + config/agents + data + state + cache + cache/bin"
             );
 
             let config_dir = dirs
                 .iter()
-                .find(|d| d.path.to_str().unwrap().contains("config"))
+                .find(|d| d.path == home.join(".config/opencode"))
+                .unwrap();
+            let config_agent = dirs
+                .iter()
+                .find(|d| d.path == home.join(".config/opencode/agent"))
+                .unwrap();
+            let config_agents = dirs
+                .iter()
+                .find(|d| d.path == home.join(".config/opencode/agents"))
                 .unwrap();
             let data_dir = dirs
                 .iter()
@@ -5239,13 +5299,16 @@ mod tests {
                 })
                 .unwrap();
 
-            // Config dir: read-only with only auth.json writable
+            // Config dir: read-only with auth.json, opencode.json, opencode.jsonc writable
             assert!(!config_dir.write, "config dir should be read-only");
             assert_eq!(
                 config_dir.write_files,
-                vec!["auth.json"],
-                "only auth.json should be writable in config dir"
+                vec!["auth.json", "opencode.json", "opencode.jsonc"],
+                "auth.json and opencode.json(c) should be writable in config dir"
             );
+            // Agent definition subdirs: writable, non-executable
+            assert!(config_agent.write && !config_agent.process_exec && !config_agent.map_exec);
+            assert!(config_agents.write && !config_agents.process_exec && !config_agents.map_exec);
 
             // Data + state + cache: writable
             assert!(data_dir.write, "data dir should be writable");
