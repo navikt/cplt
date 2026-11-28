@@ -734,8 +734,9 @@ fn warn_opencode_writable_config(config_dir: &Path, home: &Path) {
         ONCE.call_once(|| {
             crate::ui::warn(&format!(
                 "Local plugins and MCP commands in {}/opencode.json get no extra sandbox \
-                 grants: the agent can edit that file. Grant their directory with \
-                 `allow.exec` (read + execute) in your cplt config.",
+                 grants: cplt lets the agent edit opencode.json, so it takes grants only from \
+                 config.json. Grant their directory with `allow.exec` (read + execute) in \
+                 your cplt config.",
                 config_dir.display()
             ));
         });
@@ -4773,6 +4774,32 @@ mod tests {
         std::os::unix::fs::symlink(&home, &hooks).unwrap();
         assert!(check_copilot_hooks_dir(&home, uid).is_err());
         assert!(find().is_none(), "symlink: no grant");
+    }
+
+    /// #1282: a relocated `OPENCODE_CONFIG_DIR` (nav-pilot's staged payload)
+    /// gets no write grant of any kind: no writable dir, file or subdir.
+    #[test]
+    fn opencode_relocated_config_dir_gets_no_write_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let custom = home.join(".nav-pilot/pakker/x");
+        std::fs::create_dir_all(custom.join("agents")).unwrap();
+        std::fs::write(custom.join("opencode.json"), "{}").unwrap();
+        std::fs::write(custom.join("cli.json"), "{}").unwrap();
+        let dirs = temp_env::with_vars(
+            [
+                ("OPENCODE_CONFIG_DIR", Some(custom.as_os_str())),
+                ("XDG_CONFIG_HOME", None),
+            ],
+            || Agent::OpenCode.config_dirs(&home),
+        );
+        assert!(
+            dirs.iter().any(|d| d.path == custom),
+            "custom dir is granted"
+        );
+        for d in dirs.iter().filter(|d| d.path.starts_with(&custom)) {
+            assert!(!d.write && d.write_files.is_empty(), "{d:?}");
+        }
     }
 
     /// #1282: a symlinked, non-dir or foreign `agents/` refuses launch.
