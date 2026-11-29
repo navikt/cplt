@@ -7776,4 +7776,200 @@ mod tests {
             });
         }
     }
+
+    /// #1282: Copilot settings (`config.json`, `settings*`) and `agents/` are
+    /// writable by default on macOS, while hooks, plugins, MCP/LSP configs,
+    /// extensions, pkg, skills, permissions-config.json, and credentials stay
+    /// protected.
+    #[test]
+    fn copilot_settings_and_agents_writable_while_hooks_plugins_mcp_and_creds_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+            ],
+            || {
+                let dirs = Agent::Copilot.config_dirs(&home);
+                let mut opts = test_options(&project, &home);
+                opts.agent = Agent::Copilot;
+                opts.agent_dirs = &dirs;
+                let p = generate_profile(&opts, &[]);
+                let copilot = home.join(".copilot");
+
+                assert!(p.contains(&format!(
+                    "(allow file-write* (subpath \"{}\"))",
+                    copilot.display()
+                )));
+                for writable_sub in ["config.json", "settings.json", "agents"] {
+                    assert!(
+                        !p.contains(&format!(
+                            "(deny file-write* (subpath \"{}\"))",
+                            copilot.join(writable_sub).display()
+                        )),
+                        "{writable_sub} must be writable by default"
+                    );
+                }
+                for denied_sub in [
+                    "hooks",
+                    "mcp-config.json",
+                    "lsp-config.json",
+                    "extensions",
+                    "installed-plugins",
+                    "pkg",
+                    "skills",
+                    "permissions-config.json",
+                ] {
+                    assert!(
+                        p.contains(&format!(
+                            "(deny file-write* (subpath \"{}\"))",
+                            copilot.join(denied_sub).display()
+                        )),
+                        "{denied_sub} must remain write-denied"
+                    );
+                }
+                assert!(p.contains(&format!(
+                    "(deny file-read* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-read* (subpath \"{}\"))",
+                    home.join(".aws").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    home.join(".aws").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-read* (literal \"{}\"))",
+                    home.join(".netrc").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (literal \"{}\"))",
+                    home.join(".netrc").display()
+                )));
+            },
+        );
+    }
+
+    /// #1282: OpenCode's `opencode.json`, `opencode.jsonc`, `cli.json` (only
+    /// when present as a regular file), and `agent/`/`agents/` are writable by
+    /// default on macOS, while the config dir itself (hooks, plugins, MCP,
+    /// commands/scripts, skills) and credentials stay protected.
+    #[test]
+    fn opencode_config_files_and_agent_dirs_writable_while_rest_and_creds_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+        let oc = xdg_cfg.join("opencode");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&oc).unwrap();
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || {
+                // Without cli.json: only opencode.json, opencode.jsonc, auth.json, agent/, agents/.
+                let dirs = Agent::OpenCode.config_dirs(&home);
+                let mut opts = test_options(&project, &home);
+                opts.agent = Agent::OpenCode;
+                opts.agent_dirs = &dirs;
+                let p = generate_profile(&opts, &[]);
+
+                assert!(
+                    !p.contains(&format!(
+                        "(allow file-write* (subpath \"{}\"))",
+                        oc.display()
+                    )),
+                    "OpenCode config dir itself must stay read-only"
+                );
+                for file in ["opencode.json", "opencode.jsonc"] {
+                    assert!(p.contains(&format!(
+                        "(allow file-write* (literal \"{}\"))",
+                        oc.join(file).display()
+                    )));
+                }
+                assert!(
+                    !p.contains(&format!(
+                        "(allow file-write* (literal \"{}\"))",
+                        oc.join("cli.json").display()
+                    )),
+                    "absent cli.json must not be granted"
+                );
+                for sub in ["agent", "agents"] {
+                    let d = oc.join(sub);
+                    assert!(p.contains(&format!(
+                        "(allow file-write* (subpath \"{}\"))",
+                        d.display()
+                    )));
+                    assert!(p.contains(&format!(
+                        "(deny process-exec (subpath \"{}\"))",
+                        d.display()
+                    )));
+                }
+                for ro_sub in ["hooks", "plugins", "plugin", "commands", "tools", "skills"] {
+                    assert!(!p.contains(&format!(
+                        "(allow file-write* (subpath \"{}\"))",
+                        oc.join(ro_sub).display()
+                    )));
+                }
+                assert!(p.contains(&format!(
+                    "(deny file-read* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+
+                // With cli.json present as a regular file: granted.
+                std::fs::write(oc.join("cli.json"), "{}").unwrap();
+                let dirs = Agent::OpenCode.config_dirs(&home);
+                opts.agent_dirs = &dirs;
+                let p_with_cli = generate_profile(&opts, &[]);
+                assert!(p_with_cli.contains(&format!(
+                    "(allow file-write* (literal \"{}\"))",
+                    oc.join("cli.json").display()
+                )));
+
+                // Symlinked cli.json: refused (not a regular file).
+                std::fs::remove_file(oc.join("cli.json")).unwrap();
+                // The target exists, so `metadata` (follows) would see a file.
+                std::fs::write(oc.join("opencode.json"), "{}").unwrap();
+                std::os::unix::fs::symlink(oc.join("opencode.json"), oc.join("cli.json")).unwrap();
+                let dirs = Agent::OpenCode.config_dirs(&home);
+                opts.agent_dirs = &dirs;
+                let p_link = generate_profile(&opts, &[]);
+                assert!(!p_link.contains(&format!(
+                    "(allow file-write* (literal \"{}\"))",
+                    oc.join("cli.json").display()
+                )));
+            },
+        );
+    }
 }

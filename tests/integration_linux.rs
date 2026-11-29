@@ -3225,6 +3225,91 @@ print('BIND_OK')
         }
     }
 
+    /// #1282: a hook in `~/.copilot/hooks` runs even with
+    /// `deny_copilot_dir_exec` on; under Bubblewrap the dir cannot be written
+    /// or renamed aside (Landlock alone cannot subtract write; stated gap).
+    #[test]
+    fn copilot_hooks_dir_runs_and_is_pinned_under_bwrap() {
+        require_landlock!();
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = create_test_project();
+        let home = tempfile::tempdir().expect("Failed to create temp home");
+        fs::create_dir_all(home.path().join(".cache/copilot/pkg/universal/1.0.63")).unwrap();
+        let hooks = home.path().join(".copilot/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let probe = hooks.join("probe");
+        fs::write(&probe, "#!/bin/sh\necho HOOK_RAN\n").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin_dir = project.path().join(".fake-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_copilot = bin_dir.join("copilot");
+        fs::write(
+            &fake_copilot,
+            format!(
+                "#!/bin/sh\n\"{0}/probe\" || echo EXEC_REFUSED\n\
+                 echo x > \"{0}/new\" && echo HOOK_WRITTEN\n\
+                 mv \"{0}\" \"{0}.old\" && echo HOOK_MOVED\n",
+                hooks.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_copilot, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let backends: &[bool] = if bwrap_available() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &bwrap in backends {
+            let cfg = tempfile::tempdir().unwrap();
+            let cfg_file = cfg.path().join("config.toml");
+            fs::write(
+                &cfg_file,
+                format!("[sandbox]\ndeny_copilot_dir_exec = true\nuse_bubblewrap = {bwrap}\n"),
+            )
+            .unwrap();
+            let out = cplt_cmd()
+                .args([
+                    "--yes",
+                    "--no-validate",
+                    "--quiet",
+                    "--agent",
+                    "copilot",
+                    "--project-dir",
+                    &project.path().to_string_lossy(),
+                ])
+                .env("HOME", home.path())
+                .env("PATH", &path)
+                .env("CPLT_CONFIG", &cfg_file)
+                .output()
+                .expect("Failed to execute cplt");
+            let out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.contains("HOOK_RAN"),
+                "bwrap={bwrap}: hook did not run: {out}"
+            );
+            if bwrap {
+                assert!(!out.contains("HOOK_WRITTEN"), "hooks writable: {out}");
+                assert!(!out.contains("HOOK_MOVED"), "hooks renamed: {out}");
+                assert!(probe.exists(), "{out}");
+            } else {
+                // Landlock alone leaves it writable; put it back for the next run.
+                let _ = fs::rename(home.path().join(".copilot/hooks.old"), &hooks);
+                let _ = fs::remove_file(hooks.join("new"));
+            }
+        }
+    }
+
     /// #324 review: `~/.copilot` linked into the project, which is granted
     /// execute. What it holds stays executable through the project's grant
     /// (Landlock adds the rules together), so the key cannot take effect, and

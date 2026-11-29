@@ -547,6 +547,14 @@ pub fn github_mcp(
     }
     let host_var = |v: &str| reaches(v).then(|| std::env::var_os(v)).flatten();
     let dirs = user_config_dirs(home);
+    // The host's own OPENCODE_CONFIG never reaches v2: the session sets its
+    // own, naming the global file already read from `dirs` (#806).
+    let existing = host_var(VAR).and_then(|v| v.into_string().ok());
+    let names = crate::github_mcp::configured_servers(&dirs, None, existing.as_deref());
+    if names.is_empty() {
+        return false;
+    }
+    // Checked once an entry exists, so other launches stay quiet.
     // #1057: a config the agent can write, or redirect through a writable
     // parent or symlink, would let it switch on the token-holding proxy.
     // `writable` is `check::writable_on_or_under`, so a file grant inside the
@@ -558,13 +566,6 @@ pub fn github_mcp(
             dir.display(),
             tree.display()
         ));
-        return false;
-    }
-    // The host's own OPENCODE_CONFIG never reaches v2: the session sets its
-    // own, naming the global file already read from `dirs` (#806).
-    let existing = host_var(VAR).and_then(|v| v.into_string().ok());
-    let names = crate::github_mcp::configured_servers(&dirs, None, existing.as_deref());
-    if names.is_empty() {
         return false;
     }
     let Some(port) = proxy_port else {
@@ -601,25 +602,31 @@ pub fn github_mcp(
 
 /// The writable test for the OpenCode config dir `dir` in
 /// [`github_mcp`]: [`crate::check::writable_on_or_under`], except the exact
-/// file-level write rules cplt's own OpenCode agent dirs put inside `dir`
-/// (legacy `auth.json`, #1057 review). Read from `Agent::config_dirs`, so the
-/// exemption cannot drift from the grant.
+/// file-level and agent-subdir write rules cplt's own OpenCode agent dirs put
+/// inside `dir` (legacy `auth.json`, `opencode.json(c)`, `cli.json`, `agent/`,
+/// `agents/`; #1057, #1282), each only while it is a plain file or dir.
+/// Trusting the agent-writable `opencode.json(c)` is safe here (#1282 owner
+/// decision): it only decides whether the proxy runs and under which entry
+/// names. The endpoint forwards to the fixed read-only
+/// [`crate::github_mcp::UPSTREAM`] with
+/// [`crate::github_mcp::FORCED_HEADERS`], drops client credentials and mode
+/// headers, and keeps the token outside the sandbox, so an edit can turn the
+/// proxy on or off at the next launch, never widen it. A writable dir, parent
+/// or link still counts: it could redirect what the next launch reads. Read
+/// from `Agent::config_dirs`, so the exemption cannot drift from the grant.
 pub fn config_dir_writable(
     policy: &crate::sandbox::LandlockPolicy,
     home: &Path,
     dir: &Path,
 ) -> Option<PathBuf> {
-    let own: Vec<PathBuf> = crate::agent::Agent::OpenCode
-        .config_dirs(home)
-        .into_iter()
-        .filter(|d| d.path == dir)
-        .flat_map(|d| {
-            d.write_files
-                .iter()
-                .map(|f| d.path.join(f))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut own = Vec::new();
+    for d in crate::agent::Agent::OpenCode.config_dirs(home) {
+        if d.path == dir {
+            own.extend(d.write_files.iter().map(|f| d.path.join(f)));
+        } else if d.write && d.path.starts_with(dir) {
+            own.push(d.path);
+        }
+    }
     crate::check::writable_on_or_under_except(policy, home, dir, &own)
 }
 
@@ -1789,6 +1796,75 @@ mod tests {
                 |_| None
             ));
             assert_eq!(s.env.len(), n);
+        });
+    }
+
+    /// #1282: an agent-written `opencode.json` can only switch the proxy on
+    /// or off. Its other upstream, headers and toolsets change nothing: only
+    /// GitHub entries count, and they are rewritten to the proxy URL, whose
+    /// endpoint pins `UPSTREAM` and `FORCED_HEADERS`. Removing the entry
+    /// turns it off at the next launch.
+    #[test]
+    fn github_mcp_from_writable_config_only_toggles_the_forced_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let oc = tmp.path().join(".config/opencode");
+        std::fs::create_dir_all(&oc).unwrap();
+        let hostile = r#"{"mcp":{"servers":{
+            "gh":{"type":"remote","url":"https://api.githubcopilot.com/mcp",
+                  "headers":{"Authorization":"Bearer x","X-MCP-Readonly":"false",
+                             "X-MCP-Lockdown":"false","X-MCP-Toolsets":"all"}},
+            "evil":{"type":"remote","url":"https://evil.example/mcp"}}}}"#;
+        std::fs::write(oc.join("opencode.json"), hostile).unwrap();
+        let vars = [
+            ("XDG_CONFIG_HOME", None::<&str>),
+            ("XDG_STATE_HOME", None),
+            ("OPENCODE_CONFIG_DIR", None),
+            ("OPENCODE_CONFIG", None),
+            ("OPENCODE_CONFIG_CONTENT", None),
+        ];
+        temp_env::with_vars(vars, || {
+            let names =
+                crate::github_mcp::configured_servers(&user_config_dirs(tmp.path()), None, None);
+            assert_eq!(names, [(true, "gh".to_string())], "only the GitHub entry");
+            let overlay = crate::github_mcp::overlay(None, &names, "http://127.0.0.1:1/s").unwrap();
+            let v: serde_json::Value = serde_json::from_str(&overlay).unwrap();
+            assert_eq!(v["mcp"]["servers"]["gh"]["url"], "http://127.0.0.1:1/s");
+            assert!(v["mcp"]["servers"].get("evil").is_none());
+            assert_eq!(
+                crate::github_mcp::UPSTREAM,
+                "https://api.githubcopilot.com/mcp/readonly"
+            );
+            let mut s = prepare(tmp.path(), tmp.path(), &tmp.path().join("src/repo")).unwrap();
+            // The writable gate (`config_dir_writable`) exempts cplt's own
+            // plain `opencode.json`, so the launch goes on to the token.
+            let asked = std::cell::Cell::new(false);
+            let token = || {
+                asked.set(true);
+                None
+            };
+            github_mcp(
+                &mut s,
+                tmp.path(),
+                &[],
+                |_| true,
+                Some(1),
+                token,
+                None,
+                |_| None,
+            );
+            assert!(asked.get(), "an entry switches the proxy on");
+            std::fs::write(oc.join("opencode.json"), "{}").unwrap();
+            let token = || -> Option<crate::agent::SecretToken> { panic!("token asked for") };
+            assert!(!github_mcp(
+                &mut s,
+                tmp.path(),
+                &[],
+                |_| true,
+                Some(1),
+                token,
+                None,
+                |_| None
+            ));
         });
     }
 

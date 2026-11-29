@@ -2106,9 +2106,7 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         .rfind("(allow file-write* (subpath \"/Users/test/.copilot\"))")
         .expect("user allow.write must be emitted");
     for sub in [
-        "agents",
         "permissions-config.json",
-        "settings.json",
         "hooks",
         "mcp-config.json",
         "lsp-config.json",
@@ -2127,11 +2125,14 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         );
     }
 
-    // The dirs Copilot rewrites every session keep the dir-wide write grant.
+    // The dirs Copilot rewrites every session, plus settings and custom agents (#1282),
+    // keep the dir-wide write grant.
     assert!(
         !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/session-store.db\"))")
-            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/config.json\"))"),
-        "the CLI's own mutable state must not be caught by the persistence denies"
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/config.json\"))")
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/settings.json\"))")
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/agents\"))"),
+        "the CLI's own mutable state, settings, and agents must not be caught by the persistence denies"
     );
 
     // instructions/ is prompt content and stays writable.
@@ -2140,7 +2141,7 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         "instructions/ is authored in-session and must stay writable"
     );
 
-    // #906: the opt-in keeps agents/ and permissions-config.json writable.
+    // #906 / #1282: the opt-in keeps permissions-config.json writable.
     let kept = generate_profile(
         &SandboxConfig {
             agent_dirs: &agent_dirs,
@@ -2150,14 +2151,12 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         },
         &[],
     );
-    for sub in ["agents", "permissions-config.json"] {
-        assert!(
-            !kept.contains(&format!(
-                "(deny file-write* (subpath \"/Users/test/.copilot/{sub}\"))"
-            )),
-            "{sub} stays writable with allow_copilot_host_persistence"
-        );
-    }
+    assert!(
+        !kept.contains(
+            "(deny file-write* (subpath \"/Users/test/.copilot/permissions-config.json\"))"
+        ),
+        "permissions-config.json stays writable with allow_copilot_host_persistence"
+    );
     assert!(kept.contains("(deny file-write* (subpath \"/Users/test/.copilot/skills\"))"));
 }
 

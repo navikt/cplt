@@ -1463,6 +1463,19 @@ impl Resolved {
         if agent.needs_copilot_dir() {
             out!("{blue}[cplt]{nc}    Copilot dir:   {green}allowed{nc}     {dim}~/.copilot{nc}");
         }
+        match agent {
+            crate::agent::Agent::Copilot => {
+                out!(
+                    "{blue}[cplt]{nc}    Client cfg:    {yellow}writable{nc}    {dim}~/.copilot/{{config.json,settings*,agents/}}{nc}"
+                );
+            }
+            crate::agent::Agent::OpenCode => {
+                out!(
+                    "{blue}[cplt]{nc}    Client cfg:    {yellow}writable{nc}    {dim}opencode.json(c), cli.json (if present), agent(s)/ in OpenCode config dir{nc}"
+                );
+            }
+            _ => {}
+        }
         #[cfg(not(target_os = "macos"))]
         if let Some(source) = keychain {
             // Linux has no Keychain grant; say which credential was handed over.

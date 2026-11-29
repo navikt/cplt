@@ -4246,12 +4246,14 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// `~/.copilot/skills/` and `agents/` are unwritable, and so is
-    /// `permissions-config.json` even through a rename, which is how Copilot
-    /// replaces its JSON files (navikt/copilot#858, #906). With
-    /// `allow_copilot_host_persistence` on, `agents/` is writable again.
+    /// `~/.copilot/skills/` is unwritable, and so is `permissions-config.json`
+    /// even through a rename, which is how Copilot replaces its JSON files
+    /// (navikt/copilot#858, #906). `agents/` and `settings.json` are writable
+    /// by owner decision (#1282), with or without
+    /// `allow_copilot_host_persistence`; `mcp-config.json`, `hooks/`,
+    /// `installed-plugins/` and nav-pilot's state stay unwritable.
     #[test]
-    fn real_profile_blocks_copilot_skills_and_agents_write() {
+    fn real_profile_copilot_agents_writable_skills_and_persistence_denied() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
         let temp_home = tempfile::tempdir().unwrap();
@@ -4296,6 +4298,24 @@ int main(int argc, char **argv) {
         let (rename_output, _) = run_sandboxed(&profile, &rename);
         let tmp_written = tmp.exists();
         let (kept_output, kept_success) = run_sandboxed(&kept_profile, &author);
+        let write = |p: PathBuf| {
+            let cmd = format!("echo '{{}}' > '{}' 2>&1; echo EXIT:$?", p.display());
+            (p.clone(), run_sandboxed(&profile, &cmd).0)
+        };
+        fs::create_dir_all(home.join(".copilot/hooks")).unwrap();
+        fs::create_dir_all(home.join(".copilot/installed-plugins")).unwrap();
+        fs::create_dir_all(home.join(".copilot/nav-pilot-session/1")).unwrap();
+        let (settings, settings_output) = write(home.join(".copilot/settings.json"));
+        let denied: Vec<_> = [
+            "mcp-config.json",
+            "hooks/x.json",
+            "installed-plugins/x.js",
+            ".nav-pilot-state.json",
+            "nav-pilot-session/1/x.md",
+        ]
+        .iter()
+        .map(|r| write(home.join(".copilot").join(r)))
+        .collect();
 
         fs::remove_file(&profile).ok();
         fs::remove_file(&kept_profile).ok();
@@ -4308,8 +4328,8 @@ int main(int argc, char **argv) {
             "a new file must not be plantable in a skill directory: {plant_output}"
         );
         assert!(
-            !agent_output.contains("EXIT:0"),
-            "a custom agent's mcp-servers command runs on the host: {agent_output}"
+            agent_output.contains("EXIT:0"),
+            "Copilot custom agents/ is writable by default (#1282): {agent_output}"
         );
         assert!(
             tmp_written,
@@ -4322,6 +4342,134 @@ int main(int argc, char **argv) {
         assert!(
             kept_success && kept_output.contains("EXIT:0"),
             "the opt-in keeps agents/ writable: {kept_output}"
+        );
+        assert!(
+            settings_output.contains("EXIT:0") && settings.exists(),
+            "settings.json is writable (#1282): {settings_output}"
+        );
+        for (p, out) in denied {
+            assert!(
+                !out.contains("EXIT:0") && !p.exists(),
+                "{} must stay unwritable: {out}",
+                p.display()
+            );
+        }
+    }
+
+    /// #1282: a script in `~/.copilot/hooks` runs, but the dir cannot be
+    /// written, renamed aside or replaced from inside a session.
+    #[test]
+    fn real_profile_runs_copilot_hooks_from_a_pinned_write_denied_dir() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        // Exec is denied under the temp dirs by design: keep HOME out of them.
+        let temp_home = tempfile::Builder::new()
+            .prefix(".cplt-hooks-home-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+        let hooks = home.join(".copilot/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let script = hooks.join("h.sh");
+        fs::write(&script, "#!/bin/sh\necho HOOKRAN\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let agent_dirs = cplt::agent::Agent::Copilot.config_dirs(&home);
+        let mut opts = default_opts(&project, &home);
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+        let run = |cmd: String| run_sandboxed(&profile, &cmd).0;
+        let exec = run(format!("'{}'; echo EXIT:$?", script.display()));
+        let write = run(format!(
+            "echo x >> '{}' 2>&1; echo EXIT:$?",
+            script.display()
+        ));
+        let plant = run(format!(
+            "echo x > '{}/new.sh' 2>&1; echo EXIT:$?",
+            hooks.display()
+        ));
+        let aside = home.join(".copilot/hooks.old");
+        let rename = run(format!(
+            "mv '{}' '{}' 2>&1; echo EXIT:$?",
+            hooks.display(),
+            aside.display()
+        ));
+        let replace = run(format!(
+            "rm -rf '{}' 2>&1; mkdir '{}' 2>&1; echo EXIT:$?",
+            hooks.display(),
+            hooks.display()
+        ));
+        let home_aside = run(format!(
+            "mv '{}' '{}/c' 2>&1; echo EXIT:$?",
+            home.join(".copilot").display(),
+            home.display()
+        ));
+        fs::remove_file(&profile).ok();
+        assert!(exec.contains("HOOKRAN"), "{exec}");
+        assert!(!write.contains("EXIT:0"), "{write}");
+        assert!(
+            !plant.contains("EXIT:0") && !hooks.join("new.sh").exists(),
+            "{plant}"
+        );
+        assert!(!rename.contains("EXIT:0") && !aside.exists(), "{rename}");
+        assert!(script.exists(), "replace: {replace}");
+        assert!(!home_aside.contains("EXIT:0"), "{home_aside}");
+    }
+
+    /// #1282: under a scratch HOME, Copilot inside macOS Seatbelt can write
+    /// `~/.copilot/agents/x.md`, while writing a credential file fails.
+    #[test]
+    fn real_profile_allows_copilot_agents_write_and_blocks_credentials() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+
+        let agents = home.join(".copilot/agents");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&ssh).unwrap();
+        let cred = ssh.join("id_ed25519");
+        fs::write(&cred, "ORIGINAL_KEY\n").unwrap();
+
+        let agent_dirs = cplt::agent::Agent::Copilot.config_dirs(&home);
+        let mut opts = default_opts(&project, &home);
+        opts.agent = cplt::agent::Agent::Copilot;
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+
+        let agent_file = agents.join("x.md");
+        let write_agent = format!(
+            "printf 'custom agent\\n' > '{}' 2>&1; echo EXIT:$?",
+            agent_file.display()
+        );
+        let (agent_out, _) = run_sandboxed(&profile, &write_agent);
+
+        let write_cred = format!(
+            "printf 'pwned\\n' > '{}' 2>&1; echo EXIT:$?",
+            cred.display()
+        );
+        let (cred_out, _) = run_sandboxed(&profile, &write_cred);
+
+        fs::remove_file(&profile).ok();
+
+        assert!(
+            agent_out.contains("EXIT:0"),
+            "writing ~/.copilot/agents/x.md must succeed: {agent_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&agent_file).unwrap(),
+            "custom agent\n",
+            "written agent file content must persist"
+        );
+        assert!(
+            !cred_out.contains("EXIT:0")
+                && (cred_out.contains("Operation not permitted") || cred_out.contains("EXIT:1")),
+            "writing a credential file must be denied: {cred_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&cred).unwrap(),
+            "ORIGINAL_KEY\n",
+            "credential file must remain untouched"
         );
     }
 
@@ -4516,7 +4664,7 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// #703: a script named by the user `opencode.json` (MCP command) runs,
+    /// #703: a script named by the user `config.json` (MCP command) runs,
     /// but cannot be written; its argument and siblings stay unreadable, and
     /// the config file itself stays write-denied.
     #[test]
@@ -4540,7 +4688,7 @@ int main(int argc, char **argv) {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(ext.join("arg.txt"), "SECRET").unwrap();
         fs::write(
-            cfg.join("opencode.json"),
+            cfg.join("config.json"),
             format!(
                 r#"{{"mcp":{{"s":{{"type":"local","command":["{}","{}/arg.txt"]}}}}}}"#,
                 script.display(),
@@ -4559,12 +4707,42 @@ int main(int argc, char **argv) {
         let exec = run(format!("'{}'; echo EXIT:$?", script.display()));
         let write = run(format!("echo x >> '{}'; echo EXIT:$?", script.display()));
         let arg = run(format!("cat '{}/arg.txt' 2>&1", ext.display()));
+        // #1282: the same entry in agent-writable `opencode.json` earns no
+        // grant for a second script.
+        let other = ext.join("other.sh");
+        fs::write(&other, "#!/bin/sh\necho OTHER\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&profile).ok();
+        fs::write(
+            cfg.join("opencode.json"),
+            format!(
+                r#"{{"mcp":{{"o":{{"type":"local","command":["{}"]}}}}}}"#,
+                other.display()
+            ),
+        )
+        .unwrap();
+        let agent_dirs = temp_env::with_var_unset("XDG_CONFIG_HOME", || {
+            cplt::agent::Agent::OpenCode.config_dirs(&home)
+        });
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+        let run = |cmd: String| run_sandboxed(&profile, &cmd).0;
+        let other_exec = run(format!("'{}'; echo EXIT:$?", other.display()));
+        let other_write = run(format!("echo x >> '{}'; echo EXIT:$?", other.display()));
         let cfg_write = run(format!(
             "echo x >> '{}'; echo EXIT:$?",
-            cfg.join("opencode.json").display()
+            cfg.join("config.json").display()
         ));
         fs::remove_file(&profile).ok();
         assert!(exec.contains("RAN") && exec.contains("EXIT:0"), "{exec}");
+        assert!(
+            !other_exec.contains("OTHER"),
+            "an entry in writable opencode.json must not be granted: {other_exec}"
+        );
+        assert!(
+            !other_write.contains("EXIT:0"),
+            "its target must not become writable: {other_write}"
+        );
         assert!(
             !write.contains("EXIT:0"),
             "script must not be writable: {write}"
@@ -4604,7 +4782,7 @@ int main(int argc, char **argv) {
         fs::write(plug.join("package.json"), r#"{"main":"../server.sh"}"#).unwrap();
         let config = |cfg: &Path, json: String| {
             fs::create_dir_all(cfg).unwrap();
-            fs::write(cfg.join("opencode.json"), json).unwrap();
+            fs::write(cfg.join("config.json"), json).unwrap();
         };
         let mcp = format!(
             r#"{{"mcp":{{"s":{{"type":"local","command":["{}"]}}}}}}"#,
@@ -4652,7 +4830,7 @@ int main(int argc, char **argv) {
         fs::write(project.join("oc.json"), &mcp).unwrap();
         std::os::unix::fs::symlink(
             project.join("oc.json"),
-            home.join("xdg3/opencode/opencode.json"),
+            home.join("xdg3/opencode/config.json"),
         )
         .unwrap();
         let out = check(&home.join("xdg3"));
