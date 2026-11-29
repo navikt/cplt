@@ -8660,4 +8660,84 @@ except Exception as e:
         );
         assert!(!out.status.success(), "{all}");
     }
+
+    /// #1283: OpenCode v2 saves `/settings` (such as Markdown "Rendered") by
+    /// writing `cli.json.tmp` in `OPENCODE_CONFIG_DIR` and renaming it over
+    /// `cli.json`. Under the real v2 profile that save succeeds in the session
+    /// copy, reaches the host `cli.json` at exit, and a credential stays
+    /// unwritable. The scratch HOME is kept out of `/private/tmp`, whose
+    /// handling differs from a real home.
+    #[test]
+    fn real_profile_opencode_v2_cli_json_save_persists() {
+        require_sandbox!();
+        let base = Path::new("/Users/Shared");
+        if !base.is_dir() {
+            return;
+        }
+        let temp_home = tempfile::Builder::new()
+            .prefix("cplt-1283-scratch")
+            .tempdir_in(base)
+            .unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+        let project = home.join("project");
+        let scratch = home.join("scratch");
+        let host_oc = home.join(".config/opencode");
+        let ssh = home.join(".ssh");
+        for d in [&project, &scratch, &host_oc, &ssh] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(host_oc.join("cli.json"), "{}\n").unwrap();
+        fs::write(ssh.join("id_ed25519"), "KEY\n").unwrap();
+
+        let vars = [
+            ("HOME", Some(home.as_os_str())),
+            ("XDG_CONFIG_HOME", None),
+            ("XDG_STATE_HOME", None),
+            ("XDG_DATA_HOME", None),
+            ("XDG_CACHE_HOME", None),
+            ("OPENCODE_CONFIG_DIR", None),
+        ];
+        let (session, agent_dirs) = temp_env::with_vars(vars, || {
+            (
+                cplt::opencode_v2::prepare(&scratch, &home, &project).unwrap(),
+                cplt::agent::Agent::OpenCode.config_dirs(&home),
+            )
+        });
+        let mut opts = default_opts(&project, &home);
+        opts.agent = cplt::agent::Agent::OpenCode;
+        opts.agent_dirs = &agent_dirs;
+        opts.scratch_dir = Some(&scratch);
+        let mut text = generate_profile(&opts, &[]);
+        let at = text.find(cplt::sandbox::V2_GRANTS).unwrap();
+        text.insert_str(at, &session.sbpl_before_denies);
+        text.push_str(&session.sbpl);
+        let profile = unique_profile_path();
+        fs::write(&profile, &text).unwrap();
+
+        let oc = scratch.join("opencode-v2/config/opencode");
+        let (save, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "printf '{{\"session\":{{\"markdown\":\"rendered\"}}}}' > '{t}' && mv '{t}' '{c}' 2>&1; echo EXIT:$?",
+                t = oc.join("cli.json.tmp").display(),
+                c = oc.join("cli.json").display()
+            ),
+        );
+        let (cred, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "printf x > '{}' 2>&1; echo EXIT:$?",
+                ssh.join("id_ed25519").display()
+            ),
+        );
+        fs::remove_file(&profile).ok();
+        assert!(save.contains("EXIT:0"), "{save}");
+        assert!(!cred.contains("EXIT:0"), "{cred}");
+        assert_eq!(fs::read_to_string(ssh.join("id_ed25519")).unwrap(), "KEY\n");
+
+        cplt::opencode_v2::save_tui(&session.tui);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(host_oc.join("cli.json")).unwrap()).unwrap();
+        assert_eq!(saved["session"]["markdown"], "rendered");
+    }
 }

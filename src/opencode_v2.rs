@@ -27,7 +27,8 @@
 //! at exit; `prompt-history.jsonl` is a link to the host file, which the
 //! one host state file the session is granted (#796). The TUI's
 //! `latest/tui/highlights.json` (the "What's new" version last seen) and
-//! `tabs.json` are carried like `model.json`. Overlay entries are a snapshot: a top-level entry the user creates
+//! `tabs.json` are carried like `model.json`, and so is `cli.json` (UI
+//! settings, #1283) from the default config dir only. Overlay entries are a snapshot: a top-level entry the user creates
 //! during the session is not seen until the next one.
 
 use std::io::Write;
@@ -45,7 +46,7 @@ pub struct Session {
     /// at exit. `Err`: the host file was refused or not copied, so it is left
     /// alone.
     pub model: Result<(std::fs::File, Option<String>), ()>,
-    /// The TUI files under `latest/tui` carried like `model.json`, for
+    /// The TUI files under `latest/tui`, and `cli.json`, carried like `model.json`, for
     /// [`save_tui`] at exit. Refused or uncopied files are left out.
     pub tui: Vec<Carried>,
     /// Appended to the end of the macOS profile (last match wins).
@@ -130,10 +131,11 @@ pub fn prepare(scratch: &Path, home: &Path, launch_dir: &Path) -> Result<Session
     let state_base = xdg_base("XDG_STATE_HOME", home, ".local/state");
     // v2 uses OPENCODE_CONFIG_DIR, when set, in place of
     // `$XDG_CONFIG_HOME/opencode`, service.json included.
+    let default_oc = config_base.join("opencode");
     let user_oc = std::env::var_os("OPENCODE_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| config_base.join("opencode"));
+        .unwrap_or_else(|| default_oc.clone());
     let config = scratch.join("opencode-v2/config");
     let state = scratch.join("opencode-v2/state");
     std::fs::create_dir_all(state.join("opencode"))
@@ -141,13 +143,25 @@ pub fn prepare(scratch: &Path, home: &Path, launch_dir: &Path) -> Result<Session
     // Opened now, before the agent can swap the dir for a link (#793).
     let model = carry_in_state(&state_base.join("opencode"), &state.join("opencode"))
         .and_then(|m| Ok((open_dir(&state.join("opencode")).map_err(|_| ())?, m)));
-    let tui = carry_in_tui(
+    let mut tui = carry_in_tui(
         &state_base.join("opencode"),
         &state.join("opencode").join(TUI_DIR),
     );
+    let cli = (user_oc == default_oc)
+        .then(|| carry_in_cli(&user_oc, &config.join("opencode")))
+        .flatten();
     let explicit = global_config_file(&user_oc);
-    build_overlay(&config_base, &user_oc, &config, explicit.is_some())
-        .map_err(|e| format!("{}: {e}", config.display()))?;
+    build_overlay(
+        &config_base,
+        &user_oc,
+        &config,
+        explicit.is_some(),
+        cli.is_some(),
+    )
+    .map_err(|e| format!("{}: {e}", config.display()))?;
+    if let Some(c) = cli {
+        tui.push(c);
+    }
     let port = free_port().map_err(|e| format!("no free loopback port: {e}"))?;
     let password = crate::scratch::generate_session_id()?;
     let body = serde_json::json!({ "port": port, "password": password }).to_string();
@@ -300,6 +314,135 @@ fn carry_in_at(
 /// Cap on each TUI state file read back from the session.
 const TUI_LIMIT: u64 = 1 << 20;
 
+const CLI_JSON: &str = "cli.json";
+
+/// `cli.json` keys a session may not change on the host: they load code
+/// (`plugins`: packages or paths), read host files (`attention.sounds`), or
+/// switch off permission prompts (`session.permissions`); `experimental` is
+/// opaque. Agent-chosen code paths and policy do not persist (#1284).
+const CLI_HOST_KEYS: [&str; 4] = [
+    "/plugins",
+    "/attention/sounds",
+    "/session/permissions",
+    "/experimental",
+];
+
+/// The session's `cli.json` (JSONC, as OpenCode writes it) with every
+/// [`CLI_HOST_KEYS`] value put back to the host's at launch, or removed when
+/// the host had none. Unchanged text is returned as is, comments included.
+fn keep_host_cli_keys(text: &str, before: Option<&str>) -> Result<String, String> {
+    use serde_json::Value;
+    let parse =
+        |t: &str| serde_json::from_str::<Strict>(&crate::agent::strip_jsonc(t)).map(|v| v.0);
+    let mut new = parse(text).map_err(|e| format!("{CLI_JSON} not saved: {e}"))?;
+    let old = before.and_then(|b| parse(b).ok()).unwrap_or(Value::Null);
+    let mut dropped = Vec::new();
+    for key in CLI_HOST_KEYS {
+        let want = old.pointer(key).cloned();
+        if new.pointer(key) == want.as_ref() {
+            continue;
+        }
+        dropped.push(&key[1..]);
+        let (parent, leaf) = key.rsplit_once('/').unwrap_or_default();
+        if !new.is_object() {
+            new = Value::Object(serde_json::Map::new());
+        }
+        if want.is_some() && !new.pointer(parent).is_some_and(Value::is_object) {
+            new[&parent[1..]] = Value::Object(serde_json::Map::new());
+        }
+        let Some(obj) = new.pointer_mut(parent).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        match want {
+            Some(v) => obj.insert(leaf.into(), v),
+            None => obj.remove(leaf),
+        };
+    }
+    if !dropped.is_empty() {
+        crate::ui::warn(&format!(
+            "OpenCode v2: session changes to {} in {CLI_JSON} not saved; edit them outside cplt",
+            dropped.join(", ")
+        ));
+    }
+    // Always our own serialisation: parsers end `//` comments differently
+    // (OpenCode also at `\r`, U+2028, U+2029), so text cplt did not read the
+    // way OpenCode will must never reach the host.
+    serde_json::to_string_pretty(&new).map_err(|e| e.to_string())
+}
+
+/// JSON that refuses duplicate keys and `__proto__`: OpenCode (JavaScript)
+/// may read either differently from serde, hiding a filtered key.
+struct Strict(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Strict;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Strict, E> {
+                Ok(Strict(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Strict, E> {
+                Ok(Strict(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Strict, E> {
+                Ok(Strict(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
+                Ok(Strict(v.into()))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
+                Ok(Strict(v.into()))
+            }
+            fn visit_unit<E>(self) -> Result<Strict, E> {
+                Ok(Strict(serde_json::Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Strict, A::Error> {
+                let mut out = Vec::new();
+                while let Some(Strict(v)) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(Strict(out.into()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Strict, A::Error> {
+                use serde::de::Error;
+                let mut out = serde_json::Map::new();
+                while let Some(k) = a.next_key::<String>()? {
+                    if k == "__proto__" {
+                        return Err(A::Error::custom("key `__proto__` is refused"));
+                    }
+                    if out.contains_key(&k) {
+                        return Err(A::Error::custom(format!("duplicate key `{k}`")));
+                    }
+                    let Strict(v) = a.next_value()?;
+                    out.insert(k, v);
+                }
+                Ok(Strict(out.into()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Copy the host `cli.json` into the session's overlay config dir so `/settings`
+/// and UI toggles written via `cli.json.tmp` + rename persist across sessions
+/// (#1283). Best effort, and only for the default OpenCode config dir: a
+/// symlink, FIFO, or oversized file is refused and left untouched on exit.
+fn carry_in_cli(host_oc: &Path, own_oc: &Path) -> Option<Carried> {
+    std::fs::create_dir_all(own_oc).ok()?;
+    let host = open_host_dir(host_oc).ok()?;
+    let before = carry_in_at(&host, own_oc, CLI_JSON, TUI_LIMIT).ok()?;
+    Some(Carried {
+        dir: open_dir(own_oc).ok()?,
+        host,
+        name: CLI_JSON,
+        before,
+    })
+}
+
 /// Copy the host TUI files into the session's `latest/tui`. Best effort: a
 /// failure brings back the "What's new" dialog or loses tabs, not the session.
 fn carry_in_tui(host_oc: &Path, own: &Path) -> Vec<Carried> {
@@ -430,8 +573,16 @@ fn save_file_at(
     if before == Some(text.as_str()) {
         return Ok(());
     }
-    serde_json::from_str::<serde_json::Value>(&text)
-        .map_err(|e| format!("{name} is not JSON: {e}"))?;
+    let text = if name == CLI_JSON {
+        keep_host_cli_keys(&text, before)?
+    } else {
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| format!("{name} is not JSON: {e}"))?;
+        text
+    };
+    if before == Some(text.as_str()) {
+        return Ok(());
+    }
     let cstr = |s: String| std::ffi::CString::new(s).map_err(|e| e.to_string());
     let tmp = cstr(format!(".{name}.cplt-{}", std::process::id()))?;
     let dst = cstr(name.to_owned())?;
@@ -642,13 +793,16 @@ pub(crate) fn user_config_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// `overlay` = a link per entry of `user`, except `opencode`, which becomes a
-/// real dir holding a link per entry of `user_oc` except `service.json`, and
-/// `opencode.json(c)` when `explicit` (v2 loads it via `OPENCODE_CONFIG`).
+/// real dir holding a link per entry of `user_oc` except `service.json`,
+/// `opencode.json(c)` when `explicit` (v2 loads it via `OPENCODE_CONFIG`), and
+/// `cli.json(.tmp)` when `cli_carried` (copied into `own` and saved back at
+/// exit so `cli.json.tmp` + rename persists, #1283).
 fn build_overlay(
     user: &Path,
     user_oc: &Path,
     overlay: &Path,
     explicit: bool,
+    cli_carried: bool,
 ) -> std::io::Result<()> {
     let own = overlay.join("opencode");
     std::fs::create_dir_all(&own)?;
@@ -659,7 +813,8 @@ fn build_overlay(
         for e in entries.flatten() {
             let name = e.file_name();
             let config = to == own && (name == "opencode.json" || name == "opencode.jsonc");
-            if name != skip && !(explicit && config) {
+            let cli = to == own && (name == "cli.json" || name == "cli.json.tmp");
+            if name != skip && !(explicit && config) && !(cli_carried && cli) {
                 std::os::unix::fs::symlink(e.path(), to.join(e.file_name()))?;
             }
         }
@@ -1483,7 +1638,7 @@ mod tests {
         std::fs::remove_file(oc.join("opencode.json")).unwrap();
         std::fs::create_dir(oc.join("agent")).unwrap();
         let ov = tmp.path().join("ov");
-        build_overlay(tmp.path(), &oc, &ov, true).unwrap();
+        build_overlay(tmp.path(), &oc, &ov, true, false).unwrap();
         assert!(std::fs::symlink_metadata(ov.join("opencode/opencode.jsonc")).is_err());
         assert!(ov.join("opencode/agent").is_dir());
 
@@ -1512,7 +1667,7 @@ mod tests {
         std::fs::write(user.join("opencode/opencode.json"), "{}").unwrap();
         std::fs::write(user.join("opencode/service.json"), "{\"password\":\"x\"}").unwrap();
         let ov = tmp.path().join("ov");
-        build_overlay(&user, &user.join("opencode"), &ov, false).unwrap();
+        build_overlay(&user, &user.join("opencode"), &ov, false, false).unwrap();
         assert_eq!(
             std::fs::read_link(ov.join("git")).unwrap(),
             user.join("git")
@@ -1531,6 +1686,7 @@ mod tests {
             &missing,
             &missing.join("opencode"),
             &tmp.path().join("ov2"),
+            false,
             false,
         )
         .unwrap();
@@ -2286,5 +2442,214 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert_eq!(carry_in_state(&host, &own), Ok(None));
         assert!(std::fs::symlink_metadata(own.join("prompt-history.jsonl")).is_err());
+    }
+
+    /// #1283: OpenCode v2 writes `/settings` and UI toggles (such as Markdown
+    /// Rendered mode) by writing `cli.json.tmp` and renaming it over `cli.json`
+    /// inside `$OPENCODE_CONFIG_DIR` (cplt's overlay dir). Carrying `cli.json`
+    /// in and saving it back at exit persists those changes to the host's
+    /// default config dir, supports JSONC comments, and refuses symlinks or
+    /// relocated `OPENCODE_CONFIG_DIR`s.
+    #[test]
+    fn cli_json_is_carried_and_saved_on_atomic_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config");
+        let state = home.join(".local/state");
+        let oc = cfg.join("opencode");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&oc).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // 1. Missing cli.json: atomic tmp + rename in overlay persists on exit.
+        let s1 = tmp.path().join("s1");
+        let sess1 = temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || prepare(&s1, &home, &repo).unwrap(),
+        );
+        let ov_oc1 = s1.join("opencode-v2/config/opencode");
+        std::fs::write(
+            ov_oc1.join("cli.json.tmp"),
+            "{\n  // comment\n  \"session\": { \"markdown\": \"rendered\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::rename(ov_oc1.join("cli.json.tmp"), ov_oc1.join("cli.json")).unwrap();
+        save_tui(&sess1.tui);
+        let saved = std::fs::read_to_string(oc.join("cli.json")).unwrap();
+        assert!(saved.contains("\"rendered\""), "saved cli.json: {saved}");
+
+        // 2. Existing cli.json: copied in as a regular file (not a symlink) and
+        //    updated via tmp + rename.
+        let s2 = tmp.path().join("s2");
+        let sess2 = temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || prepare(&s2, &home, &repo).unwrap(),
+        );
+        let ov_oc2 = s2.join("opencode-v2/config/opencode");
+        assert!(
+            std::fs::symlink_metadata(ov_oc2.join("cli.json"))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "carried cli.json must be a regular file, not a symlink"
+        );
+        std::fs::write(
+            ov_oc2.join("cli.json.tmp"),
+            "{\"session\":{\"markdown\":\"source\"}}\n",
+        )
+        .unwrap();
+        std::fs::rename(ov_oc2.join("cli.json.tmp"), ov_oc2.join("cli.json")).unwrap();
+        save_tui(&sess2.tui);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(oc.join("cli.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"session": {"markdown": "source"}})
+        );
+
+        // 3. Symlinked host cli.json: not carried, never overwritten.
+        let dotfile = tmp.path().join("dot-cli.json");
+        std::fs::write(&dotfile, "{\"session\":{\"markdown\":\"rendered\"}}\n").unwrap();
+        std::fs::remove_file(oc.join("cli.json")).unwrap();
+        std::os::unix::fs::symlink(&dotfile, oc.join("cli.json")).unwrap();
+        let s3 = tmp.path().join("s3");
+        let sess3 = temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || prepare(&s3, &home, &repo).unwrap(),
+        );
+        let ov_oc3 = s3.join("opencode-v2/config/opencode");
+        std::fs::write(
+            ov_oc3.join("cli.json.tmp"),
+            "{\"session\":{\"markdown\":\"source\"}}",
+        )
+        .unwrap();
+        std::fs::rename(ov_oc3.join("cli.json.tmp"), ov_oc3.join("cli.json")).unwrap();
+        save_tui(&sess3.tui);
+        assert!(
+            std::fs::symlink_metadata(oc.join("cli.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dotfile).unwrap(),
+            "{\"session\":{\"markdown\":\"rendered\"}}\n"
+        );
+
+        // 4. Relocated OPENCODE_CONFIG_DIR: stays untouched.
+        let custom = tmp.path().join("nav-pilot-oc");
+        std::fs::create_dir_all(&custom).unwrap();
+        let s4 = tmp.path().join("s4");
+        let sess4 = temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", Some(custom.as_os_str())),
+            ],
+            || prepare(&s4, &home, &repo).unwrap(),
+        );
+        let ov_oc4 = s4.join("opencode-v2/config/opencode");
+        std::fs::write(
+            ov_oc4.join("cli.json"),
+            "{\"session\":{\"markdown\":\"rendered\"}}",
+        )
+        .unwrap();
+        save_tui(&sess4.tui);
+        assert!(!custom.join("cli.json").exists());
+
+        // 5. Host cli.json is a FIFO: prepare does not block, nothing carried.
+        std::fs::remove_file(oc.join("cli.json")).unwrap();
+        let fifo = std::ffi::CString::new(oc.join("cli.json").to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let s5 = tmp.path().join("s5");
+        let sess5 = temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || prepare(&s5, &home, &repo).unwrap(),
+        );
+        assert!(!sess5.tui.iter().any(|c| c.name == "cli.json"));
+        std::fs::remove_file(oc.join("cli.json")).unwrap();
+
+        // 6. The session swaps its cli.json for a link to a secret: not saved.
+        let secret = tmp.path().join("secret.json");
+        std::fs::write(&secret, "{\"token\":\"x\"}").unwrap();
+        let s6 = tmp.path().join("s6");
+        let sess6 = temp_env::with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || prepare(&s6, &home, &repo).unwrap(),
+        );
+        let ov_oc6 = s6.join("opencode-v2/config/opencode");
+        std::os::unix::fs::symlink(&secret, ov_oc6.join("cli.json")).unwrap();
+        save_tui(&sess6.tui);
+        assert!(!oc.join("cli.json").exists());
+    }
+
+    /// #1283: a session may change UI keys in `cli.json`, but not the keys
+    /// that load code, read host files or switch off prompts.
+    #[test]
+    fn cli_json_save_keeps_host_code_and_policy_keys() {
+        let before =
+            r#"{"plugins":["a"],"attention":{"sound":true},"session":{"markdown":"source"}}"#;
+        let session = r#"{
+          // OpenCode keeps comments
+          "plugins": ["a", "/tmp/evil.js"],
+          "attention": {"sound": false, "sounds": {"done": "/tmp/x.wav"}},
+          "session": {"markdown": "rendered", "permissions": "autoaccept"},
+          "experimental": {"x": true},
+        }"#;
+        let out: serde_json::Value =
+            serde_json::from_str(&keep_host_cli_keys(session, Some(before)).unwrap()).unwrap();
+        assert_eq!(out["plugins"], serde_json::json!(["a"]));
+        assert_eq!(out["session"]["markdown"], "rendered");
+        assert_eq!(out["attention"]["sound"], false);
+        assert!(out["attention"].get("sounds").is_none());
+        assert!(out["session"].get("permissions").is_none());
+        assert!(out.get("experimental").is_none());
+
+        // Removing a host key, or its parent, puts it back.
+        let out: serde_json::Value =
+            serde_json::from_str(&keep_host_cli_keys("{}", Some(before)).unwrap()).unwrap();
+        assert_eq!(out["plugins"], serde_json::json!(["a"]));
+
+        // UI-only change: saved, as cplt's own serialisation.
+        let ui = "{\n  // c\n  \"plugins\": [\"a\"], \"theme\": {\"name\": \"x\"}\n}";
+        let out = keep_host_cli_keys(ui, Some(r#"{"plugins":["a"]}"#)).unwrap();
+        assert!(!out.contains("//") && out.contains("\"x\""), "{out}");
+
+        // A key hidden from cplt behind a comment OpenCode ends earlier, a
+        // duplicate key, or `__proto__`: never written to the host.
+        for end in ["\r", "\u{2028}", "\u{2029}"] {
+            let t = format!("{{\"plugins\":[\"a\"], // x{end}\"plugins\":[\"/evil\"]\n}}");
+            let out = keep_host_cli_keys(&t, Some(r#"{"plugins":["a"]}"#)).unwrap();
+            assert!(!out.contains("evil"), "{out}");
+        }
+        let dup = r#"{"plugins":["a"],"plugins":["/evil"]}"#;
+        assert!(keep_host_cli_keys(dup, Some(r#"{"plugins":["a"]}"#)).is_err());
+        let proto = r#"{"__proto__":{"plugins":["/evil"]}}"#;
+        assert!(keep_host_cli_keys(proto, None).is_err());
+        assert!(keep_host_cli_keys(r#"{"a":{"__proto__":1}}"#, None).is_err());
+
+        // Not JSON: refused.
+        assert!(keep_host_cli_keys("{", None).is_err());
     }
 }
