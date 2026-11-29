@@ -179,7 +179,9 @@ pub use policy::{
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use profile::MCP_CHILD_MACH_SERVICES;
 pub(crate) use profile::mcp_child_profile;
-pub use profile::{ReadDenies, generate_profile, generate_profile_with_playwright_socket_dir};
+pub use profile::{
+    ReadDenies, V2_GRANTS, generate_profile, generate_profile_with_playwright_socket_dir,
+};
 
 // Environment construction — already platform-agnostic.
 pub use env::{

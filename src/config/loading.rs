@@ -1471,7 +1471,7 @@ impl Resolved {
             }
             crate::agent::Agent::OpenCode => {
                 out!(
-                    "{blue}[cplt]{nc}    Client cfg:    {yellow}writable{nc}    {dim}opencode.json(c), cli.json (if present), agent(s)/ in OpenCode config dir{nc}"
+                    "{blue}[cplt]{nc}    Client cfg:    {yellow}writable{nc}    {dim}opencode.json(c), cli.json (if present), agent(s)/ in the default OpenCode config dir{nc}"
                 );
             }
             _ => {}
