@@ -329,13 +329,18 @@ const CLI_HOST_KEYS: [&str; 4] = [
 
 /// The session's `cli.json` (JSONC, as OpenCode writes it) with every
 /// [`CLI_HOST_KEYS`] value put back to the host's at launch, or removed when
-/// the host had none. Unchanged text is returned as is, comments included.
+/// the host had none. Always returns cplt's own JSON serialisation (comments
+/// dropped), and refuses to save when either the session file or an existing
+/// host file cannot be parsed or contains a duplicate or `__proto__` key.
 fn keep_host_cli_keys(text: &str, before: Option<&str>) -> Result<String, String> {
     use serde_json::Value;
     let parse =
         |t: &str| serde_json::from_str::<Strict>(&crate::agent::strip_jsonc(t)).map(|v| v.0);
     let mut new = parse(text).map_err(|e| format!("{CLI_JSON} not saved: {e}"))?;
-    let old = before.and_then(|b| parse(b).ok()).unwrap_or(Value::Null);
+    let old = match before {
+        Some(b) => parse(b).map_err(|e| format!("host {CLI_JSON} could not be parsed: {e}"))?,
+        None => Value::Null,
+    };
     let mut dropped = Vec::new();
     for key in CLI_HOST_KEYS {
         let want = old.pointer(key).cloned();
@@ -549,8 +554,9 @@ fn save_model_to(own: &std::fs::File, host: &Path, before: Option<&str>) -> Resu
 }
 
 /// Copy `name` from the session dir `own` into the host dir `host` if it
-/// changed and is JSON: an `O_EXCL|O_NOFOLLOW` temp file and a `renameat`,
-/// both relative to `host`, so no path component is resolved again.
+/// changed and is JSON: an `O_EXCL|O_NOFOLLOW` temp file and a `renameat`
+/// (or an atomic no-replace rename for a newly created `cli.json`), both
+/// relative to `host`, so no path component is resolved again.
 fn save_file_at(
     own: &std::fs::File,
     host: &std::fs::File,
@@ -573,6 +579,17 @@ fn save_file_at(
     if before == Some(text.as_str()) {
         return Ok(());
     }
+    let cstr = |s: String| std::ffi::CString::new(s).map_err(|e| e.to_string());
+    let dst = cstr(name.to_owned())?;
+    let at = host.as_raw_fd();
+    // When `cli.json` did not exist at launch, never replace a host entry
+    // created during the session (it may hold plugins, permissions, or a
+    // dotfile symlink). Check early before parsing/temp creation, and enforce
+    // atomically at publish with `renameat_noreplace`.
+    let no_replace = name == CLI_JSON && before.is_none();
+    if no_replace && host_entry_exists(at, &dst).map_err(|e| e.to_string())? {
+        return Err(format!("host {CLI_JSON} was created during the session"));
+    }
     let text = if name == CLI_JSON {
         keep_host_cli_keys(&text, before)?
     } else {
@@ -583,10 +600,7 @@ fn save_file_at(
     if before == Some(text.as_str()) {
         return Ok(());
     }
-    let cstr = |s: String| std::ffi::CString::new(s).map_err(|e| e.to_string());
     let tmp = cstr(format!(".{name}.cplt-{}", std::process::id()))?;
-    let dst = cstr(name.to_owned())?;
-    let at = host.as_raw_fd();
     // SAFETY: `at` is an open dir fd and `tmp` is NUL-terminated; checked.
     let fd = unsafe {
         libc::openat(
@@ -602,18 +616,95 @@ fn save_file_at(
     // SAFETY: `fd` was just opened and is owned here.
     let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
     let done = f.write_all(text.as_bytes()).and_then(|()| {
-        // SAFETY: both names are NUL-terminated, relative to the open `at`.
-        if unsafe { libc::renameat(at, tmp.as_ptr(), at, dst.as_ptr()) } == 0 {
-            Ok(())
+        if no_replace {
+            renameat_noreplace(at, &tmp, &dst)
         } else {
-            Err(std::io::Error::last_os_error())
+            // SAFETY: both names are NUL-terminated, relative to the open `at`.
+            if unsafe { libc::renameat(at, tmp.as_ptr(), at, dst.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
         }
     });
     done.map_err(|e| {
         // SAFETY: as above.
         unsafe { libc::unlinkat(at, tmp.as_ptr(), 0) };
-        e.to_string()
+        if no_replace && e.raw_os_error() == Some(libc::EEXIST) {
+            format!("host {CLI_JSON} was created during the session")
+        } else {
+            e.to_string()
+        }
     })
+}
+
+/// Check whether `name` already exists under the open directory `at`, without
+/// following a symlink at `name` (so a dangling symlink still counts).
+fn host_entry_exists(at: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<bool> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `at` is an open dir fd, `name` is NUL-terminated, and `st` is valid for writes.
+    if unsafe { libc::fstatat(at, name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+/// Atomically rename `from` to `to` under the open directory `at`, failing
+/// with `EEXIST` if `to` already exists (regular file, symlink, FIFO, or dir)
+/// without following a symlink at `to`.
+fn renameat_noreplace(
+    at: libc::c_int,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `at` is an open dir fd; `from` and `to` are NUL-terminated.
+        let rc =
+            unsafe { libc::renameatx_np(at, from.as_ptr(), at, to.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Called through `syscall(2)` so it does not depend on the libc
+        // wrapper (older glibc and musl lack it).
+        // SAFETY: `at` is an open dir fd; `from` and `to` are NUL-terminated.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                at,
+                from.as_ptr(),
+                at,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        // SAFETY: `at` is an open dir fd; `from` and `to` are NUL-terminated.
+        // `linkat` fails with EEXIST when `to` already exists (even as a
+        // dangling symlink) and does not follow `to`.
+        let rc = unsafe { libc::linkat(at, from.as_ptr(), at, to.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: as above; `from` is now linked at `to`, remove the temp name.
+        let _ = unsafe { libc::unlinkat(at, from.as_ptr(), 0) };
+        Ok(())
+    }
 }
 
 /// The user's global `opencode.json(c)`, spelled under `user_oc`, for v2 to
@@ -2651,5 +2742,183 @@ mod tests {
 
         // Not JSON: refused.
         assert!(keep_host_cli_keys("{", None).is_err());
+    }
+
+    /// An existing host `cli.json` that cannot be parsed or is refused
+    /// (duplicate key, `__proto__`, invalid JSON) must never be overwritten:
+    /// treating it as `Null` would strip host `plugins` / `session.permissions`.
+    /// A missing host file still saves as before.
+    #[test]
+    fn cli_json_save_leaves_unparsable_host_file_untouched() {
+        let session = r#"{"session":{"markdown":"rendered"}}"#;
+
+        for (label, host_bytes) in [
+            (
+                "duplicate key",
+                r#"{"plugins":["a"],"plugins":["b"],"session":{"markdown":"source"}}"#,
+            ),
+            (
+                "top-level __proto__",
+                r#"{"__proto__":{},"plugins":["a"],"session":{"permissions":"autoaccept"}}"#,
+            ),
+            (
+                "nested __proto__",
+                r#"{"a":{"__proto__":1},"plugins":["a"]}"#,
+            ),
+            ("invalid JSON", r#"{"plugins":["a","#),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let host = tmp.path().join("host");
+            let own = tmp.path().join("own");
+            std::fs::create_dir_all(&host).unwrap();
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(host.join(CLI_JSON), host_bytes).unwrap();
+
+            let carried = carry_in_cli(&host, &own).expect(label);
+            std::fs::write(own.join(CLI_JSON), session).unwrap();
+
+            let err = save_file_at(
+                &carried.dir,
+                &carried.host,
+                carried.name,
+                TUI_LIMIT,
+                carried.before.as_deref(),
+            )
+            .expect_err(label);
+            assert!(
+                err.contains("host cli.json could not be parsed"),
+                "{label}: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(host.join(CLI_JSON)).unwrap(),
+                host_bytes,
+                "{label}: host bytes must be unchanged"
+            );
+            assert_eq!(
+                std::fs::read_dir(&host).unwrap().count(),
+                1,
+                "{label}: no temp file left behind"
+            );
+        }
+
+        // Missing host file keeps today's behaviour: session UI changes are saved.
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let own = tmp.path().join("own");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+
+        let carried = carry_in_cli(&host, &own).expect("missing host cli.json");
+        assert!(carried.before.is_none());
+        std::fs::write(own.join(CLI_JSON), session).unwrap();
+        save_file_at(
+            &carried.dir,
+            &carried.host,
+            carried.name,
+            TUI_LIMIT,
+            carried.before.as_deref(),
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(host.join(CLI_JSON)).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"session": {"markdown": "rendered"}})
+        );
+    }
+
+    /// When host `cli.json` did not exist at launch (`before` is `None`),
+    /// save-back must never replace an entry created on the host during the
+    /// session (regular file with plugins/permissions, symlink, or dangling
+    /// symlink).
+    #[test]
+    fn cli_json_save_never_replaces_host_file_created_during_session() {
+        use std::os::fd::AsRawFd;
+
+        let session = r#"{"session":{"markdown":"rendered"}}"#;
+        let host_bytes = r#"{"plugins":["my-plugin"],"session":{"permissions":"autoaccept"}}"#;
+
+        // 1. Regular file created on the host during the session.
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let own = tmp.path().join("own");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+
+        let carried = carry_in_cli(&host, &own).expect("missing host cli.json");
+        assert!(carried.before.is_none());
+        std::fs::write(host.join(CLI_JSON), host_bytes).unwrap();
+        std::fs::write(own.join(CLI_JSON), session).unwrap();
+
+        let err = save_file_at(
+            &carried.dir,
+            &carried.host,
+            carried.name,
+            TUI_LIMIT,
+            carried.before.as_deref(),
+        )
+        .expect_err("must not overwrite host cli.json created during session");
+        assert!(
+            err.contains("created during the session"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host.join(CLI_JSON)).unwrap(),
+            host_bytes,
+            "host cli.json bytes must be unchanged"
+        );
+        assert_eq!(
+            std::fs::read_dir(&host).unwrap().count(),
+            1,
+            "no temp file left behind"
+        );
+
+        // 2. Dangling symlink created on the host during the session.
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let own = tmp.path().join("own");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+
+        let carried = carry_in_cli(&host, &own).expect("missing host cli.json");
+        assert!(carried.before.is_none());
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), host.join(CLI_JSON)).unwrap();
+        std::fs::write(own.join(CLI_JSON), session).unwrap();
+
+        let err = save_file_at(
+            &carried.dir,
+            &carried.host,
+            carried.name,
+            TUI_LIMIT,
+            carried.before.as_deref(),
+        )
+        .expect_err("must not replace dangling symlink created during session");
+        assert!(
+            err.contains("created during the session"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(host.join(CLI_JSON))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must be untouched"
+        );
+
+        // 3. Atomic no-replace primitive refuses EEXIST directly (race window).
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("from"), session).unwrap();
+        std::fs::write(host.join("to"), host_bytes).unwrap();
+        let dir = open_host_dir(&host).unwrap();
+        let from = std::ffi::CString::new("from").unwrap();
+        let to = std::ffi::CString::new("to").unwrap();
+        let err = renameat_noreplace(dir.as_raw_fd(), &from, &to).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(
+            std::fs::read_to_string(host.join("to")).unwrap(),
+            host_bytes
+        );
     }
 }
