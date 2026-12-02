@@ -36,9 +36,11 @@ allowed() {
 \.cargo|\
 \.rustup|\
 \.cache/(sccache|pip|node|uv)|\
-Library/Caches/(sccache|pip|node|uv|ms-playwright)\
+Library/Caches/(sccache|pip|node|uv|ms-playwright)|\
+Library/Preferences/(MSBuild_[^/]*|com\.apple\.CrashReporter|com\.apple\.ReportCrash|com\.google\.chrome\.for\.testing)\.plist\
 )(/|\$)"
 }
+# Library/Preferences/*.plist: written by macOS daemons and toolchains during a run, not by cplt.
 # .cplt-test-home-<pid>: the documented scratch prefix.
 # .cargo, .rustup: cargo and rustup state (registry, toolchains).
 # sccache, pip, node, uv, ms-playwright: build/probe tool caches CI may fill.
