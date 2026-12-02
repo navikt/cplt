@@ -329,13 +329,18 @@ const CLI_HOST_KEYS: [&str; 4] = [
 
 /// The session's `cli.json` (JSONC, as OpenCode writes it) with every
 /// [`CLI_HOST_KEYS`] value put back to the host's at launch, or removed when
-/// the host had none. Unchanged text is returned as is, comments included.
+/// the host had none. Always returns cplt's own JSON serialisation (comments
+/// dropped), and refuses to save when either the session file or an existing
+/// host file cannot be parsed or contains a duplicate or `__proto__` key.
 fn keep_host_cli_keys(text: &str, before: Option<&str>) -> Result<String, String> {
     use serde_json::Value;
     let parse =
         |t: &str| serde_json::from_str::<Strict>(&crate::agent::strip_jsonc(t)).map(|v| v.0);
     let mut new = parse(text).map_err(|e| format!("{CLI_JSON} not saved: {e}"))?;
-    let old = before.and_then(|b| parse(b).ok()).unwrap_or(Value::Null);
+    let old = match before {
+        Some(b) => parse(b).map_err(|e| format!("host {CLI_JSON} could not be parsed: {e}"))?,
+        None => Value::Null,
+    };
     let mut dropped = Vec::new();
     for key in CLI_HOST_KEYS {
         let want = old.pointer(key).cloned();
@@ -2651,5 +2656,88 @@ mod tests {
 
         // Not JSON: refused.
         assert!(keep_host_cli_keys("{", None).is_err());
+    }
+
+    /// An existing host `cli.json` that cannot be parsed or is refused
+    /// (duplicate key, `__proto__`, invalid JSON) must never be overwritten:
+    /// treating it as `Null` would strip host `plugins` / `session.permissions`.
+    /// A missing host file still saves as before.
+    #[test]
+    fn cli_json_save_leaves_unparsable_host_file_untouched() {
+        let session = r#"{"session":{"markdown":"rendered"}}"#;
+
+        for (label, host_bytes) in [
+            (
+                "duplicate key",
+                r#"{"plugins":["a"],"plugins":["b"],"session":{"markdown":"source"}}"#,
+            ),
+            (
+                "top-level __proto__",
+                r#"{"__proto__":{},"plugins":["a"],"session":{"permissions":"autoaccept"}}"#,
+            ),
+            (
+                "nested __proto__",
+                r#"{"a":{"__proto__":1},"plugins":["a"]}"#,
+            ),
+            ("invalid JSON", r#"{"plugins":["a","#),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let host = tmp.path().join("host");
+            let own = tmp.path().join("own");
+            std::fs::create_dir_all(&host).unwrap();
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(host.join(CLI_JSON), host_bytes).unwrap();
+
+            let carried = carry_in_cli(&host, &own).expect(label);
+            std::fs::write(own.join(CLI_JSON), session).unwrap();
+
+            let err = save_file_at(
+                &carried.dir,
+                &carried.host,
+                carried.name,
+                TUI_LIMIT,
+                carried.before.as_deref(),
+            )
+            .expect_err(label);
+            assert!(
+                err.contains("host cli.json could not be parsed"),
+                "{label}: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(host.join(CLI_JSON)).unwrap(),
+                host_bytes,
+                "{label}: host bytes must be unchanged"
+            );
+            assert_eq!(
+                std::fs::read_dir(&host).unwrap().count(),
+                1,
+                "{label}: no temp file left behind"
+            );
+        }
+
+        // Missing host file keeps today's behaviour: session UI changes are saved.
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let own = tmp.path().join("own");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+
+        let carried = carry_in_cli(&host, &own).expect("missing host cli.json");
+        assert!(carried.before.is_none());
+        std::fs::write(own.join(CLI_JSON), session).unwrap();
+        save_file_at(
+            &carried.dir,
+            &carried.host,
+            carried.name,
+            TUI_LIMIT,
+            carried.before.as_deref(),
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(host.join(CLI_JSON)).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"session": {"markdown": "rendered"}})
+        );
     }
 }
