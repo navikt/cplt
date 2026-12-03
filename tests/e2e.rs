@@ -10277,13 +10277,15 @@ paths = [
             String::from_utf8_lossy(&out.stderr).to_string()
         };
         let before = launch(&repo);
-        assert!(!before.contains("now resolve somewhere other"), "{before}");
+        assert!(!before.contains("now points somewhere other"), "{before}");
 
         std::fs::remove_file(repo.join("link")).unwrap();
         std::os::unix::fs::symlink("b", repo.join("link")).unwrap();
         let after = launch(&repo);
         assert!(
-            after.contains("now resolve somewhere other than when they were approved: allow.read"),
+            after.contains(
+                "allow.read in .cplt.toml now points somewhere other than what you approved"
+            ) && after.contains("cplt trust accept allow.read"),
             "{after}"
         );
 
