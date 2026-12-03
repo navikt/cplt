@@ -349,7 +349,7 @@ pub fn generate_session_brief(facts: &BriefFacts) -> String {
          command and path, and suggest the config key below.\n",
     );
     // The git error names neither cplt nor a way out (#1289): name it here.
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "linux") {
         out.push_str(
             "- `git clone` or `git init` into a new directory under the project or a \
              writable grant fails with `Operation not permitted` on `.git/config`: a new \
