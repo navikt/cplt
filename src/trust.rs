@@ -53,7 +53,7 @@ pub fn approved_identity(project_dir: &Path, remote: &str) -> RepoIdentity {
     RepoIdentity {
         remote: remote.to_string(),
         path: project_dir.to_string_lossy().into_owned(),
-        git_dir: crate::discover::git_dir_of(project_dir)
+        git_dir: crate::discover::verified_git_dir_of(project_dir)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
     }
@@ -715,12 +715,15 @@ pub fn repos_diff<'a>(before: &'a [String], now: &'a [String]) -> (Vec<&'a str>,
 /// gate decides that a worktree is the launch repository. One approval
 /// therefore covers them all, and a separate clone still has to approve.
 ///
-/// Anything git itself considers the same repository is the same repository
-/// here, including a directory whose `.git` file points at one. That directory
-/// gets the victim's committed `.cplt.toml` too — `[propose]` is read from
-/// `HEAD`, not the working tree — so it can only ever inherit an approval for
-/// the exact values the user reviewed, which is the guarantee the content hash
-/// already carries.
+/// The repository is the one [`crate::discover::verified_git_dir_of`]
+/// confirms, not merely the one git reports. A `.git` pointer file or a
+/// `commondir` file sits in the checkout and can name any repository; it counts
+/// only when the named repository points back (a linked worktree git created)
+/// or the git dir lies inside the checkout. Otherwise the directory has no
+/// repository identity here, and an approval recorded with one never applies.
+/// A checkout whose own layout is not confirmed (a submodule, or a separate
+/// git dir outside the checkout) is approved by path instead: `cplt trust
+/// accept` there records no git dir.
 ///
 /// The value pinning is untouched and does the per-branch work the worktree
 /// workflow needs: a worktree on a branch that *changed* `[propose]` has a
@@ -760,14 +763,14 @@ pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
         let Ok(approved_repo) = std::fs::canonicalize(Path::new(&entry.repo.git_dir)) else {
             return false;
         };
-        return crate::discover::git_dir_of(project_dir) == Some(approved_repo);
+        return crate::discover::verified_git_dir_of(project_dir) == Some(approved_repo);
     }
     if entry.repo.path.is_empty() {
         return false;
     }
     // Legacy entry: resolve the repository from the recorded checkout path.
-    if let Some(approved_repo) = crate::discover::git_dir_of(Path::new(&entry.repo.path))
-        && crate::discover::git_dir_of(project_dir) == Some(approved_repo)
+    if let Some(approved_repo) = crate::discover::verified_git_dir_of(Path::new(&entry.repo.path))
+        && crate::discover::verified_git_dir_of(project_dir) == Some(approved_repo)
     {
         return true;
     }
@@ -1974,6 +1977,41 @@ approved_at = "2026-05-01T12:00:00Z"
                 ..Default::default()
             }),
             "an approval whose repository is gone is"
+        );
+
+        // A `.git` pointer file naming the approved repository, written by
+        // hand rather than by `git worktree add`, is not confirmed by that
+        // repository and must not inherit its approval.
+        let pointer = base.path().join("pointer");
+        std::fs::create_dir(&pointer).expect("mkdir");
+        std::fs::write(
+            pointer.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .expect("write pointer");
+        assert!(
+            !approved_path_matches(&entry, &pointer),
+            "an unconfirmed .git pointer must not bind to the approved repository"
+        );
+        assert!(
+            approved_identity(&pointer, "github.com/navikt/repo")
+                .git_dir
+                .is_empty(),
+            "and approving there records no repository"
+        );
+
+        // A plain repository whose `commondir` file names the approved one.
+        let steered = base.path().join("steered");
+        std::fs::create_dir(&steered).expect("mkdir");
+        git(&["init", "--quiet"], &steered);
+        std::fs::write(
+            steered.join(".git/commondir"),
+            format!("{}\n", repo.join(".git").display()),
+        )
+        .expect("write commondir");
+        assert!(
+            !approved_path_matches(&entry, &steered),
+            "a steered commondir must not bind to the approved repository"
         );
 
         // A directory that is not a repository at all resolves to nothing, and

@@ -2037,6 +2037,33 @@ pub fn git_common_dir(
     (None, Some(problem))
 }
 
+/// The repository behind `dir`, as [`git_dir_of`] reports it, but only when
+/// the layout that names it is one git itself wrote: a plain `.git` directory,
+/// or a `.git` pointer that [`worktree_common_dir`] confirms (inside the
+/// checkout, or a linked worktree whose admin dir points back at it).
+///
+/// `None` for a pointer file or link the target repository does not confirm,
+/// and for a `commondir` steered at another repository. Both are files in the
+/// checkout the agent can write, so anything that binds to a repository
+/// identity (the trust store) must not take their word for it.
+#[must_use]
+pub fn verified_git_dir_of(dir: &Path) -> Option<PathBuf> {
+    match worktree_common_dir(dir) {
+        Err(_) => None,
+        Ok(Some(common)) => Some(common),
+        Ok(None) => {
+            let common = git_dir_of(dir)?;
+            // A plain repository: git dir and common dir are the same place.
+            // A steered `commondir` makes them differ and is refused.
+            let git_dir = crate::git::output(dir, &["rev-parse", "--absolute-git-dir"])
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+                .and_then(|p| std::fs::canonicalize(p).ok())?;
+            (git_dir == common).then_some(common)
+        }
+    }
+}
+
 /// The shared git dir of a linked worktree or separate gitdir, with a steered
 /// `commondir` rejected. `None` for a plain repo, whose `.git` the project grant
 /// already covers. `Err` when the project's `.git` file points outside the

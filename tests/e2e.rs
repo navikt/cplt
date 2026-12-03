@@ -7815,6 +7815,166 @@ paths = [
         let _ = std::fs::remove_dir_all(&mine);
     }
 
+    /// One approval covers every worktree (#516), so `trust revoke repos` from
+    /// a second worktree must withdraw the root that `trust accept` wrote into
+    /// the main checkout's local config, not only delete the approval.
+    #[test]
+    fn e2e_revoke_repos_from_a_worktree_unlinks_in_the_main_checkout() {
+        let (repo, config_file) = make_trust_repo(
+            "revoke-from-worktree",
+            "[propose]\nrepos = [\"navikt/e2e-model\"]\n",
+        );
+        let parent = repo.parent().expect("parent").to_path_buf();
+        // With an origin, so every worktree shares one trust entry (#516).
+        let out = git_cmd(&repo)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/navikt/e2e-wt",
+            ])
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "remote add failed");
+        let model = parent.join("e2e-model");
+        std::fs::create_dir_all(&model).expect("mkdir");
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:navikt/e2e-model.git",
+            ],
+        ] {
+            let out = git_cmd(&model).args(&args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "repos"])
+            .output()
+            .expect("accept runs");
+        assert!(
+            out.status.success(),
+            "accept failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let roots = || {
+            let out = trust_cmd(&repo, &config_file)
+                .args(["config", "get", "sandbox.repo_dirs"])
+                .output()
+                .expect("config get runs");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(roots().contains("e2e-model"), "approval links it");
+
+        let wt = parent.join("wt");
+        let out = git_cmd(&repo)
+            .args(["worktree", "add", "--quiet", "-b", "b2"])
+            .arg(&wt)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "worktree add failed");
+        let out = trust_cmd(&wt, &config_file)
+            .args(["trust", "revoke", "repos"])
+            .output()
+            .expect("revoke runs");
+        assert!(
+            out.status.success(),
+            "revoke failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = roots();
+        assert!(
+            !after.contains("e2e-model"),
+            "revoking from a worktree must remove the grant in the main checkout: {after}"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// The trust file is keyed by origin, which any clone can claim. A
+    /// different repository naming the same origin must not be able to revoke
+    /// the approval granted in the real one.
+    #[test]
+    fn e2e_revoke_from_a_different_repository_with_the_same_origin_is_refused() {
+        let toml = "[propose]\nallow_localhost_any = true\n";
+        let (repo, config_file) = make_trust_repo("revoke-foreign", toml);
+        let other = repo.parent().expect("parent").join("other");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        std::fs::write(other.join(".cplt.toml"), toml).expect("write");
+        for (dir, args) in [
+            (
+                &repo,
+                vec![
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/navikt/e2e-foreign",
+                ],
+            ),
+            (&other, vec!["init", "--quiet"]),
+            (
+                &other,
+                vec![
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/navikt/e2e-foreign",
+                ],
+            ),
+            (&other, vec!["add", ".cplt.toml"]),
+            (
+                &other,
+                vec![
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "x",
+                ],
+            ),
+        ] {
+            let out = git_cmd(dir).args(&args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let out = trust_cmd(&other, &config_file)
+            .args(["trust", "revoke", "--all"])
+            .output()
+            .expect("revoke runs");
+        assert!(
+            !out.status.success(),
+            "a foreign clone revoked the approval"
+        );
+
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("\"approved\""),
+            "approval survives: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().expect("parent"));
+    }
+
     /// #978/#979: approving a repository that is not on this machine, without
     /// a terminal, prints a concrete clone command, clones nothing and does not
     /// claim success. A fake `gh` and `git` first on PATH record any call; the

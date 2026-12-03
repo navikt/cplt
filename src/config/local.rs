@@ -465,6 +465,59 @@ pub fn set_linked_identity(
     )
 }
 
+/// Remove `entry` from `sandbox.repo_dirs` in `project_dir`'s local config,
+/// and its `[linked]` record. `entry` is compared after `~` expansion. Returns
+/// whether anything was removed. Edits only an existing file, like
+/// [`set_linked_identity`], so `cplt trust revoke` can withdraw a root from
+/// another checkout of the same repository without adopting its file.
+pub fn remove_repo_dir(project_dir: &Path, entry: &str) -> Result<bool, ConfigError> {
+    let Some(path) = local_path(project_dir) else {
+        return Ok(false);
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if super::error::is_absent(&e, &path) => return Ok(false),
+        Err(source) => return Err(ConfigError::Read { path, source }),
+    };
+    let mut doc =
+        raw.parse::<toml_edit::DocumentMut>()
+            .map_err(|source| ConfigError::TomlEditParse {
+                path: path.display().to_string(),
+                source,
+            })?;
+    let wanted = super::expand_tilde(entry);
+    let mut removed = Vec::new();
+    if let Some(list) = doc
+        .get_mut("sandbox")
+        .and_then(|t| t.get_mut("repo_dirs"))
+        .and_then(toml_edit::Item::as_array_mut)
+    {
+        list.retain(|v| {
+            let hit = v.as_str().is_some_and(|s| super::expand_tilde(s) == wanted);
+            if hit {
+                removed.push(v.as_str().unwrap_or_default().to_string());
+            }
+            !hit
+        });
+    }
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    if let Some(table) = doc
+        .get_mut(LINKED_TABLE)
+        .and_then(toml_edit::Item::as_table_mut)
+    {
+        for written in &removed {
+            table.remove(written);
+        }
+    }
+    super::editing::write_document_atomically(
+        &local_write_path(project_dir).ok_or(ConfigError::NoHome)?,
+        &doc,
+    )?;
+    Ok(true)
+}
+
 /// Stamp the `[local]` header onto a document about to be written.
 ///
 /// `remote` is written through [`crate::trust::canonical_remote`], the exact
