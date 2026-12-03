@@ -109,8 +109,10 @@ fn object_at<'a>(map: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut M
 
 /// The GitHub MCP entries in the config files the user controls: the config
 /// dir (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`), `OPENCODE_CONFIG`
-/// and `OPENCODE_CONFIG_CONTENT`. Project files are agent-writable and never
-/// count: an agent must not be able to switch on spending the user's token.
+/// and `OPENCODE_CONFIG_CONTENT`. Project files never count. The default
+/// dir's `opencode.json(c)` is agent-writable (#1282), which is accepted: an
+/// entry only switches on the fixed read-only, lockdown endpoint, never a
+/// different upstream or wider access (see `opencode_v2::config_dir_writable`).
 /// `nav-pilot mcp enable --client opencode` writes the user config dir.
 pub fn configured_servers(
     dirs: &[PathBuf],

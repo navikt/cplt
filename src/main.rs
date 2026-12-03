@@ -8417,6 +8417,12 @@ fn assemble_sandbox(
             bad.display(),
         );
     }
+    agent::check_nested_writable_dirs(&agent_dirs, unsafe { libc::getuid() })
+        .map_err(anyhow::Error::msg)?;
+    if active_agent == agent::Agent::Copilot {
+        agent::check_copilot_hooks_dir(home_dir, unsafe { libc::getuid() })
+            .map_err(anyhow::Error::msg)?;
+    }
     // Pre-create agent directories before entering sandbox.
     // Agents like OpenCode crash if their data/config dirs don't exist,
     // and the sandbox may block mkdir on parent paths.
@@ -9094,6 +9100,7 @@ fn build_sandbox_config<'a>(
         refuse_unenforced: resolved.refuse_unenforced,
         proxy_enabled: resolved.with_proxy,
         deny_key_files_by_extension: resolved.deny_key_files_by_extension,
+        strict_macos_reads: resolved.strict_macos_reads,
         protect_pnpm_config: resolved.protect_pnpm_config,
         deny_copilot_dir_exec: resolved.deny_copilot_dir_exec,
         allow_copilot_host_persistence: resolved.allow_copilot_host_persistence,
@@ -13157,6 +13164,28 @@ fn run_config_set_via(
     if let Err(e) = result {
         ui::error(&e.to_string());
         return ExitCode::FAILURE;
+    }
+
+    // With sandbox.strict_macos_reads on, a grant on a personal-app cache is
+    // refused at launch; refuse the write that would create that pair, in
+    // either order (#306).
+    if !unset
+        && matches!(
+            key,
+            "allow.read" | "allow.write" | "sandbox.strict_macos_reads"
+        )
+    {
+        let strict_global = local_project.is_some()
+            && config::Config::load_file()
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.config.sandbox.strict_macos_reads == Some(true));
+        let table: toml::Table = doc.to_string().parse().unwrap_or_default();
+        let refusals = config::strict_cache_grant_refusals(&table, strict_global);
+        if !refusals.is_empty() {
+            ui::error(&format!("{}\n  Nothing was written.", refusals.join("\n")));
+            return ExitCode::FAILURE;
+        }
     }
 
     // A repository set that is already invalid must not reach the file. The
@@ -17441,6 +17470,7 @@ mod tests {
             refuse_unenforced: false,
             proxy_enabled: false,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,

@@ -399,17 +399,17 @@ pub fn writable_on_or_under_except(
     if let Some((_, tree)) = writable_tree_on_path(policy, home, path) {
         return Some(tree);
     }
-    let own_file = |p: &Path| {
+    let own_entry = |p: &Path| {
         exempt.iter().any(|e| e == p)
             && match p.symlink_metadata() {
-                Ok(m) => m.is_file(),
+                Ok(m) => m.is_file() || m.is_dir(),
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             }
     };
     policy
         .fs_rules
         .iter()
-        .find(|r| r.access.write && rule_inside(&r.path, path) && !own_file(&r.path))
+        .find(|r| r.access.write && rule_inside(&r.path, path) && !own_entry(&r.path))
         .map(|r| r.path.clone())
 }
 
