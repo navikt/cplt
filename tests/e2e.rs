@@ -13800,6 +13800,14 @@ paths = [
                 cfg.to_string(),
             )
             .unwrap();
+            // OpenCode 2.3.2's "What's new" dialog covers the footer the TUI
+            // smoke waits for. It shows when prompt-history.jsonl exists at
+            // connect, which the TUI creates itself, so it raced (#1255).
+            std::fs::write(
+                home.h.join(".config/opencode/cli.json"),
+                r#"{"highlights": false}"#,
+            )
+            .unwrap();
             Some(Smoke {
                 home,
                 bin,
@@ -13959,6 +13967,8 @@ paths = [
             };
             drop(master);
             let _ = reader.join();
+            // Fails if `highlights: false` stops reaching the TUI (#1255).
+            assert!(!text().contains("What's new"), "{}", text());
             s.check(status.code(), &text(), &["POST /mcp"]);
         }
 
