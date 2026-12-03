@@ -8094,6 +8094,219 @@ paths = [
         let _ = std::fs::remove_dir_all(&parent);
     }
 
+    /// A repository with an origin, a sibling `e2e-model` and a worktree `wt`,
+    /// for the revoke-scope tests.
+    fn revoke_scope_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (repo, config_file) =
+            make_trust_repo(label, "[propose]\nrepos = [\"navikt/e2e-model\"]\n");
+        let parent = repo.parent().expect("parent").to_path_buf();
+        let model = parent.join("e2e-model");
+        std::fs::create_dir_all(&model).expect("mkdir");
+        for (dir, args) in [
+            (
+                &repo,
+                vec![
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/navikt/e2e-scope",
+                ],
+            ),
+            (&model, vec!["init", "--quiet"]),
+            (
+                &model,
+                vec![
+                    "remote",
+                    "add",
+                    "origin",
+                    "git@github.com:navikt/e2e-model.git",
+                ],
+            ),
+        ] {
+            let out = git_cmd(dir).args(&args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let wt = parent.join("wt");
+        let out = git_cmd(&repo)
+            .args(["worktree", "add", "--quiet", "-b", "b2"])
+            .arg(&wt)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "worktree add failed");
+        (repo, wt, config_file)
+    }
+
+    fn run_ok(dir: &Path, config_file: &Path, args: &[&str]) -> String {
+        let out = trust_cmd(dir, config_file)
+            .args(args)
+            .output()
+            .expect("runs");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn roots_in(dir: &Path, config_file: &Path) -> String {
+        run_ok(dir, config_file, &["config", "get", "sandbox.repo_dirs"])
+    }
+
+    /// The same-path exception in `trust accept` is for the checkout that
+    /// approved. A different repository placed where a removed worktree stood
+    /// must not take over the live repository's approval.
+    #[test]
+    fn e2e_accept_at_a_removed_worktree_path_by_another_repository_is_refused() {
+        let toml = "[propose]\nallow_localhost_any = true\n";
+        let (repo, config_file) = make_trust_repo("samepath", toml);
+        let wt = repo.parent().unwrap().join("wt");
+        for args in [
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/navikt/e2e-samepath",
+            ],
+            vec![
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "b2",
+                wt.to_str().unwrap(),
+            ],
+        ] {
+            let out = git_cmd(&repo).args(&args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        run_ok(&wt, &config_file, &["trust", "accept", "--all"]);
+        let out = git_cmd(&repo)
+            .args(["worktree", "remove", "--force", wt.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree remove failed");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".cplt.toml"), toml).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/navikt/e2e-samepath",
+            ],
+            vec!["add", ".cplt.toml"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "x",
+            ],
+        ] {
+            let out = git_cmd(&wt).args(&args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let out = trust_cmd(&wt, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "another repository took over the approval"
+        );
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(v["state"], "approved", "the live repository keeps it: {v}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The checkout that approved `repos` is gone: revoke removes the root from
+    /// that checkout's local config and leaves the current checkout's
+    /// hand-linked root alone.
+    #[test]
+    fn e2e_revoke_after_the_approving_worktree_is_removed_keeps_the_hand_link() {
+        let (repo, wt, config_file) = revoke_scope_fixture("scope-gone");
+        run_ok(&wt, &config_file, &["trust", "accept", "repos"]);
+        run_ok(&repo, &config_file, &["link", "navikt/e2e-model"]);
+        let out = git_cmd(&repo)
+            .args(["worktree", "remove", "--force", wt.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree remove failed");
+        run_ok(&repo, &config_file, &["trust", "revoke", "repos"]);
+        assert!(
+            roots_in(&repo, &config_file).contains("e2e-model"),
+            "the hand-linked root in the main checkout stays"
+        );
+        let out = git_cmd(&repo)
+            .args(["worktree", "add", "--quiet"])
+            .arg(&wt)
+            .arg("b2")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree re-add failed");
+        assert!(
+            !roots_in(&wt, &config_file).contains("e2e-model"),
+            "the approval's root is gone from the removed worktree's config"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A linked record from before `checkout` was recorded names no writer.
+    /// Revoke must say where the root is still linked instead of staying quiet.
+    #[test]
+    fn e2e_revoke_of_a_legacy_linked_record_reports_what_is_left() {
+        let (repo, wt, config_file) = revoke_scope_fixture("scope-legacy");
+        run_ok(&repo, &config_file, &["trust", "accept", "repos"]);
+        run_ok(&wt, &config_file, &["link", "navikt/e2e-model"]);
+        // What an older cplt wrote after a later accept from the worktree.
+        let trust_dir = config_file.parent().unwrap().join("trust");
+        let file = std::fs::read_dir(&trust_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "toml"))
+            .expect("trust file");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let canon_repo = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        let canon_wt = std::fs::canonicalize(&wt).unwrap().display().to_string();
+        let text: String = text
+            .lines()
+            .filter(|l| !l.starts_with("checkout ="))
+            .map(|l| {
+                if l.starts_with("path = ") && l.contains(&canon_repo) {
+                    format!("path = {canon_wt:?}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        assert!(text.contains(&format!("path = {canon_wt:?}")), "{text}");
+        std::fs::write(&file, text).unwrap();
+        let out = run_ok(&repo, &config_file, &["trust", "revoke", "repos"]);
+        assert!(
+            roots_in(&repo, &config_file).contains("e2e-model")
+                && out.contains("still linked in")
+                && out.contains(&canon_repo),
+            "a root left in another checkout is reported: {out}"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// #978/#979: approving a repository that is not on this machine, without
     /// a terminal, prints a concrete clone command, clones nothing and does not
     /// claim success. A fake `gh` and `git` first on PATH record any call; the

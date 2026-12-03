@@ -2073,7 +2073,11 @@ pub fn verified_git_dir_of(dir: &Path) -> Option<PathBuf> {
                 Some(top) => std::fs::symlink_metadata(top.join(".git"))
                     .is_ok_and(|m| m.is_dir())
                     .then_some(common),
-                None => Some(common),
+                // A bare repository: `dir` must be inside it. A `.git` link
+                // to a bare repository also has no toplevel.
+                None => std::fs::canonicalize(dir)
+                    .is_ok_and(|d| d.starts_with(&common))
+                    .then_some(common),
             }
         }
     }
@@ -2133,10 +2137,15 @@ fn worktree_common_dir(project_dir: &Path) -> Result<Option<PathBuf>, PathBuf> {
     let top = crate::git::output(project_dir, &["rev-parse", "--show-toplevel"])
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .unwrap_or_else(|| {
-            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
-        });
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let project = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    // No toplevel means a bare repository. The project must then be inside it;
+    // a `.git` link in an ancestor naming a bare repository has no toplevel
+    // either, and would otherwise be granted from here.
+    if top.is_none() && !project.starts_with(&resolved) {
+        return Err(git_dir);
+    }
+    let top = top.unwrap_or(project);
     let entry = top.join(".git");
     let meta = std::fs::symlink_metadata(&entry);
     let is_link = meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
@@ -2674,6 +2683,44 @@ mod tests {
         let (grant, problem) = git_common_dir(home, &linked, &[]);
         assert_eq!(grant, None, "a linked .git must not grant a foreign repo");
         assert!(problem.is_some(), "link refusal must be reported");
+    }
+
+    /// A `.git` link in a parent naming a bare repository has no toplevel, so
+    /// a launch from a subdirectory must not be taken for a bare repository.
+    #[test]
+    fn git_common_dir_refuses_a_bare_link_from_a_subdir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = &std::fs::canonicalize(tmp.path()).expect("canonicalize tmp");
+        let home = home.as_path();
+        let bare = home.join("bare.git");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        if !git_in(&bare, &["init", "-q", "--bare"]) {
+            eprintln!("SKIPPED: git unavailable");
+            return;
+        }
+        let project = home.join("project");
+        std::fs::create_dir_all(project.join("sub")).expect("mkdir sub");
+        std::os::unix::fs::symlink(&bare, project.join(".git")).expect("symlink");
+        let (grant, _) = git_common_dir(home, &project.join("sub"), &[]);
+        assert_eq!(
+            grant, None,
+            "a bare repository behind a link must not be granted"
+        );
+        assert_eq!(
+            verified_git_dir_of(&project.join("sub")),
+            None,
+            "and has no verified identity"
+        );
+        assert_eq!(
+            verified_git_dir_of(&project),
+            None,
+            "nor at the link itself"
+        );
+        assert_eq!(
+            verified_git_dir_of(&bare),
+            std::fs::canonicalize(&bare).ok(),
+            "a bare repository is still itself"
+        );
     }
 
     /// The layout check must not break the case it exists to allow: a real

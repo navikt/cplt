@@ -793,7 +793,8 @@ pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
 
 /// Whether `cplt trust accept` or `revoke` run at `project_dir` may change
 /// `entry`: it covers this repository, its repository is gone, or this is the
-/// exact checkout path that approved it. The last case lets a checkout whose
+/// exact checkout path that approved it while git still reports the recorded
+/// repository there. The last case lets a checkout whose
 /// layout no longer verifies (a submodule, a separate git dir outside the
 /// checkout) rebind its own approval by path. `accept` still carries no stored
 /// key unless [`approved_path_matches`] holds, so that case grants nothing the
@@ -804,7 +805,12 @@ pub fn may_change(entry: &TrustEntry, project_dir: &Path) -> bool {
         || approval_is_orphaned(entry)
         || (!entry.repo.path.is_empty()
             && std::fs::canonicalize(&entry.repo.path)
-                .is_ok_and(|p| std::fs::canonicalize(project_dir).is_ok_and(|q| p == q)))
+                .is_ok_and(|p| std::fs::canonicalize(project_dir).is_ok_and(|q| p == q))
+            // Still the repository that approved, as git reports it: another
+            // repository placed at a removed worktree's path is not.
+            && (entry.repo.git_dir.is_empty()
+                || std::fs::canonicalize(&entry.repo.git_dir).ok()
+                    == crate::discover::git_dir_of(project_dir)))
 }
 
 /// Whether the repository an approval was granted in can no longer be resolved

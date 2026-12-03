@@ -15084,62 +15084,119 @@ fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo], appro
     for repo in linked {
         // The checkout the approval wrote into (#516: accept in one worktree,
         // revoke from another). Only there: the same path linked by hand in a
-        // different checkout is that user's grant, not this approval's.
-        let recorded = if repo.checkout.is_empty() {
-            approved_at
-        } else {
-            &repo.checkout
-        };
-        let checkout = same_repo_checkout(project_dir, Path::new(recorded));
-        let removed = match checkout
+        // different checkout is that user's grant, not this approval's. A
+        // record from before `checkout` existed names no writer, so it uses the
+        // last approver and reports every other checkout still holding the root.
+        let legacy = repo.checkout.is_empty();
+        let recorded = if legacy { approved_at } else { &repo.checkout };
+        let target = approval_checkout(project_dir, Path::new(recorded));
+        let shown_root = cplt::audit::escape_path(&repo.path);
+        let removed = match target
             .as_deref()
             .map(|c| (c, config::remove_repo_dir(c, &repo.path)))
         {
             Some((c, Ok(true))) => {
                 println!(
-                    "  • unlinking {} ({}) in {}",
+                    "  • unlinking {} ({shown_root}) in {}",
                     repo.identity,
-                    cplt::audit::escape_path(&repo.path),
                     cplt::audit::escape_path(&c.display().to_string())
                 );
                 true
             }
             Some((c, Err(e))) => {
                 ui::warn(&format!(
-                    "Could not unlink {} in {}: {e}",
-                    cplt::audit::escape_path(&repo.path),
+                    "Could not unlink {shown_root} in {}: {e}",
                     cplt::audit::escape_path(&c.display().to_string())
                 ));
                 true
             }
             _ => false,
         };
-        if !removed {
+        let mut left = Vec::new();
+        if legacy {
+            let target = target
+                .as_deref()
+                .and_then(|t| std::fs::canonicalize(t).ok());
+            for other in repo_checkouts(project_dir) {
+                if std::fs::canonicalize(&other).ok() != target && holds_root(&other, &repo.path) {
+                    left.push(other);
+                }
+            }
+        }
+        for other in &left {
+            ui::warn(&format!(
+                "{shown_root} is still linked in {}. This approval was recorded before cplt \
+                 tracked which checkout it wrote to, so it was left alone. If it is not yours, \
+                 run there: cplt config set --local sandbox.repo_dirs {shown_root} --unset",
+                cplt::audit::escape_path(&other.display().to_string())
+            ));
+        }
+        if !removed && left.is_empty() {
             // Not "already gone" — revoke cannot tell removed from renamed, and
             // asserting the safe reading is how a live grant gets reported as
             // withdrawn.
             ui::warn(&format!(
-                "{} is recorded as linked for {} but is not in the config of the checkout \
-                 that approved it. If it is still in scope, remove it by path.",
-                cplt::audit::escape_path(&repo.path),
+                "{shown_root} is recorded as linked for {} but is not in the config of the \
+                 checkout that approved it. If it is still in scope, remove it by path.",
                 repo.identity
             ));
         }
     }
 }
 
-/// `recorded` when it is `project_dir` itself or another checkout of the same
-/// repository, as [`cplt::discover::verified_git_dir_of`] confirms. A revoke
-/// never edits an unrelated checkout's config.
-fn same_repo_checkout(project_dir: &Path, recorded: &Path) -> Option<PathBuf> {
-    let here = std::fs::canonicalize(project_dir).ok();
-    let there = std::fs::canonicalize(recorded).ok();
-    if recorded.as_os_str().is_empty() || there.is_none() || there == here {
+/// The checkout whose local config an approval wrote a root into. `None` when
+/// `recorded` now holds a different repository: a revoke never edits an
+/// unrelated checkout's config. A checkout that is gone is still `recorded`:
+/// its local config is keyed on the path, so the root is removed where it was
+/// written rather than from the current checkout.
+fn approval_checkout(project_dir: &Path, recorded: &Path) -> Option<PathBuf> {
+    if recorded.as_os_str().is_empty() {
+        return Some(project_dir.to_path_buf());
+    }
+    let Ok(there) = std::fs::canonicalize(recorded) else {
+        return Some(recorded.to_path_buf());
+    };
+    if std::fs::canonicalize(project_dir).ok() == Some(there) {
         return Some(project_dir.to_path_buf());
     }
     let repo = cplt::discover::verified_git_dir_of(project_dir)?;
     (cplt::discover::verified_git_dir_of(recorded).as_ref() == Some(&repo))
         .then(|| recorded.to_path_buf())
+}
+
+/// Every checkout of `project_dir`'s verified repository that has a local
+/// config, `project_dir` included.
+fn repo_checkouts(project_dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![project_dir.to_path_buf()];
+    let Some(repo) = cplt::discover::verified_git_dir_of(project_dir) else {
+        return out;
+    };
+    let here = std::fs::canonicalize(project_dir).ok();
+    for (_, recorded) in config::list_local() {
+        let dir = PathBuf::from(&recorded);
+        if recorded.is_empty() || std::fs::canonicalize(&dir).ok() == here {
+            continue;
+        }
+        if cplt::discover::verified_git_dir_of(&dir).as_ref() == Some(&repo) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Whether `checkout`'s local config lists `root` in `sandbox.repo_dirs`.
+fn holds_root(checkout: &Path, root: &str) -> bool {
+    let wanted = config::expand_tilde(root);
+    config::load_local(checkout)
+        .ok()
+        .flatten()
+        .is_some_and(|l| {
+            l.config
+                .sandbox
+                .repo_dirs
+                .iter()
+                .any(|e| config::expand_tilde(e) == wanted)
+        })
 }
 
 /// `cplt trust accept` when the committed `.cplt.toml` proposes nothing.
