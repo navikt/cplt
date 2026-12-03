@@ -1321,6 +1321,12 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 
 **Commit signing:** `~/.ssh` and `~/.gnupg` are blocked, so GPG/SSH signing would fail. Rather than open private key directories, cplt injects `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` env vars that disable `commit.gpgsign` and `tag.gpgsign` inside the sandbox. Commits made by Copilot are unsigned, which is expected since users typically re-sign on merge or squash. Use `--allow-gpg-signing` to override this (see [GPG signing](#gpg-commit-signing)).
 
+## Standalone write grants on zsh cache files are refused
+
+`allow.write` on a zsh completion dump (`~/.zcompdump*`) or compiled rc file (`~/.zshrc.zwc`, `~/.zshenv.zwc`, `~/.zprofile.zwc`, `~/.zlogin.zwc`, `~/.zlogout.zwc`) in `$HOME` or `$ZDOTDIR` is now refused at `cplt config set` and at launch, even without a broader home write grant. A config that only listed `allow.write = ["~/.zcompdump"]` launched before and now fails to start.
+
+**Recovery:** remove the entry from `allow.write` (edit your config or run `cplt config set --unset allow.write`). If you need writable completion dumps inside the sandbox, point `compinit -d` at a directory under `~/.cache` (or `$TMPDIR`) and grant that directory instead.
+
 ## Linux: missing host-persistence directories appear empty
 
 With `sandbox.mask_missing_deny_paths = true` (set by `cplt config init` for

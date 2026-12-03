@@ -13486,10 +13486,7 @@ fn run_config_set_repo(
             .into_iter()
             .find(|(k, _, _)| *k == key)
         {
-            ui::error(&format!(
-                "{reason}\n  Name a specific path inside the repository, or a single file, \
-                 and run `cplt config set --repo {key}` again.\n  No changes were saved."
-            ));
+            ui::error(&format!("{reason}\n  No changes were saved."));
             return ExitCode::FAILURE;
         }
     }
