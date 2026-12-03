@@ -10053,6 +10053,149 @@ paths = [
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// The launch says so when an approved path now resolves elsewhere while
+    /// the text hash is unchanged (#1307), and stays silent before the retarget.
+    #[test]
+    fn e2e_launch_warns_when_an_approved_path_resolves_elsewhere() {
+        let (repo, config_file) =
+            make_trust_repo("launch-retarget", "[propose.allow]\nread = [\"link\"]\n");
+        std::fs::create_dir(repo.join("a")).unwrap();
+        std::fs::create_dir(repo.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", repo.join("link")).unwrap();
+        let accept = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(accept.status.success(), "{accept:?}");
+        let launch = |repo: &Path| {
+            let out = trust_cmd(repo, &config_file)
+                .args(["--print-profile"])
+                .output()
+                .expect("profile runs");
+            String::from_utf8_lossy(&out.stderr).to_string()
+        };
+        let before = launch(&repo);
+        assert!(!before.contains("now resolve somewhere other"), "{before}");
+
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", repo.join("link")).unwrap();
+        let after = launch(&repo);
+        assert!(
+            after.contains("now resolve somewhere other than when they were approved: allow.read"),
+            "{after}"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// An approval bound to another checkout of the same origin grants nothing
+    /// here, and its recorded `[deny]` entries are named, not applied (#1307).
+    #[test]
+    fn e2e_launch_names_recorded_deny_of_an_approval_for_another_checkout() {
+        let body = "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"secrets-dir\"]\n";
+        let (victim, config_file) = make_trust_repo("deny-other-victim", body);
+        let (other, _) = make_trust_repo(
+            "deny-other-checkout",
+            "[propose]\nallow_localhost_any = true\n",
+        );
+        for repo in [&victim, &other] {
+            git_cmd(repo)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/acme/deny-other.git",
+                ])
+                .output()
+                .unwrap();
+        }
+        let accept = trust_cmd(&victim, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(accept.status.success(), "{accept:?}");
+
+        let out = trust_cmd(&other, &config_file)
+            .args(["--print-profile"])
+            .output()
+            .expect("profile runs");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            stderr.contains("recorded [deny] entries this checkout does not have")
+                && stderr.contains("deny.paths \"secrets-dir\""),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains("secrets-dir"),
+            "a foreign approval's deny must not apply here: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(victim.parent().unwrap());
+        let _ = std::fs::remove_dir_all(other.parent().unwrap());
+    }
+
+    /// The drift warning says which `[deny]` entries only one copy has and
+    /// whether each is enforced: an entry only the working tree has is NOT
+    /// enforced unless the approval on file still records it (#1307).
+    #[test]
+    fn e2e_drift_warning_splits_enforced_and_unenforced_deny() {
+        let (repo, config_file) = make_trust_repo(
+            "drift-deny",
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"keep\", \"gone\"]\n",
+        );
+        let accept = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(accept.status.success(), "{accept:?}");
+        // HEAD drops "gone" (still enforced through the approval) and keeps "keep".
+        std::fs::write(
+            repo.join(".cplt.toml"),
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"keep\"]\n",
+        )
+        .unwrap();
+        git_cmd(&repo).args(["add", ".cplt.toml"]).output().unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "drop gone"])
+            .output()
+            .unwrap();
+        // The working tree brings "gone" back (recorded) and adds "fresh"
+        // (never approved), and drops "keep" (committed, so enforced).
+        std::fs::write(
+            repo.join(".cplt.toml"),
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"gone\", \"fresh\"]\n",
+        )
+        .unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["--print-profile"])
+            .output()
+            .expect("profile runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = |needle: &str| {
+            err.lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("no line with {needle:?}: {err}"))
+                .to_string()
+        };
+        let not_enforced = line("NOT enforced");
+        assert!(
+            not_enforced.contains("deny.paths \"fresh\"") && !not_enforced.contains("\"gone\""),
+            "{not_enforced}"
+        );
+        let kept = line("the approval on file still enforces it");
+        assert!(
+            kept.contains("deny.paths \"gone\"") && !kept.contains("\"fresh\""),
+            "{kept}"
+        );
+        let head_only = line("which the working-tree copy does not");
+        assert!(head_only.contains("deny.paths \"keep\""), "{head_only}");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     #[test]
     fn e2e_trust_content_hash_invalidation() {
         let (repo, config_file) = make_trust_repo(

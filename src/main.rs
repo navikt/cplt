@@ -14447,8 +14447,18 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         }
         Err(e) => return bare("invalid", format!("Failed to load .cplt.toml: {e}")),
     };
+    trust_show_json_loaded(project_dir, &loaded, drifted)
+}
+
+/// The tail of [`trust_show_json`], split out so a test can hand it a
+/// snapshot whose paths have since moved.
+fn trust_show_json_loaded(
+    project_dir: &std::path::Path,
+    loaded: &repo_config::LoadedRepoConfig,
+    drifted: bool,
+) -> serde_json::Value {
     let entry = trust::load_trust(project_dir);
-    let st = trust_state(project_dir, &loaded, entry.as_ref());
+    let st = trust_state(project_dir, loaded, entry.as_ref());
     let propose = &loaded.config.propose;
     let proposed: Vec<serde_json::Value> = st
         .proposed
@@ -14474,7 +14484,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         // Withheld like the text view's when the paths resolve differently
         // now than in the snapshot every other field here describes.
         "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead
-            && !targets_moved(&loaded))
+            && !targets_moved(loaded))
             .then(|| trust::reviewed_hash(propose, &loaded.config.deny, &loaded.targets)),
         "drifted": drifted,
         "message": st.message,
@@ -21870,6 +21880,94 @@ mod tests {
             "{shown}"
         );
         assert!(targets_moved(&loaded));
+    }
+
+    /// A committed repo whose `link` points at `a`, plus a stale snapshot of it
+    /// and a scratch trust store; `link` is retargeted to `b` after the load.
+    fn with_moved_target(f: impl FnOnce(&Path, &repo_config::LoadedRepoConfig)) {
+        let (_g, dir, _) = committed_repo_config("[propose.allow]\nread = [\"link\"]\n");
+        git_in(
+            &dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/moved.git",
+            ],
+        );
+        std::fs::create_dir(dir.join("a")).unwrap();
+        std::fs::create_dir(dir.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+        let stale = repo_config::load_repo_config(&dir).unwrap().unwrap();
+        std::fs::remove_file(dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", dir.join("link")).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let cfg = store.path().join("config.toml");
+        temp_env::with_vars([("CPLT_CONFIG", Some(cfg.as_os_str()))], || f(&dir, &stale));
+    }
+
+    fn failed(code: ExitCode) -> bool {
+        format!("{code:?}") == format!("{:?}", ExitCode::FAILURE)
+    }
+
+    /// `trust accept` pins the snapshot it showed: when a path moved since,
+    /// it refuses and saves nothing, and a fresh load is accepted.
+    #[test]
+    fn accept_refuses_a_snapshot_whose_target_moved() {
+        with_moved_target(|dir, stale| {
+            let keys = ["allow.read".to_string()];
+            assert!(failed(trust_accept(dir, stale, &keys, false, None)));
+            assert!(trust::load_trust(dir).is_none(), "nothing may be saved");
+
+            let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(dir, &fresh, &keys, false, None)));
+            assert!(trust::load_trust(dir).is_some());
+        });
+    }
+
+    /// The "already approved" branch pins target hashes too, so it refuses a
+    /// moved snapshot instead of reporting success.
+    #[test]
+    fn accept_of_approved_keys_refuses_a_snapshot_whose_target_moved() {
+        with_moved_target(|dir, stale| {
+            // Approve what the stale snapshot saw (`a`), then ask again with it.
+            let mut first = trust::TrustEntry {
+                repo: trust::approved_identity(dir, "https://github.com/acme/moved.git"),
+                accepted: trust::AcceptedProposals::default(),
+            };
+            trust::pin_keys(
+                &mut first.accepted,
+                vec!["allow.read".to_string()],
+                &stale.config.propose,
+                &stale.targets,
+            );
+            trust::save_trust(dir, &first).unwrap();
+            let keys = ["allow.read".to_string()];
+            assert!(failed(trust_accept(dir, stale, &keys, false, None)));
+        });
+    }
+
+    /// `cplt trust` prints a hash only for the snapshot it showed.
+    #[test]
+    fn trust_show_refuses_a_snapshot_whose_target_moved() {
+        with_moved_target(|dir, stale| {
+            assert!(failed(trust_show(dir, stale)));
+            let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_show(dir, &fresh)));
+        });
+    }
+
+    /// `trust show --json` withholds `content_hash` when the paths resolve
+    /// differently than in the snapshot it describes.
+    #[test]
+    fn trust_show_json_withholds_the_hash_for_a_moved_snapshot() {
+        with_moved_target(|dir, stale| {
+            let v = trust_show_json_loaded(dir, stale, false);
+            assert_eq!(v["content_hash"], serde_json::Value::Null, "{v}");
+            let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
+            let v = trust_show_json_loaded(dir, &fresh, false);
+            assert!(v["content_hash"].is_string(), "{v}");
+        });
     }
 
     /// A deleted or symlinked working-tree file is not the committed file.
