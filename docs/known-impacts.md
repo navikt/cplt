@@ -163,10 +163,15 @@ macOS only. With this key on:
   folder there fails with a permission error.
 - The personal-app cache denies under `~/Library/Caches` stay in force under a
   broad grant such as `allow.read = ["~"]`. A grant that names such a cache
-  directly is refused at launch.
+  directly is refused by `cplt config set`, `cplt config validate` and the
+  launch.
+- The caches of Microsoft Edge, Brave, Slack, Arc and 1Password are denied
+  too, like those of Chrome and Firefox. With the key off they stay readable
+  and writable as before.
+- If cplt cannot resolve your temp and cache dirs (`confstr` fails), the
+  launch refuses instead of keeping all of `/private/var/folders` open.
 
-Personal-app caches for Microsoft Edge, Brave, Slack, Arc and 1Password are
-denied by default, with or without the key, like those for Chrome and Firefox.
+Recovery: `cplt config set sandbox.strict_macos_reads false`.
 
 ## Branch tracking is silently dropped
 

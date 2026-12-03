@@ -26,15 +26,15 @@ use super::policy::{
     DENIED_HOME_SUBPATHS, DEPENDENCY_SOURCE_TREES, EXEC_IN_WRITABLE, GPG_SIGNING_ALLOW_FILES,
     HOME_CONFIG_FILES, HomeToolDir, OAUTH_CALLBACK_PORT, PROTECTED_IN_GITDIR, PROTECTED_IN_ROOT,
     PathBinDir, Protected, ResolvedToolDir, SENSITIVE_KEY_FILE_EXTENSION_PATTERNS,
-    SENSITIVE_PROJECT_PATTERNS, SSH_PRIVATE_KEY_NAMES, STRICT_PREFERENCE_DOMAINS,
-    SYSTEM_READ_FILES, TOOL_READ_DIRS, XCODE_SELECT_LINK, YARN_CONFIG_DIR, active_tool_dirs,
-    ancestor_alternation, app_dirs, colima_socket_paths, copilot_default_pkg_dir, current_uid,
-    cypress_app_data_dir_with_env, cypress_runtime_intent, escape_regex, first_party_read_target,
-    grant_is_refused, home_config_link_targets, host_tool_ro_overlays,
-    is_readonly_wrapper_lock_path, missing_home_config_link_targets, nested_alternation,
-    path_bin_dirs, playwright_runtime_intent, pnpm_config_dirs, pnpm_credential_files,
-    read_only_home_config, rel_is_glob, rel_regex, validate_playwright_socket_dir,
-    validate_sbpl_path,
+    SENSITIVE_PROJECT_PATTERNS, SSH_PRIVATE_KEY_NAMES, STRICT_CACHE_PREFIXES,
+    STRICT_PREFERENCE_DOMAINS, SYSTEM_READ_FILES, TOOL_READ_DIRS, XCODE_SELECT_LINK,
+    YARN_CONFIG_DIR, active_tool_dirs, ancestor_alternation, app_dirs, colima_socket_paths,
+    copilot_default_pkg_dir, current_uid, cypress_app_data_dir_with_env, cypress_runtime_intent,
+    escape_regex, first_party_read_target, grant_is_refused, home_config_link_targets,
+    host_tool_ro_overlays, is_readonly_wrapper_lock_path, missing_home_config_link_targets,
+    nested_alternation, path_bin_dirs, playwright_runtime_intent, pnpm_config_dirs,
+    pnpm_credential_files, read_only_home_config, rel_is_glob, rel_regex,
+    validate_playwright_socket_dir, validate_sbpl_path,
 };
 
 /// Device nodes a sandboxed process may open for writing, by exact path.
@@ -2122,7 +2122,7 @@ fn emit_tool_dirs(
     // pass through automatically without needing an explicit allowlist.
     // Xcode dev tools (com.apple.dt.*) are re-allowed after the broad com.apple. deny.
     sbpl!(sb, ";; Non-dev cache dirs denied (browsers, system apps)");
-    emit_cache_denies(sb, &home);
+    emit_cache_denies(sb, &home, false);
 
     // Copilot CLI v1.0.22+ stores native modules and helper binaries in
     // ~/Library/Caches/copilot/pkg/. The Library/Caches deny above blocks
@@ -2181,12 +2181,14 @@ fn emit_tool_dirs(
 
 /// The personal-app cache denies under `~/Library/Caches`, with the Xcode
 /// re-allow after them. Emitted with the tool dirs, and again after the user
-/// grants under `sandbox.strict_macos_reads`.
-fn emit_cache_denies(sb: &mut String, home: &str) {
+/// grants under `sandbox.strict_macos_reads`, which also adds
+/// [`STRICT_CACHE_PREFIXES`] (`strict`).
+fn emit_cache_denies(sb: &mut String, home: &str, strict: bool) {
     // Both the home path and the prefix are escaped: a `.` in `/Users/first.last`
     // would otherwise match any character (#552).
     let home_re = escape_regex(home);
-    for prefix in DENIED_CACHE_PREFIXES {
+    let extra: &[&str] = if strict { STRICT_CACHE_PREFIXES } else { &[] };
+    for prefix in DENIED_CACHE_PREFIXES.iter().chain(extra) {
         let escaped = escape_regex(prefix);
         sbpl!(
             sb,
@@ -2209,9 +2211,10 @@ fn emit_cache_denies(sb: &mut String, home: &str) {
 }
 
 /// This user's `DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR`, spelled
-/// under `/private`. `None` off macOS or when confstr fails, which keeps the
-/// broad rule rather than producing a profile that breaks every tool.
-fn darwin_user_dirs() -> Option<Vec<String>> {
+/// under `/private`. `None` off macOS or when confstr fails. A launch with
+/// the key on refuses that case first (`validate_config_paths`), so the broad
+/// fallback below is only reached by callers that skip that check.
+pub(super) fn darwin_user_dirs() -> Option<Vec<String>> {
     #[cfg(target_os = "macos")]
     {
         let get = |name| {
@@ -3175,7 +3178,7 @@ fn emit_deny_rules(sb: &mut String, config: &SandboxConfig, home: &str) {
             sb,
             ";; Non-dev cache dirs denied after user grants (strict_macos_reads)"
         );
-        emit_cache_denies(sb, home);
+        emit_cache_denies(sb, home, true);
         sbpl!(sb);
     }
     // Sensitive directories — DENY (after allows, so these override)
@@ -8147,9 +8150,47 @@ mod tests {
                 );
                 assert!(!off.contains("preference-domain"), "variant {i}");
                 assert!(!off.contains("after user grants"), "variant {i}");
+                for prefix in STRICT_CACHE_PREFIXES {
+                    let re = format!("/Library/Caches/{}\"", escape_regex(prefix));
+                    assert!(
+                        !off.contains(&re),
+                        "variant {i}: {prefix} denied with the key off"
+                    );
+                    assert!(
+                        on.contains(&re),
+                        "variant {i}: {prefix} not denied with the key on"
+                    );
+                }
                 assert_eq!(undo_strict(&on), off, "variant {i}");
             }
         });
+    }
+
+    /// The default cache-deny list is the one main shipped before
+    /// `sandbox.strict_macos_reads`: new entries go in `STRICT_CACHE_PREFIXES`
+    /// until #264 promotes them, so the key-off profile stays byte-identical.
+    #[test]
+    fn default_cache_prefixes_match_the_previous_release() {
+        assert_eq!(
+            DENIED_CACHE_PREFIXES,
+            &[
+                "com.apple.",
+                "com.google.",
+                "com.hnc.",
+                "com.figma.",
+                "com.electron.",
+                "org.mozilla.",
+                "org.gpgtools.",
+                "org.whispersystems.",
+                "us.zoom.",
+                "at.obdev.",
+                "Firefox",
+                "Google",
+                "Mozilla",
+                "Chrome",
+                "Safari",
+            ]
+        );
     }
 
     /// With the key on: named preference domains only, this user's temp and

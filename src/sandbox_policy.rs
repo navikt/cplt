@@ -1709,17 +1709,23 @@ pub(super) const DENIED_CACHE_PREFIXES: &[&str] = &[
     "org.whispersystems.", // Signal
     "us.zoom.",
     "at.obdev.", // Little Snitch
-    "com.microsoft.edgemac",
-    "com.brave.",
-    "com.tinyspeck.",      // Slack
-    "company.thebrowser.", // Arc
-    "com.1password.",
     // Non-prefixed personal apps
     "Firefox",
     "Google",
     "Mozilla",
     "Chrome",
     "Safari",
+];
+
+/// `sandbox.strict_macos_reads`: further personal-app caches denied only with
+/// the key on, so the default profile stays byte-identical (staged rollout,
+/// #264). With the key off an explicit grant on one of these still works.
+pub(super) const STRICT_CACHE_PREFIXES: &[&str] = &[
+    "com.microsoft.edgemac",
+    "com.brave.",
+    "com.tinyspeck.",      // Slack
+    "company.thebrowser.", // Arc
+    "com.1password.",
     "Microsoft Edge",
     "BraveSoftware",
 ];
@@ -1751,6 +1757,7 @@ pub fn denied_cache_prefix(home: &Path, p: &Path) -> Option<&'static str> {
     }
     DENIED_CACHE_PREFIXES
         .iter()
+        .chain(STRICT_CACHE_PREFIXES)
         .copied()
         .find(|pre| first.starts_with(&pre.to_lowercase()))
 }

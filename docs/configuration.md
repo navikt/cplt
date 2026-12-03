@@ -1189,7 +1189,7 @@ An optional stricter macOS read scope. With the key on, the macOS profile:
 
 - allows preference reads only for the global domain and the `com.apple.security` and `com.apple.CFNetwork` domains, instead of every application's preferences
 - grants read and write on your own temp and cache dirs under `/private/var/folders` (`getconf DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR`), instead of the whole tree
-- places the personal-app cache denies under `~/Library/Caches` after your `allow.read` and `allow.write` grants, so a broad grant such as `~` does not reopen them. A grant that names such a cache directly is refused at launch.
+- places the personal-app cache denies under `~/Library/Caches` after your `allow.read` and `allow.write` grants, so a broad grant such as `~` does not reopen them, and adds the caches of Microsoft Edge, Brave, Slack, Arc and 1Password to them. A grant that names such a cache directly is refused by `cplt config set`, `cplt config validate` and the launch.
 
 ```bash
 cplt config set sandbox.strict_macos_reads true

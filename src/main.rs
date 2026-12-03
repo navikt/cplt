@@ -13157,6 +13157,28 @@ fn run_config_set_via(
         return ExitCode::FAILURE;
     }
 
+    // With sandbox.strict_macos_reads on, a grant on a personal-app cache is
+    // refused at launch; refuse the write that would create that pair, in
+    // either order (#306).
+    if !unset
+        && matches!(
+            key,
+            "allow.read" | "allow.write" | "sandbox.strict_macos_reads"
+        )
+    {
+        let strict_global = local_project.is_some()
+            && config::Config::load_file()
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.config.sandbox.strict_macos_reads == Some(true));
+        let table: toml::Table = doc.to_string().parse().unwrap_or_default();
+        let refusals = config::strict_cache_grant_refusals(&table, strict_global);
+        if !refusals.is_empty() {
+            ui::error(&format!("{}\n  Nothing was written.", refusals.join("\n")));
+            return ExitCode::FAILURE;
+        }
+    }
+
     // A repository set that is already invalid must not reach the file. The
     // launch validates it on every launch and fails closed there — correct,
     // since the tree can change under a file that was valid when written — but

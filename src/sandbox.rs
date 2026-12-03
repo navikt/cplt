@@ -1925,6 +1925,29 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
     Ok(())
 }
 
+/// With `sandbox.strict_macos_reads` on, the refusal for a grant naming a
+/// personal-app cache: the key keeps those denied after user grants, so the
+/// grant would do nothing. Shared by the launch, `config set` and
+/// `config validate` (#306). Always `None` off macOS, where the key is inert.
+#[must_use]
+pub fn strict_cache_refusal(home_dir: &Path, p: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let prefix = policy::denied_cache_prefix(home_dir, p)?;
+        Some(format!(
+            "{} is a personal-app cache (~/Library/Caches/{prefix}*), which \
+             sandbox.strict_macos_reads keeps denied. Remove the grant, or set \
+             sandbox.strict_macos_reads = false.",
+            p.display()
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (home_dir, p);
+        None
+    }
+}
+
 /// Refuse an exec grant that is unbounded or that overlaps a writable tree.
 ///
 /// `allow.exec` is the one grant that hands the agent *execute* rights on a
@@ -5315,6 +5338,15 @@ fn deny_path_absent(path: &Path) -> bool {
 /// each with its reason, as the refusal text. `None` when all are enforced.
 /// A path that does not exist denies nothing, so it never refuses; only a
 /// repo `.cplt.toml` can name one (global and CLI entries must exist at load).
+/// The stated-gap warning for `sandbox.strict_macos_reads` on Linux.
+#[cfg(any(target_os = "linux", test))]
+fn strict_macos_reads_linux_warning(config: &SandboxConfig) -> Option<&'static str> {
+    config.strict_macos_reads.then_some(
+        "sandbox.strict_macos_reads has no effect on Linux: it narrows macOS-only \
+         rules (preference domains, /private/var/folders, ~/Library/Caches).",
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn unenforced_refusal(
     config: &SandboxConfig,
@@ -5433,11 +5465,8 @@ fn prepare_impl(
              tls.key or release.keystore in the project stay readable.",
         );
     }
-    if config.strict_macos_reads {
-        crate::ui::warn(
-            "sandbox.strict_macos_reads has no effect on Linux: it narrows macOS-only \
-             rules (preference domains, /private/var/folders, ~/Library/Caches).",
-        );
+    if let Some(w) = strict_macos_reads_linux_warning(config) {
+        crate::ui::warn(w);
     }
     if config.allow_docker {
         crate::ui::warn(
@@ -5937,14 +5966,20 @@ fn validate_config_paths(config: &SandboxConfig) -> Result<(), String> {
     // With the key on, the personal-app cache denies follow the user's
     // grants. A grant naming such a cache would do nothing, so refuse it.
     if config.strict_macos_reads {
+        // Fail closed: without this user's temp and cache dirs the profile
+        // would keep all of /private/var/folders open, a restriction the user
+        // asked for that would not apply.
+        if profile::darwin_user_dirs().is_none() {
+            return Err(
+                "sandbox.strict_macos_reads: could not resolve this user's temp and \
+                 cache dirs (confstr), so /private/var/folders cannot be narrowed. Set \
+                 sandbox.strict_macos_reads = false to launch without it."
+                    .to_string(),
+            );
+        }
         for p in config.extra_read.iter().chain(config.extra_write) {
-            if let Some(prefix) = policy::denied_cache_prefix(config.home_dir, p) {
-                return Err(format!(
-                    "{} is a personal-app cache (~/Library/Caches/{prefix}*), which \
-                     sandbox.strict_macos_reads keeps denied. Remove the grant, or set \
-                     sandbox.strict_macos_reads = false.",
-                    p.display()
-                ));
+            if let Some(e) = strict_cache_refusal(config.home_dir, p) {
+                return Err(e);
             }
         }
     }
@@ -8093,6 +8128,44 @@ mod tests {
             config.strict_macos_reads = true;
             assert!(super::validate_config_paths(&config).is_ok(), "{grants:?}");
         }
+    }
+
+    /// The key is inert on Linux, so the launch says so (stated gap).
+    #[test]
+    fn strict_macos_reads_warns_that_linux_ignores_it() {
+        let home = Path::new("/home/test");
+        let mut config = test_config(home, &[]);
+        assert_eq!(super::strict_macos_reads_linux_warning(&config), None);
+        config.strict_macos_reads = true;
+        let w = super::strict_macos_reads_linux_warning(&config).expect("warns");
+        assert!(w.contains("no effect on Linux"), "{w}");
+    }
+
+    /// `config validate` and `config set` refuse the pair at write time.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_macos_reads_cache_grant_refused_at_validate_time() {
+        crate::with_env_lock_no_xdg(|| {
+            let home = std::env::var("HOME").expect("HOME");
+            let grant = format!("read = [\"{home}/Library/Caches/com.brave.Browser\"]\n");
+            let off = format!("[allow]\n{grant}");
+            assert!(
+                crate::config::validate_config(&off).is_empty(),
+                "off: accepted"
+            );
+            let on = format!("[sandbox]\nstrict_macos_reads = true\n[allow]\n{grant}");
+            let d = crate::config::validate_config(&on);
+            assert!(
+                d.iter()
+                    .any(|d| d.message.contains("sandbox.strict_macos_reads")),
+                "{d:?}"
+            );
+            let table: toml::Table = off.parse().unwrap();
+            assert_eq!(
+                crate::config::strict_cache_grant_refusals(&table, true).len(),
+                1
+            );
+        });
     }
 
     /// A target the profile cannot name inside a writable tree would get no
