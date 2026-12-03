@@ -1002,6 +1002,28 @@ pub fn granted_keys_targets(
     }
 }
 
+/// What `cplt trust accept` saves after linking repositories. Normally
+/// `candidate`. If a proposed path moved meanwhile, nothing is approved: the
+/// prior entry (keys, pins, recorded `[deny]`) is kept as it was, and only
+/// `linked` takes the candidate's value, so `cplt trust revoke` can find the
+/// roots just created.
+#[must_use]
+pub fn entry_after_link(
+    prior: Option<&TrustEntry>,
+    candidate: TrustEntry,
+    moved: bool,
+) -> TrustEntry {
+    if !moved {
+        return candidate;
+    }
+    let mut kept = prior.cloned().unwrap_or_else(|| TrustEntry {
+        repo: candidate.repo.clone(),
+        ..Default::default()
+    });
+    kept.accepted.linked = candidate.accepted.linked;
+    kept
+}
+
 /// What `cplt trust accept` leaves behind for an [`ApprovalStatus::Outlived`]
 /// entry: `None` to delete it, or an entry that approves nothing.
 ///
@@ -1366,6 +1388,35 @@ mod tests {
                 Targets::take(&propose, two).hash("allow.read")
             );
         });
+    }
+
+    /// A path that moves during linking leaves the stored approval and its
+    /// recorded `[deny]` byte-identical; only the links are recorded.
+    #[test]
+    fn a_move_during_linking_keeps_the_prior_approval() {
+        let mut prior = pinned(&smoke_proposal(&["acme/lib"]));
+        prior.accepted.deny = Some(ApprovedDeny {
+            paths: vec!["secrets".into()],
+            env: Vec::new(),
+        });
+        let mut candidate = pinned(&smoke_proposal(&["acme/lib", "acme/other"]));
+        candidate.accepted.deny = Some(ApprovedDeny::default());
+        candidate.accepted.linked = vec![LinkedRepo {
+            identity: "acme/other".into(),
+            path: "/nonexistent/other".into(),
+            checkout: String::new(),
+        }];
+        let saved = entry_after_link(Some(&prior), candidate.clone(), true);
+        let mut want = prior.clone();
+        want.accepted.linked = candidate.accepted.linked.clone();
+        assert_eq!(
+            toml::to_string(&saved).unwrap(),
+            toml::to_string(&want).unwrap()
+        );
+        assert_eq!(
+            entry_after_link(Some(&prior), candidate.clone(), false),
+            candidate
+        );
     }
 
     /// A recorded root-relative deny is not satisfied by the same text in a

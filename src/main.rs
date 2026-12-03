@@ -15766,17 +15766,21 @@ fn trust_accept(
                 let fresh = link_proposed_repos(project_dir, &unlinked_yet, &entry.accepted.linked);
                 report_linked_count(loaded.config.propose.repos.len(), &fresh.not_linked);
                 entry.accepted.linked = merge_linked(entry.accepted.linked.clone(), fresh.linked);
+                // Linking can wait on a clone prompt: check again after it,
+                // before deciding what to save.
+                let moved = targets_moved(loaded);
+                let entry = trust::entry_after_link(stored_for_repo, entry, moved);
                 if let Err(e) = trust::save_trust(project_dir, &entry) {
                     ui::error(&format!("Failed to save trust: {e}"));
                     return ExitCode::FAILURE;
                 }
-                // Linking can wait on a clone prompt: check again after it.
-                if targets_moved(loaded) {
+                if moved {
                     ui::error(
-                        "A proposed path resolved somewhere else during linking. The linked repositories \
-                 are recorded so `cplt trust revoke` can find them, but the approval names the \
-                 reviewed targets, so the moved path stays pending.\n  Run `cplt trust` again and \
-                 review what it shows now.",
+                        "A proposed path resolved somewhere else during linking, so nothing was approved: \
+                 the previous approval and its recorded [deny] are unchanged. Only the repositories \
+                 just linked are recorded, so `cplt trust revoke` can find them.
+  Run `cplt trust` \
+                 again and review what it shows now.",
                     );
                     return ExitCode::FAILURE;
                 }
@@ -15977,19 +15981,21 @@ fn trust_accept(
         entry.accepted.linked = prior_linked;
     }
 
-    // Save
+    // Linking can wait on a clone prompt: check again after it, before
+    // deciding what to save. On movement only the links are recorded.
+    let moved = targets_moved(loaded);
+    let entry = trust::entry_after_link(stored_for_repo, entry, moved);
     if let Err(e) = trust::save_trust(project_dir, &entry) {
         ui::error(&format!("Failed to save trust: {e}"));
         return ExitCode::FAILURE;
     }
-    // Linking can wait on a clone prompt: check again after it. Saved first,
-    // so the links it made are recorded either way.
-    if targets_moved(loaded) {
+    if moved {
         ui::error(
-            "A proposed path resolved somewhere else during linking. The linked repositories \
-                 are recorded so `cplt trust revoke` can find them, but the approval names the \
-                 reviewed targets, so the moved path stays pending.\n  Run `cplt trust` again and \
-                 review what it shows now.",
+            "A proposed path resolved somewhere else during linking, so nothing was approved: \
+                 the previous approval and its recorded [deny] are unchanged. Only the repositories \
+                 just linked are recorded, so `cplt trust revoke` can find them.
+  Run `cplt trust` \
+                 again and review what it shows now.",
         );
         return ExitCode::FAILURE;
     }
