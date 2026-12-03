@@ -14551,6 +14551,9 @@ fn stranded_next_step(problem: &str) -> String {
 }
 
 fn print_recorded_trust(project_dir: &Path, problem: &str) -> bool {
+    if !problem.is_empty() {
+        return false;
+    }
     let r = match recorded_trust(project_dir) {
         Ok(Some(r)) => r,
         Ok(None) => return false,
