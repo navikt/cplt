@@ -3973,7 +3973,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                     let scope = format!("repo:{}", trust::repo_fingerprint(&project_dir));
                     let changed =
                         cplt::launch_state::changed_scoped(&home_dir, &scope, "lapsed", &state);
-                    if changed || ui::verbose() {
+                    if changed || ui::verbose() || std::env::var_os("HOME").is_some() {
                         for key in &lapsed_keys {
                             ui::warn(&lapsed_key_notice(key));
                         }
