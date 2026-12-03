@@ -328,13 +328,26 @@ pub fn first_disclosure(project_dir: &Path, line: &str) -> bool {
 
 /// Remove the trust entry for a repository.
 pub fn revoke_trust(project_dir: &Path) -> Result<(), String> {
-    let fingerprint = repo_fingerprint(project_dir);
+    let name = format!("{}.toml", repo_fingerprint(project_dir));
     // From every root it is read from, or the other copy would keep it trusted.
-    for dir in crate::config::approval_dirs() {
-        let trust_file = dir.join(TRUST_DIR).join(format!("{fingerprint}.toml"));
-        if trust_file.symlink_metadata().is_ok() {
-            std::fs::remove_file(&trust_file)
-                .map_err(|e| format!("Cannot remove trust file: {e}"))?;
+    remove_in_dirs(&crate::config::approval_dirs(), &name)
+}
+
+/// Remove `<dir>/trust/<name>` from every root. Only a confirmed absence is
+/// skipped: any other error leaves a copy that may still apply, so it fails.
+fn remove_in_dirs(dirs: &[PathBuf], name: &str) -> Result<(), String> {
+    for dir in dirs {
+        let trust_file = dir.join(TRUST_DIR).join(name);
+        match std::fs::remove_file(&trust_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {}
+            Err(e) => {
+                return Err(format!(
+                    "Cannot remove trust file {}: {e}. Its approvals may still apply",
+                    trust_file.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -2081,6 +2094,32 @@ approved_at = "2026-05-01T12:00:00Z"
         assert!(
             !approved_path_matches(&entry, &plain),
             "an unresolvable repository must fail closed"
+        );
+    }
+
+    #[test]
+    fn revoke_fails_when_a_root_cannot_be_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join(TRUST_DIR)).unwrap();
+        std::fs::create_dir_all(b.join(TRUST_DIR)).unwrap();
+        std::fs::write(b.join(TRUST_DIR).join("x.toml"), "").unwrap();
+        let dirs = [a.clone(), b.clone(), tmp.path().join("missing")];
+        std::fs::set_permissions(b.join(TRUST_DIR), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let r = remove_in_dirs(&dirs, "x.toml");
+        std::fs::set_permissions(b.join(TRUST_DIR), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(
+            r.is_err(),
+            "a copy that could not be removed must fail: {r:?}"
+        );
+        assert!(remove_in_dirs(&dirs, "x.toml").is_ok());
+        assert!(!b.join(TRUST_DIR).join("x.toml").exists());
+        assert!(
+            remove_in_dirs(&dirs, "x.toml").is_ok(),
+            "absent everywhere is fine"
         );
     }
 

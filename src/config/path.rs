@@ -83,6 +83,12 @@ pub fn find_approval_file(sub: &str, name: &str) -> std::io::Result<Option<PathB
 }
 
 fn find_in_dirs(dirs: &[PathBuf], sub: &str, name: &str) -> std::io::Result<Option<PathBuf>> {
+    // No root to look in (neither HOME nor CPLT_CONFIG): nothing was confirmed.
+    if dirs.is_empty() {
+        return Err(std::io::Error::other(
+            "no cplt config directory: set HOME or CPLT_CONFIG",
+        ));
+    }
     for d in dirs {
         let p = d.join(sub).join(name);
         match p.symlink_metadata() {
@@ -107,6 +113,10 @@ mod find_tests {
         let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
         std::fs::create_dir_all(a.join("local")).unwrap();
         std::fs::create_dir_all(b.join("local")).unwrap();
+        assert!(
+            find_in_dirs(&[], "local", "x.toml").is_err(),
+            "no roots is not a miss"
+        );
         let dirs = [a.clone(), b.clone()];
         assert_eq!(find_in_dirs(&dirs, "local", "x.toml").unwrap(), None);
         std::fs::write(b.join("local/x.toml"), "").unwrap();
