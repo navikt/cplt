@@ -14475,7 +14475,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         // now than in the snapshot every other field here describes.
         "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead
             && !targets_moved(&loaded))
-            .then(|| trust::reviewed_hash(propose, &loaded.targets)),
+            .then(|| trust::reviewed_hash(propose, &loaded.config.deny, &loaded.targets)),
         "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
@@ -14664,7 +14664,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
 
     // Show actionable hint for unapproved permissions
     let has_pending = !proposed.is_empty() && !all_approved;
-    let shown_hash = trust::reviewed_hash(&loaded.config.propose, targets);
+    let shown_hash = trust::reviewed_hash(&loaded.config.propose, &loaded.config.deny, targets);
     if has_pending && targets_moved(loaded) {
         ui::error(
             "A proposed path resolved somewhere else while this was shown, so no approval hash \
@@ -15570,7 +15570,7 @@ fn trust_accept(
     // The hash covers where proposed paths resolve too, so a retargeted
     // symlink is a change even though the text is not.
     if let Some(h) = expected_hash
-        && h != trust::reviewed_hash(&loaded.config.propose, targets)
+        && h != trust::reviewed_hash(&loaded.config.propose, &loaded.config.deny, targets)
     {
         ui::error(
             "The proposal in .cplt.toml changed since that hash was printed, or a path in it \

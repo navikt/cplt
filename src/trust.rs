@@ -814,17 +814,29 @@ impl Targets {
 /// content hash, but changes this. Equal to [`proposal_content_hash`] when no
 /// path resolves elsewhere, so a hash printed for such a proposal is unchanged.
 #[must_use]
-pub fn reviewed_hash(propose: &crate::repo_config::ProposeSection, targets: &Targets) -> String {
+pub fn reviewed_hash(
+    propose: &crate::repo_config::ProposeSection,
+    deny: &crate::repo_config::DenySection,
+    targets: &Targets,
+) -> String {
     let content = proposal_content_hash(propose);
-    if !PATH_KEYS.iter().any(|k| targets.elsewhere(k)) {
+    // Accept records the current `[deny]`, which can release a restriction,
+    // so a hash-bound accept must cover it too. Left out while empty, so the
+    // printed hash of a proposal with no `[deny]` and no symlink is unchanged.
+    let deny = ApprovedDeny::of(deny);
+    if deny.is_empty() && !PATH_KEYS.iter().any(|k| targets.elsewhere(k)) {
         return content;
     }
+    let content = format!(
+        "{content}\0{}",
+        serde_json::to_string(&deny).unwrap_or_default()
+    );
     let hashes: Vec<String> = PATH_KEYS
         .iter()
         .map(|k| targets.hash_with(k, false))
         .collect();
     sha256_hex(&format!(
-        "cplt-reviewed-v3\0{content}\0{}",
+        "cplt-reviewed-v4\0{content}\0{}",
         hashes.join("\0")
     ))
 }
@@ -1364,11 +1376,19 @@ mod tests {
     #[test]
     fn reviewed_hash_covers_resolved_targets() {
         let (_tmp, dir, propose) = symlinked_read();
-        let before = reviewed_hash(&propose, &Targets::take(&propose, &dir));
+        let before = reviewed_hash(
+            &propose,
+            &crate::repo_config::DenySection::default(),
+            &Targets::take(&propose, &dir),
+        );
         assert_ne!(before, proposal_content_hash(&propose));
         retarget(&dir);
         assert_ne!(
-            reviewed_hash(&propose, &Targets::take(&propose, &dir)),
+            reviewed_hash(
+                &propose,
+                &crate::repo_config::DenySection::default(),
+                &Targets::take(&propose, &dir)
+            ),
             before
         );
 
@@ -1379,7 +1399,11 @@ mod tests {
         .unwrap()
         .propose;
         assert_eq!(
-            reviewed_hash(&plain, &Targets::take(&plain, Path::new("/nonexistent"))),
+            reviewed_hash(
+                &plain,
+                &crate::repo_config::DenySection::default(),
+                &Targets::take(&plain, Path::new("/nonexistent"))
+            ),
             proposal_content_hash(&plain)
         );
     }
@@ -1462,6 +1486,24 @@ mod tests {
         assert_eq!(saved, want);
     }
 
+    /// The review hash covers `[deny]`: removing an entry changes it, so a
+    /// `--hash` accept cannot release a restriction that was not reviewed.
+    #[test]
+    fn review_hash_covers_deny() {
+        let cfg = |t: &str| toml::from_str::<crate::repo_config::RepoConfig>(t).unwrap();
+        let with = cfg("[propose]\nallow_docker = true\n[deny]\nenv = [\"TOKEN\"]\n");
+        let without = cfg("[propose]\nallow_docker = true\n");
+        let t = Targets::take(&with.propose, Path::new("/nonexistent"));
+        assert_ne!(
+            reviewed_hash(&with.propose, &with.deny, &t),
+            reviewed_hash(&without.propose, &without.deny, &t)
+        );
+        assert_eq!(
+            reviewed_hash(&without.propose, &without.deny, &t),
+            proposal_content_hash(&without.propose)
+        );
+    }
+
     /// A recorded root-relative deny is not satisfied by the same text in a
     /// config anchored at a subdirectory.
     #[test]
@@ -1498,8 +1540,16 @@ mod tests {
         .unwrap()
         .propose;
         assert_ne!(
-            reviewed_hash(&propose, &Targets::take(&propose, &d1)),
-            reviewed_hash(&propose, &Targets::take(&propose, &d2))
+            reviewed_hash(
+                &propose,
+                &crate::repo_config::DenySection::default(),
+                &Targets::take(&propose, &d1)
+            ),
+            reviewed_hash(
+                &propose,
+                &crate::repo_config::DenySection::default(),
+                &Targets::take(&propose, &d2)
+            )
         );
         let abs = |d: &Path| {
             let p = toml::from_str::<crate::repo_config::RepoConfig>(&format!(
