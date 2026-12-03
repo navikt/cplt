@@ -1717,6 +1717,51 @@ pub(super) const DENIED_CACHE_PREFIXES: &[&str] = &[
     "Safari",
 ];
 
+/// `sandbox.strict_macos_reads`: further personal-app caches denied only with
+/// the key on, so the default profile stays byte-identical (staged rollout,
+/// #264). With the key off an explicit grant on one of these still works.
+pub(super) const STRICT_CACHE_PREFIXES: &[&str] = &[
+    "com.microsoft.edgemac",
+    "com.brave.",
+    "com.tinyspeck.",      // Slack
+    "company.thebrowser.", // Arc
+    "com.1password.",
+    "Microsoft Edge",
+    "BraveSoftware",
+];
+
+/// `sandbox.strict_macos_reads`: the preference domains `user-preference-read`
+/// stays open for. The global domain carries locale and keyboard settings every
+/// process reads; the Security and CFNetwork domains back keychain lookups and
+/// TLS/proxy settings. Any other application's domain is denied, so cfprefsd
+/// does not hand out another app's settings past the file denies.
+pub(super) const STRICT_PREFERENCE_DOMAINS: &[&str] = &[
+    "kCFPreferencesAnyApplication",
+    "com.apple.security",
+    "com.apple.CFNetwork",
+];
+
+/// The [`DENIED_CACHE_PREFIXES`] entry a path under `~/Library/Caches` falls
+/// in, if any. Compared case-insensitively, as Seatbelt matches the regex.
+#[cfg(target_os = "macos")]
+pub fn denied_cache_prefix(home: &Path, p: &Path) -> Option<&'static str> {
+    let rest = p.strip_prefix(home.join("Library/Caches")).ok()?;
+    let first = rest
+        .components()
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .to_lowercase();
+    if first.starts_with("com.apple.dt.") {
+        return None;
+    }
+    DENIED_CACHE_PREFIXES
+        .iter()
+        .chain(STRICT_CACHE_PREFIXES)
+        .copied()
+        .find(|pre| first.starts_with(&pre.to_lowercase()))
+}
+
 /// System files that tools commonly need (SSL certs, resolv.conf, etc.)
 pub(super) const SYSTEM_READ_FILES: &[&str] = &[
     "/private/etc/ssl",

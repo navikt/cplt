@@ -226,6 +226,37 @@ impl std::fmt::Display for ConfigDiagnostic {
     }
 }
 
+/// `allow.read`/`allow.write` entries in `table` that the launch would
+/// refuse under `sandbox.strict_macos_reads` (on in `table`, or `strict_elsewhere`
+/// when another layer turns it on). Checked at write and validate time, so a
+/// grant the next launch refuses is never accepted silently (#306).
+pub fn strict_cache_grant_refusals(table: &toml::Table, strict_elsewhere: bool) -> Vec<String> {
+    let strict = strict_elsewhere
+        || table
+            .get("sandbox")
+            .and_then(|s| s.get("strict_macos_reads"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Vec::new();
+    };
+    if !strict {
+        return Vec::new();
+    }
+    let allow = table.get("allow");
+    ["read", "write"]
+        .into_iter()
+        .filter_map(|k| allow.and_then(|a| a.get(k)).and_then(toml::Value::as_array))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .filter_map(|v| {
+            let p = super::path::expand_tilde(v);
+            let p = super::path::canonicalize_strict(&p).unwrap_or(p);
+            crate::sandbox::strict_cache_refusal(&home, &p)
+        })
+        .collect()
+}
+
 /// Validate a TOML config string for unknown keys and dangerous settings.
 ///
 /// This is stricter than runtime loading — runtime silently ignores unknown keys
@@ -287,6 +318,13 @@ pub fn validate_config(toml_text: &str) -> Vec<ConfigDiagnostic> {
                 });
             }
         }
+    }
+
+    for message in strict_cache_grant_refusals(&table, false) {
+        diagnostics.push(ConfigDiagnostic {
+            level: DiagnosticLevel::Error,
+            message,
+        });
     }
 
     // Warn about dangerous settings
