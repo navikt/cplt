@@ -2241,7 +2241,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             let out = cmd
                 .current_dir(fake_dir.path())
                 .env("HOME", home.path())
-                .env("XDG_RUNTIME_DIR", home.path().join("run"))
                 .args(["--yes", "--no-validate", "--no-proxy"])
                 .args(extra)
                 .args(["--", "--version"])
@@ -2269,7 +2268,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             std::fs::remove_file(e.path()).unwrap();
             std::os::unix::fs::symlink(&victim, e.path()).unwrap();
         }
-        let forged = launch(&["--allow-read", "/usr/share"]);
+        let forged = launch(&[]);
         assert!(forged.contains("Sandbox Configuration"), "{forged}");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
