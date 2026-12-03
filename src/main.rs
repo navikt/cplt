@@ -21940,7 +21940,8 @@ mod tests {
             let keys = ["allow.read".to_string()];
             assert!(!failed(trust_accept(dir, &snapshot, &keys, false, None)));
             point("b");
-            assert!(failed(trust_accept(dir, &snapshot, &keys, false, None)));
+            // No keys named: the interactive path, where everything is already approved.
+            assert!(failed(trust_accept(dir, &snapshot, &[], false, None)));
         });
     }
 
