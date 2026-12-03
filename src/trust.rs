@@ -355,7 +355,21 @@ fn write_then_clear(dirs: &[PathBuf], name: &str, content: &str) -> Result<(), S
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Cannot rename trust file: {e}"));
     }
-    remove_in_dirs(rest, name)
+    // A root whose `trust/` is the destination itself (a symlinked root) holds
+    // the entry just written, not a stale copy.
+    use std::os::unix::fs::MetadataExt;
+    let id = |d: &Path| {
+        std::fs::metadata(d.join(TRUST_DIR))
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let dest = id(first);
+    let others: Vec<PathBuf> = rest
+        .iter()
+        .filter(|d| dest.is_none() || id(d) != dest)
+        .cloned()
+        .collect();
+    remove_in_dirs(&others, name)
 }
 
 /// Remove `<dir>/trust/<name>` from every root. Only a confirmed absence is
@@ -2167,6 +2181,20 @@ approved_at = "2026-05-01T12:00:00Z"
             "new"
         );
         assert!(!b.join(TRUST_DIR).join("x.toml").exists(), "and then goes");
+    }
+
+    #[test]
+    fn a_replacement_survives_a_root_that_is_a_symlink_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join(TRUST_DIR)).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        write_then_clear(&[a.clone(), b], "x.toml", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.join(TRUST_DIR).join("x.toml")).unwrap(),
+            "new",
+            "the entry just written must survive"
+        );
     }
 
     #[test]
