@@ -1721,6 +1721,15 @@ launch uses: a key counts as approved only when the approval matches the
 current values and was granted in this repository. A proposal that keeps its
 keys but changes a value is shown as changed, not approved.
 
+When an approved path now resolves somewhere else (a symlink was retargeted),
+the launch does not apply that key and prints one line naming it with the
+command that re-approves it:
+`allow.read in .cplt.toml now points somewhere other than what you approved, so it is not used. Approve again: cplt trust accept allow.read`.
+The line prints once per change, shared by every checkout and worktree of the
+repository; `--verbose` prints it on every launch, and `--print-profile` every
+time. The key stays unapplied until you
+re-approve it.
+
 #### Reading trust state from a script
 
 `cplt trust show --json` prints one JSON object for the repository you are in:
@@ -1754,6 +1763,7 @@ keys but changes a value is shown as changed, not approved.
 | `message` | One line, worded as the launch warning. |
 | `proposed` | Every key that needs approval: its value (`detail`), what approving it costs (`effect`), and whether the launch grants it (`approved`). |
 | `command` | What to run to approve, or `null` when there is nothing to approve or `cplt trust accept` would refuse. |
+| `recorded` | Only when `.cplt.toml` is missing, uncommitted or does not load: what the trust store still holds for the repository. `keys` (approved, not applied without the file), `deny` (`paths`, `env`), `deny_enforced` (`true` when the launch still applies that `[deny]`), `linked` (`identity`, `path`) and `next`, one line saying what to run. `{"error": ...}` when the record cannot be read, `null` when there is none. `cplt trust show` prints the same list. |
 
 Print `effect` as given rather than writing your own cost text. The command
 exits 0 whenever it prints the object. Only the launch repository has trust

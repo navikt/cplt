@@ -348,6 +348,17 @@ pub fn generate_session_brief(facts: &BriefFacts) -> String {
          workaround, or try `sudo`. Report it to the user with the exact \
          command and path, and suggest the config key below.\n",
     );
+    // The git error names neither cplt nor a way out (#1289): name it here.
+    if cfg!(target_os = "macos") {
+        out.push_str(
+            "- `git clone` or `git init` into a new directory under the project or a \
+             writable grant fails with `Operation not permitted` under its `.git`: a new \
+             repository's config and hooks would run outside the sandbox. For a read-only \
+             reference copy, clone into the session scratch dir (`$TMPDIR`); it is deleted \
+             when the session ends. For a repository you will work in, ask the user to \
+             clone it outside cplt and start a new session there.\n",
+        );
+    }
     out.push_str(
         "- The cplt config (`~/.config/cplt/config.toml`) is not readable from \
          in here, let alone writable — `~/.config/cplt` has no allow rule, so \
@@ -1222,6 +1233,18 @@ mod tests {
     /// be a stable prefix the `~/.ssh` and credential checks can compare to.
     fn home() -> &'static Path {
         Path::new("/home/tester")
+    }
+
+    /// #1289: the git error names no way out, so the brief does (macOS).
+    #[test]
+    fn brief_names_the_clone_workaround_on_macos() {
+        let facts = BriefFacts::capture(&base_resolved(), Agent::Copilot, home(), &[], false);
+        let md = generate_session_brief(&facts);
+        assert_eq!(
+            md.contains("clone into the session scratch dir (`$TMPDIR`); it is deleted"),
+            cfg!(target_os = "macos"),
+            "{md}"
+        );
     }
 
     #[test]

@@ -750,6 +750,14 @@ impl Targets {
         self.hash_with(key, true)
     }
 
+    /// The checkout-relative pin of `key` (the one an approval stores), so
+    /// worktrees of one repository agree on it. For change detection of the
+    /// lapse notice (#1314).
+    #[must_use]
+    pub fn shared_pin(&self, key: &str) -> String {
+        self.hash(key)
+    }
+
     fn elsewhere(&self, key: &str) -> bool {
         self.by_key
             .get(key)
