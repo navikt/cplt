@@ -21886,17 +21886,19 @@ mod tests {
     /// and a scratch trust store; `link` is retargeted to `b` after the load.
     fn with_moved_target(f: impl FnOnce(&Path, &repo_config::LoadedRepoConfig)) {
         // Scratch HOME and XDG_* around the fixture too: its git and config
-        // reads must not see the machine's.
+        // reads must not see the machine's. XDG_* is unset, so it resolves under
+        // the scratch HOME: a scratch path inside the temp tree makes a launch
+        // test elsewhere in this binary pin the legacy state dir process-wide.
         let scratch = tempfile::tempdir().unwrap();
         let s = scratch.path();
         let cfg = s.join("cfg").join("config.toml");
         temp_env::with_vars(
             [
                 ("HOME", Some(s.join("home"))),
-                ("XDG_CONFIG_HOME", Some(s.join("xc"))),
-                ("XDG_DATA_HOME", Some(s.join("xd"))),
-                ("XDG_STATE_HOME", Some(s.join("xs"))),
-                ("XDG_CACHE_HOME", Some(s.join("xk"))),
+                ("XDG_CONFIG_HOME", None),
+                ("XDG_DATA_HOME", None),
+                ("XDG_STATE_HOME", None),
+                ("XDG_CACHE_HOME", None),
                 ("CPLT_CONFIG", Some(cfg)),
             ],
             || {
