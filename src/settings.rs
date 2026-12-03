@@ -1147,10 +1147,9 @@ fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
     let footer = Paragraph::new(footer_lines)
         .block(Block::default().borders(Borders::ALL).title(" Details "))
         .wrap(Wrap { trim: true });
-    // Count wrapped rows at the inner width (minus borders), not logical lines.
+    // Count wrapped rows, not logical lines. line_count includes the block borders.
     let footer_height = u16::try_from(footer.line_count(frame.area().width.saturating_sub(2)))
         .unwrap_or(u16::MAX)
-        .saturating_add(2)
         .min(frame.area().height / 2)
         .max(5);
     let layout = Layout::default()
