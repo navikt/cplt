@@ -895,6 +895,7 @@ fn landlock_policy_device_files_have_ioctl() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -2106,9 +2107,7 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         .rfind("(allow file-write* (subpath \"/Users/test/.copilot\"))")
         .expect("user allow.write must be emitted");
     for sub in [
-        "agents",
         "permissions-config.json",
-        "settings.json",
         "hooks",
         "mcp-config.json",
         "lsp-config.json",
@@ -2127,11 +2126,14 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         );
     }
 
-    // The dirs Copilot rewrites every session keep the dir-wide write grant.
+    // The dirs Copilot rewrites every session, plus settings and custom agents (#1282),
+    // keep the dir-wide write grant.
     assert!(
         !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/session-store.db\"))")
-            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/config.json\"))"),
-        "the CLI's own mutable state must not be caught by the persistence denies"
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/config.json\"))")
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/settings.json\"))")
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/agents\"))"),
+        "the CLI's own mutable state, settings, and agents must not be caught by the persistence denies"
     );
 
     // instructions/ is prompt content and stays writable.
@@ -2140,7 +2142,7 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         "instructions/ is authored in-session and must stay writable"
     );
 
-    // #906: the opt-in keeps agents/ and permissions-config.json writable.
+    // #906 / #1282: the opt-in keeps permissions-config.json writable.
     let kept = generate_profile(
         &SandboxConfig {
             agent_dirs: &agent_dirs,
@@ -2150,14 +2152,12 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         },
         &[],
     );
-    for sub in ["agents", "permissions-config.json"] {
-        assert!(
-            !kept.contains(&format!(
-                "(deny file-write* (subpath \"/Users/test/.copilot/{sub}\"))"
-            )),
-            "{sub} stays writable with allow_copilot_host_persistence"
-        );
-    }
+    assert!(
+        !kept.contains(
+            "(deny file-write* (subpath \"/Users/test/.copilot/permissions-config.json\"))"
+        ),
+        "permissions-config.json stays writable with allow_copilot_host_persistence"
+    );
     assert!(kept.contains("(deny file-write* (subpath \"/Users/test/.copilot/skills\"))"));
 }
 
@@ -2293,6 +2293,7 @@ fn key_file_extension_denies_are_lifted_for_read_inside_dependency_stores() {
         &SandboxConfig {
             extra_read: &home,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -2325,6 +2326,7 @@ fn a_deny_path_inside_a_dependency_store_beats_the_key_file_carve_out() {
         &SandboxConfig {
             extra_deny: &deny,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -2867,6 +2869,7 @@ fn base_profile_options() -> SandboxConfig<'static> {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -3664,6 +3667,7 @@ fn profile_denies_key_files_by_extension_when_enabled() {
             extra_write: &write,
             extra_read: &read,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -3706,6 +3710,7 @@ fn profile_key_file_extension_denies_escape_the_root() {
         &SandboxConfig {
             extra_read: &read,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -3722,6 +3727,7 @@ fn profile_key_file_extension_denies_follow_allow_env_files() {
     let p = generate_profile(
         &SandboxConfig {
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             allow_env_files: true,
             ..base_profile_options()
         },
@@ -4566,6 +4572,7 @@ fn allow_localhost_any_affects_both_backends() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -4650,6 +4657,7 @@ fn config_options_parity_across_backends() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -10378,6 +10386,7 @@ fn no_pasteboard_rule_when_deny_clipboard_is_off() {
             refuse_unenforced: false,
             proxy_enabled: false,
             deny_key_files_by_extension: false,
+            strict_macos_reads: false,
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             ..base_profile_options()
@@ -10586,6 +10595,7 @@ deny_nested_git = false
 readonly_host_tool_paths = false
 refuse_cache_exec_links = false
 refuse_unenforced = false
+strict_macos_reads = false
 deny_key_files_by_extension = false
 protect_pnpm_config = false
 refuse_invalid_repo_config = false
@@ -11087,6 +11097,7 @@ fn landlock_relocated_cargo_bin_is_exec_only_and_registry_is_precreated() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -12957,4 +12968,16 @@ fn a_deny_path_inside_a_credential_dir_grant_keeps_the_grant_and_closes_the_chil
         last_deny > last_allow,
         "child deny must follow the re-allow\n{profile}"
     );
+}
+
+/// Canary for `hack/home-guard.sh`: writes to the real HOME so the guard must
+/// fail. Off unless `CPLT_HOME_GUARD_CANARY=1`; remove the canary afterwards.
+#[test]
+fn home_guard_canary_writes_real_home() {
+    if std::env::var_os("CPLT_HOME_GUARD_CANARY").is_none() {
+        return;
+    }
+    let dir = common::real_home().join(".config/cplt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("guard-canary"), b"").unwrap();
 }
