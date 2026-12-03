@@ -3793,6 +3793,9 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
     // Set when `cplt trust accept` would refuse here (a live approval bound to
     // another checkout), so the launch must not point at it (#980).
     let mut approve_hint: Option<String> = Some("cplt trust accept --all".to_string());
+    // The launch repository's `[deny]` as loaded; `None` when no file loaded
+    // (absent, or unparseable on the warning path).
+    let mut current_deny: Option<repo_config::DenySection> = None;
     match repo_config::load_repo_config(&project_dir) {
         Ok(Some(loaded)) => {
             if !resolved.quiet {
@@ -3847,6 +3850,9 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
             let only_satisfied_repos = unlinked_repos.is_empty()
                 && repo_config::proposed_keys(&loaded.config.propose) == ["repos"];
 
+            // One resolution of the proposed paths, used both to check the
+            // approval's target pins and to grant: never re-resolved between.
+            let targets = trust::Targets::take(&loaded.config.propose, &loaded.dir);
             // Determine approved keys
             let approved_keys: Vec<String> = if cli.accept_repo_config {
                 repo_trusted = true;
@@ -3869,11 +3875,11 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 let verdict = trust::verdict(entry.as_ref(), &project_dir, &loaded);
                 // A retired approval kept only for its linked repos is Current
                 // with no keys: it approves nothing, so it trusts nothing.
-                repo_trusted = !trust::granted_keys(
+                repo_trusted = !trust::granted_keys_targets(
                     entry.as_ref(),
                     verdict,
                     &loaded.config.propose,
-                    &loaded.dir,
+                    &targets,
                 )
                 .is_empty();
                 // #1157: recorded whatever `quiet` says; the warnings below are not.
@@ -3967,7 +3973,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                         // a change that leaves nothing pending is not news.
                         (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Changed)) => {
                             let granted =
-                                trust::approved_for(t, &loaded.config.propose, &loaded.dir);
+                                trust::approved_for_targets(t, &loaded.config.propose, &targets);
                             let pending: Vec<&str> =
                                 repo_config::proposed_keys(&loaded.config.propose)
                                     .into_iter()
@@ -3992,7 +3998,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                         // somewhere else (a symlink was retargeted).
                         (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Current)) => {
                             let granted =
-                                trust::approved_for(t, &loaded.config.propose, &loaded.dir);
+                                trust::approved_for_targets(t, &loaded.config.propose, &targets);
                             let moved: Vec<&str> = t
                                 .accepted
                                 .keys
@@ -4027,37 +4033,25 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 }
                 // A legacy empty stored hash is STALE (see approval_is_stale).
                 // Only a current approval bound to this repository grants keys.
-                trust::granted_keys(entry.as_ref(), verdict, &loaded.config.propose, &loaded.dir)
+                trust::granted_keys_targets(
+                    entry.as_ref(),
+                    verdict,
+                    &loaded.config.propose,
+                    &targets,
+                )
             };
 
             let approved_refs: Vec<&str> = approved_keys
                 .iter()
                 .map(std::string::String::as_str)
                 .collect();
-            unapproved_proposals =
-                resolved.apply_repo_config(&loaded.config, &loaded.dir, &approved_refs);
-            // `[deny]` entries a commit removed since the last approval stay
-            // enforced until `cplt trust accept` records the smaller set, so a
-            // restriction never lapses without the user seeing it named.
-            if let Some(t) = trust::load_trust(&project_dir)
-                .filter(|t| trust::approved_path_matches(t, &project_dir))
-            {
-                let lapsed = trust::lapsed_deny(&t, &loaded.config.deny);
-                if !lapsed.is_empty() {
-                    let kept = repo_config::RepoConfig {
-                        deny: repo_config::DenySection {
-                            paths: lapsed.paths.clone(),
-                            env: lapsed.env.clone(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    resolved.apply_repo_deny(&kept, &loaded.dir);
-                    if !resolved.quiet {
-                        ui::warn(&deny_removed_notice(&lapsed, true));
-                    }
-                }
-            }
+            unapproved_proposals = resolved.apply_repo_config_resolved(
+                &loaded.config,
+                &loaded.dir,
+                &approved_refs,
+                &targets,
+            );
+            current_deny = Some(loaded.config.deny.clone());
             // A satisfied `repos` is not pending. This only edits the warning
             // list: the grant was decided above and the roots come from the
             // local config either way, so it can never widen access.
@@ -4086,6 +4080,8 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
             ));
         }
     }
+
+    apply_recorded_deny(&mut resolved, &project_dir, current_deny.as_ref());
 
     // ── `[deny]` from every named repository ─────────────────────
     //
@@ -14479,7 +14475,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         // (its proposals are dropped), so any hash here would name a proposal
         // nothing can approve.
         "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead)
-            .then(|| trust::reviewed_hash(propose, &loaded.dir)),
+            .then(|| trust::reviewed_hash(propose, &trust::Targets::take(propose, &loaded.dir))),
         "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
@@ -14544,6 +14540,9 @@ fn proposal_value_lines(
 }
 
 fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoConfig) -> ExitCode {
+    // Taken before anything is shown; the printed hash comes from it, and is
+    // withheld below if the paths resolve differently by the time it prints.
+    let targets = trust::Targets::take(&loaded.config.propose, &loaded.dir);
     let proposed = repo_config::proposed_keys(&loaded.config.propose);
     let trust_entry = trust::load_trust(project_dir);
     let st = trust_state(project_dir, loaded, trust_entry.as_ref());
@@ -14661,7 +14660,14 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
 
     // Show actionable hint for unapproved permissions
     let has_pending = !proposed.is_empty() && !all_approved;
-    let shown_hash = trust::reviewed_hash(&loaded.config.propose, &loaded.dir);
+    let shown_hash = trust::reviewed_hash(&loaded.config.propose, &targets);
+    if has_pending && trust::Targets::take(&loaded.config.propose, &loaded.dir) != targets {
+        ui::error(
+            "A proposed path resolved somewhere else while this was shown, so no approval hash \
+             is printed. Run `cplt trust` again.",
+        );
+        return ExitCode::FAILURE;
+    }
 
     if let Some(ref entry) = trust_entry
         && !entry.accepted.approved_at.is_empty()
@@ -15335,15 +15341,77 @@ fn trust_accept_nothing_proposed(
     ExitCode::SUCCESS
 }
 
+/// `[deny]` entries the approval recorded that the launch repository's
+/// current `.cplt.toml` lacks: removed by a commit, the file deleted, or the
+/// file unparseable (`current` is `None`). They stay enforced until
+/// `cplt trust accept` records the smaller set, so a restriction never lapses
+/// without the user seeing it named. Loaded independently of the current file
+/// for that reason. An approval bound to another checkout grants nothing here
+/// and is not applied, but its recorded restrictions are named so their
+/// absence is not silent; an unreadable approval is reported, not treated as
+/// absent.
+fn apply_recorded_deny(
+    resolved: &mut config::Resolved,
+    project_dir: &Path,
+    current: Option<&repo_config::DenySection>,
+) {
+    let entry = match trust::load_trust_checked(project_dir) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(e) => {
+            ui::warn(&format!(
+                "The approval for this repository cannot be read ({e}), so any [deny] entries it \
+                 recorded are not applied. Fix or remove the file, then run `cplt trust accept`."
+            ));
+            return;
+        }
+    };
+    let empty = repo_config::DenySection::default();
+    let lapsed = trust::lapsed_deny(&entry, current.unwrap_or(&empty));
+    if lapsed.is_empty() {
+        return;
+    }
+    if !trust::approved_path_matches(&entry, project_dir) {
+        if !resolved.quiet {
+            ui::warn(&format!(
+                "An approval for this origin, granted at {}, recorded [deny] entries this \
+                 checkout does not have, and they do not apply here: {}.",
+                cplt::audit::escape_path(&entry.repo.path),
+                deny_names(&lapsed).join(", ")
+            ));
+        }
+        return;
+    }
+    let kept = repo_config::RepoConfig {
+        deny: repo_config::DenySection {
+            paths: lapsed.paths.clone(),
+            env: lapsed.env.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    resolved.apply_repo_deny(&kept, &repo_config::config_anchor(project_dir));
+    if !resolved.quiet {
+        ui::warn(&deny_removed_notice(&lapsed, true));
+    }
+}
+
+fn deny_names(d: &trust::ApprovedDeny) -> Vec<String> {
+    d.paths
+        .iter()
+        .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
+        .chain(
+            d.env
+                .iter()
+                .map(|v| format!("deny.env {}", v.escape_debug())),
+        )
+        .collect()
+}
+
 /// What a commit removed from `[deny]` since the last approval. `kept`: the
 /// launch still enforces it; otherwise `cplt trust accept` is about to drop it.
 fn deny_removed_notice(lapsed: &trust::ApprovedDeny, kept: bool) -> String {
-    let mut names: Vec<String> = lapsed
-        .paths
-        .iter()
-        .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
-        .collect();
-    names.extend(lapsed.env.iter().map(|v| format!("deny.env {v}")));
+    let names = deny_names(lapsed);
     if kept {
         format!(
             ".cplt.toml no longer has these [deny] entries it had when last approved: {}. \
@@ -15476,12 +15544,15 @@ fn trust_accept(
     let proposed = repo_config::proposed_keys(&loaded.config.propose);
 
     let current_hash = trust::proposal_content_hash(&loaded.config.propose);
+    // One resolution of the proposed paths: checked against `--hash`, shown,
+    // and pinned. A retarget after this is caught before saving.
+    let targets = trust::Targets::take(&loaded.config.propose, &loaded.dir);
     // Pins a non-interactive approval to the proposal that was reviewed: if
     // the committed file changed after `cplt trust` printed it, refuse.
     // The hash covers where proposed paths resolve too, so a retargeted
     // symlink is a change even though the text is not.
     if let Some(h) = expected_hash
-        && h != trust::reviewed_hash(&loaded.config.propose, &loaded.dir)
+        && h != trust::reviewed_hash(&loaded.config.propose, &targets)
     {
         ui::error(
             "The proposal in .cplt.toml changed since that hash was printed, or a path in it \
@@ -15559,8 +15630,8 @@ fn trust_accept(
         .map(|t| trust::lapsed_deny(t, &loaded.config.deny))
         .unwrap_or_default();
     let carried = stored_for_repo.cloned().map(|mut t| {
-        let keys = trust::approved_for(&t, &loaded.config.propose, &loaded.dir);
-        trust::pin_keys(&mut t.accepted, keys, &loaded.config.propose, &loaded.dir);
+        let keys = trust::approved_for_targets(&t, &loaded.config.propose, &targets);
+        trust::pin_keys(&mut t.accepted, keys, &loaded.config.propose, &targets);
         t.accepted.deny = Some(deny_now.clone());
         t
     });
@@ -15836,12 +15907,16 @@ fn trust_accept(
     // only carried keys, which already match, so every key written matches.
     let mut keys = entry.accepted.keys.clone();
     keys.extend(keys_to_accept.iter().cloned());
-    trust::pin_keys(
-        &mut entry.accepted,
-        keys,
-        &loaded.config.propose,
-        &loaded.dir,
-    );
+    // What was shown (and checked against `--hash`) is what is pinned: if a
+    // path resolves elsewhere now, nothing is saved.
+    if trust::Targets::take(&loaded.config.propose, &loaded.dir) != targets {
+        ui::error(
+            "A proposed path resolved somewhere else while this was being approved, so nothing \
+             was approved.\n  Run `cplt trust` again and review what it shows now.",
+        );
+        return ExitCode::FAILURE;
+    }
+    trust::pin_keys(&mut entry.accepted, keys, &loaded.config.propose, &targets);
     entry.accepted.deny = Some(deny_now);
     entry.accepted.approved_at = trust::now_iso8601();
 
@@ -15930,17 +16005,33 @@ fn warn_repo_config_discrepancy(project_dir: &std::path::Path) {
     // a deny the working tree still has.
     if state == repo_config::RepoConfigState::Drifted {
         let (only_tree, only_head) = repo_config::deny_drift(project_dir);
-        if !only_tree.is_empty() {
+        // What the approval still enforces after a commit removed it
+        // (`apply_recorded_deny`), so the message reports the effective set.
+        let recorded: Vec<String> = trust::load_trust(project_dir)
+            .filter(|t| trust::approved_path_matches(t, project_dir))
+            .and_then(|t| t.accepted.deny)
+            .map(|d| deny_names(&d))
+            .unwrap_or_default();
+        let (kept, unenforced): (Vec<String>, Vec<String>) =
+            only_tree.into_iter().partition(|n| recorded.contains(n));
+        if !unenforced.is_empty() {
             ui::warn(&format!(
                 "Only the working-tree .cplt.toml has {}: NOT enforced, because the committed \
                  version does not have it. Commit it to enforce it.",
-                only_tree.join(", ")
+                unenforced.join(", ")
+            ));
+        }
+        if !kept.is_empty() {
+            ui::info(&format!(
+                "Only the working-tree .cplt.toml has {}. The committed version dropped it, but \
+                 the approval on file still enforces it until `cplt trust accept`.",
+                kept.join(", ")
             ));
         }
         if !only_head.is_empty() {
             ui::info(&format!(
                 "The committed .cplt.toml has {}, which the working-tree copy does not. \
-                 cplt enforces it until a commit removes it.",
+                 cplt enforces it.",
                 only_head.join(", ")
             ));
         }

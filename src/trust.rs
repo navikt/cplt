@@ -607,6 +607,17 @@ pub fn approved_for(
     propose: &crate::repo_config::ProposeSection,
     dir: &Path,
 ) -> Vec<String> {
+    approved_for_targets(entry, propose, &Targets::take(propose, dir))
+}
+
+/// [`approved_for`] against an already-resolved snapshot, so a caller that
+/// goes on to show or grant the targets uses the values that were checked.
+#[must_use]
+pub fn approved_for_targets(
+    entry: &TrustEntry,
+    propose: &crate::repo_config::ProposeSection,
+    targets: &Targets,
+) -> Vec<String> {
     let a = &entry.accepted;
     if a.key_hashes.is_empty() {
         return if approval_is_stale(&a.content_hash, &proposal_content_hash(propose)) {
@@ -614,7 +625,7 @@ pub fn approved_for(
         } else {
             a.keys
                 .iter()
-                .filter(|k| targets_unchanged(a, propose, k, dir))
+                .filter(|k| targets.pinned(a, k))
                 .cloned()
                 .collect()
         };
@@ -625,14 +636,14 @@ pub fn approved_for(
         .filter(|k| {
             proposed.contains(&k.as_str())
                 && key_value_hash(propose, k).is_some_and(|h| a.key_hashes.get(*k) == Some(&h))
-                && targets_unchanged(a, propose, k, dir)
+                && targets.pinned(a, k)
         })
         .cloned()
         .collect()
 }
 
 /// The proposal keys whose values are paths the launch resolves.
-const PATH_KEYS: [&str; 3] = ["allow.read", "allow.write", "allow.socket"];
+pub const PATH_KEYS: [&str; 3] = ["allow.read", "allow.write", "allow.socket"];
 
 fn path_entries<'a>(propose: &'a crate::repo_config::ProposeSection, key: &str) -> &'a [String] {
     match key {
@@ -643,55 +654,101 @@ fn path_entries<'a>(propose: &'a crate::repo_config::ProposeSection, key: &str) 
     }
 }
 
-/// Where `key`'s entries resolve now, exactly as the launch resolves them
-/// ([`crate::config::resolve_repo_path`]), sorted. Empty for a key that is
-/// not a path key.
-#[must_use]
-pub fn resolved_targets(
-    propose: &crate::repo_config::ProposeSection,
-    key: &str,
-    dir: &Path,
-) -> Vec<String> {
-    let mut t: Vec<String> = path_entries(propose, key)
-        .iter()
-        .map(|p| {
-            crate::config::resolve_repo_path(p, dir)
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    t.sort_unstable();
-    t
+/// One resolution of every proposed path, taken once and then used for the
+/// check, the display, the printed hash, the pin and the grant, so none of
+/// them can see a different target than another (a symlink retargeted in
+/// between).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Targets {
+    dir: PathBuf,
+    /// Per path key: `(entry as written, lexical spelling, resolved target)`.
+    by_key: std::collections::BTreeMap<&'static str, Vec<(String, PathBuf, PathBuf)>>,
 }
 
-fn targets_hash(key: &str, targets: &[String]) -> String {
-    sha256_hex(&format!("cplt-targets-v1\0{key}\0{}", targets.join("\0")))
-}
-
-/// Whether some entry of `key` resolves somewhere other than its spelling,
-/// through a symlink (or a macOS firmlink or `/.nofollow`).
-fn resolves_elsewhere(propose: &crate::repo_config::ProposeSection, key: &str, dir: &Path) -> bool {
-    path_entries(propose, key).iter().any(|p| {
-        crate::config::resolve_repo_path(p, dir) != crate::config::repo_path_spelled(p, dir)
-    })
-}
-
-/// Whether `key` still resolves where it did when approved. An entry written
-/// before targets were recorded has no hash to compare, so it keeps applying
-/// only while no entry goes through a symlink; otherwise the key is pending
-/// until one `cplt trust accept` records its targets.
-fn targets_unchanged(
-    a: &AcceptedProposals,
-    propose: &crate::repo_config::ProposeSection,
-    key: &str,
-    dir: &Path,
-) -> bool {
-    if !PATH_KEYS.contains(&key) {
-        return true;
+impl Targets {
+    /// Resolve every path entry the way the launch does
+    /// ([`crate::config::resolve_repo_path`]).
+    #[must_use]
+    pub fn take(propose: &crate::repo_config::ProposeSection, dir: &Path) -> Self {
+        let by_key = PATH_KEYS
+            .iter()
+            .map(|&k| {
+                let v = path_entries(propose, k)
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            crate::config::repo_path_spelled(p, dir),
+                            crate::config::resolve_repo_path(p, dir),
+                        )
+                    })
+                    .collect();
+                (k, v)
+            })
+            .collect();
+        Self {
+            dir: dir.to_path_buf(),
+            by_key,
+        }
     }
-    match a.key_targets.get(key) {
-        Some(h) => *h == targets_hash(key, &resolved_targets(propose, key, dir)),
-        None => !resolves_elsewhere(propose, key, dir),
+
+    /// `(entry, resolved target)` for `key`, in written order.
+    pub fn entries(&self, key: &str) -> impl Iterator<Item = (&str, &Path)> {
+        self.by_key
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|(e, _, t)| (e.as_str(), t.as_path()))
+    }
+
+    /// Whether some entry of `key` resolves somewhere other than its
+    /// spelling, through a symlink (or a macOS firmlink or `/.nofollow`).
+    fn elsewhere(&self, key: &str) -> bool {
+        self.by_key
+            .get(key)
+            .is_some_and(|v| v.iter().any(|(_, s, t)| s != t))
+    }
+
+    /// Hash of `key`'s targets. Raw path bytes, never a lossy string, so two
+    /// distinct targets never share a pin. A target inside the checkout is
+    /// hashed relative to it, so worktrees of one repository whose plain
+    /// entries resolve to the same place in each share the pin.
+    fn hash(&self, key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut parts: Vec<Vec<u8>> = self
+            .entries(key)
+            .map(|(_, t)| {
+                let (tag, p): (&[u8], &Path) = match t.strip_prefix(&self.dir) {
+                    Ok(rel) => (b"rel:", rel),
+                    Err(_) => (b"abs:", t),
+                };
+                [tag, p.as_os_str().as_encoded_bytes()].concat()
+            })
+            .collect();
+        parts.sort_unstable();
+        let mut h = Sha256::new();
+        h.update(b"cplt-targets-v2\0");
+        h.update(key.as_bytes());
+        for part in parts {
+            h.update(b"\0");
+            h.update(&part);
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Whether `key` still resolves where it did when approved. An entry
+    /// written before targets were recorded has no hash to compare, so it
+    /// keeps applying only while no entry goes through a symlink; otherwise
+    /// the key is pending until one `cplt trust accept` records its targets.
+    #[must_use]
+    pub fn pinned(&self, a: &AcceptedProposals, key: &str) -> bool {
+        if !PATH_KEYS.contains(&key) {
+            return true;
+        }
+        match a.key_targets.get(key) {
+            Some(h) => *h == self.hash(key),
+            None => !self.elsewhere(key),
+        }
     }
 }
 
@@ -701,31 +758,26 @@ fn targets_unchanged(
 /// content hash, but changes this. Equal to [`proposal_content_hash`] when no
 /// path resolves elsewhere, so a hash printed for such a proposal is unchanged.
 #[must_use]
-pub fn reviewed_hash(propose: &crate::repo_config::ProposeSection, dir: &Path) -> String {
+pub fn reviewed_hash(propose: &crate::repo_config::ProposeSection, targets: &Targets) -> String {
     let content = proposal_content_hash(propose);
-    if !PATH_KEYS
-        .iter()
-        .any(|k| resolves_elsewhere(propose, k, dir))
-    {
+    if !PATH_KEYS.iter().any(|k| targets.elsewhere(k)) {
         return content;
     }
-    let targets: Vec<String> = PATH_KEYS
-        .iter()
-        .map(|k| targets_hash(k, &resolved_targets(propose, k, dir)))
-        .collect();
+    let hashes: Vec<String> = PATH_KEYS.iter().map(|k| targets.hash(k)).collect();
     sha256_hex(&format!(
-        "cplt-reviewed-v1\0{content}\0{}",
-        targets.join("\0")
+        "cplt-reviewed-v2\0{content}\0{}",
+        hashes.join("\0")
     ))
 }
 
 /// Record `keys` as approved for `propose` as it stands now: per-key hashes
-/// for exactly these keys, plus the whole-proposal hash for older cplt.
+/// for exactly these keys, target pins from `targets`, plus the
+/// whole-proposal hash for older cplt.
 pub fn pin_keys(
     accepted: &mut AcceptedProposals,
     keys: Vec<String>,
     propose: &crate::repo_config::ProposeSection,
-    dir: &Path,
+    targets: &Targets,
 ) {
     // A key with no hash is not recorded at all, so it stays pending.
     accepted.key_hashes = keys
@@ -742,12 +794,7 @@ pub fn pin_keys(
         .keys
         .iter()
         .filter(|k| PATH_KEYS.contains(&k.as_str()))
-        .map(|k| {
-            (
-                k.clone(),
-                targets_hash(k, &resolved_targets(propose, k, dir)),
-            )
-        })
+        .map(|k| (k.clone(), targets.hash(k)))
         .collect();
     accepted.content_hash = proposal_content_hash(propose);
 }
@@ -877,9 +924,20 @@ pub fn granted_keys(
     propose: &crate::repo_config::ProposeSection,
     dir: &Path,
 ) -> Vec<String> {
+    granted_keys_targets(entry, verdict, propose, &Targets::take(propose, dir))
+}
+
+/// [`granted_keys`] against a snapshot the caller then grants from.
+#[must_use]
+pub fn granted_keys_targets(
+    entry: Option<&TrustEntry>,
+    verdict: Verdict,
+    propose: &crate::repo_config::ProposeSection,
+    targets: &Targets,
+) -> Vec<String> {
     match (entry, verdict) {
         (Some(t), Verdict::Status(ApprovalStatus::Current | ApprovalStatus::Changed)) => {
-            approved_for(t, propose, dir)
+            approved_for_targets(t, propose, targets)
         }
         _ => Vec::new(),
     }
@@ -1163,7 +1221,7 @@ mod tests {
             &mut entry.accepted,
             vec!["allow.read".into()],
             &propose,
-            &dir,
+            &Targets::take(&propose, &dir),
         );
         assert_eq!(approved_for(&entry, &propose, &dir), ["allow.read"]);
         retarget(&dir);
@@ -1173,7 +1231,7 @@ mod tests {
             &mut entry.accepted,
             vec!["allow.read".into()],
             &propose,
-            &dir,
+            &Targets::take(&propose, &dir),
         );
         assert_eq!(approved_for(&entry, &propose, &dir), ["allow.read"]);
     }
@@ -1188,7 +1246,7 @@ mod tests {
             &mut entry.accepted,
             vec!["allow.read".into()],
             &propose,
-            &dir,
+            &Targets::take(&propose, &dir),
         );
         entry.accepted.key_targets.clear();
         assert!(approved_for(&entry, &propose, &dir).is_empty());
@@ -1198,7 +1256,12 @@ mod tests {
         )
         .unwrap()
         .propose;
-        pin_keys(&mut entry.accepted, vec!["allow.read".into()], &plain, &dir);
+        pin_keys(
+            &mut entry.accepted,
+            vec!["allow.read".into()],
+            &plain,
+            &Targets::take(&plain, &dir),
+        );
         entry.accepted.key_targets.clear();
         assert_eq!(approved_for(&entry, &plain, &dir), ["allow.read"]);
     }
@@ -1208,16 +1271,53 @@ mod tests {
     #[test]
     fn reviewed_hash_covers_resolved_targets() {
         let (_tmp, dir, propose) = symlinked_read();
-        let before = reviewed_hash(&propose, &dir);
+        let before = reviewed_hash(&propose, &Targets::take(&propose, &dir));
         assert_ne!(before, proposal_content_hash(&propose));
         retarget(&dir);
-        assert_ne!(reviewed_hash(&propose, &dir), before);
+        assert_ne!(
+            reviewed_hash(&propose, &Targets::take(&propose, &dir)),
+            before
+        );
 
         let plain = smoke_proposal(&[]);
         assert_eq!(
-            reviewed_hash(&plain, Path::new("/nonexistent")),
+            reviewed_hash(&plain, &Targets::take(&plain, Path::new("/nonexistent"))),
             proposal_content_hash(&plain)
         );
+    }
+
+    /// Two worktrees with the same plain relative entry share the pin: a
+    /// target inside the checkout is hashed relative to it.
+    #[test]
+    fn checkout_relative_targets_are_shared_between_worktrees() {
+        let propose = toml::from_str::<crate::repo_config::RepoConfig>(
+            "[propose.allow]\nread = [\"docs\"]\n",
+        )
+        .unwrap()
+        .propose;
+        let (one, two) = (Path::new("/nonexistent/one"), Path::new("/nonexistent/two"));
+        let mut entry = TrustEntry::default();
+        pin_keys(
+            &mut entry.accepted,
+            vec!["allow.read".into()],
+            &propose,
+            &Targets::take(&propose, one),
+        );
+        assert_eq!(approved_for(&entry, &propose, two), ["allow.read"]);
+    }
+
+    /// Targets are pinned by their raw bytes: two symlink targets that differ
+    /// only in bytes a lossy string conversion would merge get distinct pins.
+    #[test]
+    fn target_pins_use_raw_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_tmp, dir, propose) = symlinked_read();
+        let point = |b: &[u8]| {
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b), dir.join("link")).unwrap();
+            Targets::take(&propose, &dir).hash("allow.read")
+        };
+        assert_ne!(point(b"x\xff"), point(b"x\xfe"));
     }
 
     /// `[deny]` entries removed since approval are reported as lapsed; an
@@ -1265,7 +1365,7 @@ mod tests {
             &mut entry.accepted,
             keys,
             propose,
-            Path::new("/nonexistent"),
+            &Targets::take(propose, Path::new("/nonexistent")),
         );
         entry
     }
@@ -1330,7 +1430,7 @@ mod tests {
             &mut entry.accepted,
             vec!["allow.nonexistent".into()],
             &a,
-            Path::new("/nonexistent"),
+            &Targets::take(&a, Path::new("/nonexistent")),
         );
         assert!(entry.accepted.keys.is_empty());
     }
@@ -1401,7 +1501,7 @@ mod tests {
             &mut migrated.accepted,
             vec!["repos".into()],
             &now,
-            Path::new("/nonexistent"),
+            &Targets::take(&now, Path::new("/nonexistent")),
         );
         assert_eq!(migrated.accepted.key_hashes.len(), 1);
         assert_eq!(
@@ -1446,7 +1546,7 @@ mod tests {
             &mut accepted.accepted,
             keep,
             &now,
-            Path::new("/nonexistent"),
+            &Targets::take(&now, Path::new("/nonexistent")),
         );
         assert_eq!(
             old_cplt_grants(&accepted, &now),

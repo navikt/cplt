@@ -362,6 +362,13 @@ fn canonical(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
+/// The directory a `.cplt.toml` for `project_dir` anchors its paths to, as
+/// [`load_repo_config`] sets [`LoadedRepoConfig::dir`]; for when no file loaded.
+#[must_use]
+pub fn config_anchor(project_dir: &Path) -> PathBuf {
+    canonical(git_toplevel(project_dir).unwrap_or_else(|| project_dir.to_path_buf()))
+}
+
 /// The git toplevel for `project_dir` — the directory `HEAD:.cplt.toml`
 /// resolves against. `None` when git cannot answer (not a repo, git missing).
 fn git_toplevel(project_dir: &Path) -> Option<PathBuf> {

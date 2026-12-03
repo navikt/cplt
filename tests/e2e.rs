@@ -9954,6 +9954,57 @@ paths = [
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// Recorded `[deny]` entries survive the file itself going away, and an
+    /// unreadable approval is reported instead of treated as absent.
+    #[test]
+    fn e2e_recorded_deny_survives_a_deleted_config_and_reports_unreadable_approval() {
+        let (repo, config_file) = make_trust_repo(
+            "deny-deleted",
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"secrets-dir\"]\n",
+        );
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        git_cmd(&repo)
+            .args(["rm", "-q", ".cplt.toml"])
+            .output()
+            .unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "drop config"])
+            .output()
+            .unwrap();
+        let profile = || {
+            let out = trust_cmd(&repo, &config_file)
+                .args(["--print-profile"])
+                .output()
+                .expect("profile runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let (out, err) = profile();
+        assert!(
+            out.contains("secrets-dir"),
+            "deleted config keeps recorded deny: {out}"
+        );
+        assert!(err.contains("no longer has these [deny] entries"), "{err}");
+
+        for (path, _) in trust_store_files(&config_file) {
+            std::fs::write(path, "not = [toml").unwrap();
+        }
+        let (_, err) = profile();
+        assert!(err.contains("cannot be read"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     /// The `--hash` printed by `cplt trust` covers where a proposed symlink
     /// resolves: retargeting it after the hash was printed refuses the accept.
     #[test]
@@ -15587,8 +15638,11 @@ mod agent_stubs {
                 &mut entry.accepted,
                 vec!["allow.write".into()],
                 &propose,
-                &std::fs::canonicalize(&proj).unwrap(),
+                &cplt::trust::Targets::take(&propose, &std::fs::canonicalize(&proj).unwrap()),
             );
+            // An older cplt records no target pins; this process's HOME is
+            // not the child's, so a pin taken here would name another `~`.
+            entry.accepted.key_targets.clear();
             assert!(
                 entry.accepted.keys == ["allow.write"],
                 "seeded approval should pin allow.write"
