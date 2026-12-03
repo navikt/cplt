@@ -4333,7 +4333,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
     // Show unapproved permissions warning (non-fatal — deny-default keeps us safe)
     let pending: Vec<&String> = unapproved_proposals
         .iter()
-        .filter(|k| !k.is_empty())
+        .filter(|k| !lapsed_keys.contains(k))
         .collect();
     if !pending.is_empty() && !resolved.quiet {
         ui::warn(&untrusted_repo_config_notice(pending.len()));
