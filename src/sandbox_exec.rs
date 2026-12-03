@@ -15,6 +15,19 @@ pub(crate) use crate::discover::bounded_stdout;
 use crate::discover::gh_auth_token;
 use crate::ui;
 
+/// Set the inherited transport vars on `cmd` explicitly, so the git guard
+/// can record the child's value from `cmd` alone (`--inherit-env` leaves
+/// them implicit).
+fn spell_out_inherited_transport_env(cmd: &mut Command) {
+    for name in crate::gh_proxy::TRANSPORT_ENV_VARS {
+        if let Some(v) = std::env::var_os(name)
+            && !cmd.get_envs().any(|(k, _)| k == *name)
+        {
+            cmd.env(name, v);
+        }
+    }
+}
+
 /// Config filenames that mise searches for in ancestor directories.
 const MISE_CONFIG_FILENAMES: &[&str] = &[".tool-versions", ".mise.toml", "mise.toml"];
 
@@ -126,10 +139,21 @@ fn apply_session_env(
     opencode_v2: bool,
     extra_env: &[(String, String)],
     deny_env: &[String],
-) {
+    inherit_env: bool,
+) -> Option<&'static str> {
     // v2 ignores the #695 handover: a credential there, even a user-passed
-    // one, is only exposure (#716/#729).
+    // one, is only exposure (#716/#729). Say so, so the drop is not silent (#1077).
+    let mut notice = None;
     if opencode_v2 {
+        let explicit = cmd
+            .get_envs()
+            .any(|(k, v)| k == "OPENCODE_AUTH_CONTENT" && v.is_some());
+        let inherited = inherit_env
+            && !cmd.get_envs().any(|(k, _)| k == "OPENCODE_AUTH_CONTENT")
+            && std::env::var_os("OPENCODE_AUTH_CONTENT").is_some();
+        if explicit || inherited {
+            notice = Some(OPENCODE_V2_AUTH_CONTENT_NOTICE);
+        }
         cmd.env_remove("OPENCODE_AUTH_CONTENT");
     }
     cmd.envs(
@@ -138,7 +162,10 @@ fn apply_session_env(
             .filter(|(k, _)| !deny_env.contains(k))
             .map(|(k, v)| (k, v)),
     );
+    notice
 }
+
+const OPENCODE_V2_AUTH_CONTENT_NOTICE: &str = "OPENCODE_AUTH_CONTENT not passed: OpenCode 2 never reads it, so it would only expose the credential. Sign in with `opencode auth login` on the host and drop it from --pass-env.";
 
 /// Point the agent's own instruction channel at the session brief (#967),
 /// after the session env so it extends whatever value the child would get.
@@ -211,6 +238,8 @@ fn configure_command(
     opencode_v2: bool,
     // #1158: cplt cannot be exec'd in the sandbox; wrappers explain instead.
     cplt_exec_denied: Option<&Path>,
+    // #1057: the OpenCode store's parent is agent-writable; no handover.
+    opencode_auth_refused: Option<&str>,
 ) {
     for arg in copilot_args {
         cmd.arg(arg);
@@ -242,6 +271,7 @@ fn configure_command(
         for (key, val) in &sandbox_env.vars {
             cmd.env(key, val);
         }
+        spell_out_inherited_transport_env(cmd);
     }
 
     // After the filtered env, so a parent `YARN_IGNORE_SCRIPTS=false` that the
@@ -448,6 +478,7 @@ fn configure_command(
                 inherit_env,
                 opencode_v2,
                 which_real_gh().is_some(),
+                opencode_auth_refused,
             );
         }
         install_command_wrappers(
@@ -628,6 +659,23 @@ pub(super) fn is_regular_file(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file())
 }
 
+/// gh's config dir as located at launch, baked into the gh wrapper so every
+/// real `gh` the gate runs reads it. Warns when it cannot be located: the
+/// gate then runs gh with whatever config dir the session's environment names.
+fn launch_gh_config_dir() -> Option<String> {
+    let dir = std::env::var_os("HOME")
+        .and_then(|home| crate::sandbox::policy::gh_config_dir(Path::new(&home)))
+        .and_then(|d| d.to_str().map(str::to_string));
+    if dir.is_none() {
+        crate::ui::warn(
+            "gh guard: could not locate gh's config dir (HOME unset, a relative \
+             GH_CONFIG_DIR or XDG_CONFIG_HOME, or a non-UTF-8 path). gh commands the \
+             guard runs read the config dir from the session's environment.",
+        );
+    }
+    dir
+}
+
 pub(super) fn gh_hosts_yml() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     crate::discover::gh_hosts_yml(&home)
@@ -762,6 +810,7 @@ fn cache_gh_token_to_file(
     // only when the real gh is on PATH (#1054). Without it they would sit in
     // the agent's TMPDIR for nobody.
     gh_wrapper: bool,
+    opencode_auth_refused: Option<&str>,
 ) {
     // `inject_token` may have just set one in `cmd` (#1051).
     let serve = block_auth_token
@@ -816,7 +865,8 @@ fn cache_gh_token_to_file(
             deny_env,
             opencode_v2,
         ) && let Some(home) = std::env::var_os("HOME")
-            && let Some(auth) = crate::agent::opencode_host_login(Path::new(&home), &token)
+            && let Some(auth) =
+                crate::agent::opencode_host_login(Path::new(&home), &token, opencode_auth_refused)
         {
             cmd.env("OPENCODE_AUTH_CONTENT", auth);
         }
@@ -1097,6 +1147,12 @@ fn install_command_wrappers(
                 real_git_str.as_deref(),
                 &cplt_str,
                 gh_guard,
+                launch_gh_config_dir().as_deref(),
+                std::env::var_os("HOME")
+                    .and_then(|h| crate::sandbox::policy::gh_data_dir(Path::new(&h)))
+                    .and_then(|d| d.parent().map(Path::to_path_buf))
+                    .and_then(|d| d.to_str().map(str::to_string))
+                    .as_deref(),
             )
         };
         let wrapper_path = bin_dir.join("gh");
@@ -1139,6 +1195,13 @@ fn install_command_wrappers(
         let ask_remote = git_guard.enabled && git_guard.protect_default_branch_only;
         let (mut repo_facts, has_remotes) =
             crate::gh_proxy::session_repo_facts(project_dir, repo_dirs, ask_remote);
+        repo_facts.transport_env = crate::gh_proxy::transport_env(
+            cmd.get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string()))),
+        );
+        repo_facts.trusted_ssh = crate::git::trusted_binary("ssh")
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_default();
         // Baked, not read from the agent's env, which it can rewrite (#962).
         if let Some(root) = worktree_root {
             repo_facts.worktree_root = root.to_string_lossy().into_owned();
@@ -1892,7 +1955,7 @@ pub fn preflight(sandbox: &super::PreparedSandbox) -> Result<(), String> {
     // Absolute: `sandbox-exec` only ever lives in /usr/bin (SIP-protected), and
     // resolving it by name would go through the parent's PATH, which contains
     // directories the sandbox itself grants the agent write+exec on.
-    let output = Command::new(SANDBOX_EXEC)
+    let output = crate::clean_env::helper_command(SANDBOX_EXEC)
         .arg("-p")
         .arg(&sandbox.profile_text)
         .arg("/usr/bin/true")
@@ -1980,10 +2043,19 @@ pub fn exec(
         sandbox.keychain_substitute.as_ref(),
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
+        sandbox.opencode_auth_refused.as_deref(),
     );
 
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
-    apply_session_env(&mut cmd, sandbox.opencode_v2, &sandbox.extra_env, deny_env);
+    if let Some(n) = apply_session_env(
+        &mut cmd,
+        sandbox.opencode_v2,
+        &sandbox.extra_env,
+        deny_env,
+        inherit_env,
+    ) {
+        ui::warn(n);
+    }
     install_open_url_shims(&mut cmd, sandbox, inherit_env);
     install_push_hint_helper(&mut cmd, sandbox, inherit_env);
     apply_brief_delivery(&mut cmd, sandbox, deny_env, inherit_env);
@@ -2082,26 +2154,12 @@ pub fn exec(
             }
             BwrapOutcome::Fallback(reason) => {
                 ui::warn(&format_bwrap_fallback_warning(sandbox.agent, &reason));
-                if wrapper.deny_mask_count > 0 {
-                    // prepare() already announced these as enforced.
-                    ui::warn(&format!(
-                        "{} deny path(s) are NOT enforced in this run: the mount masks \
-                         went with Bubblewrap, and Landlock cannot deny subpaths within \
-                         allowed directories.",
-                        wrapper.deny_mask_count
-                    ));
-                }
-                if wrapper.socket_mask_count > 0 {
-                    // Security-relevant, not just a downgrade: below Landlock
-                    // ABI v9 (kernel 7.1) nothing else restricts connect(2) to
-                    // a pathname UNIX socket, so losing the masks re-opens the
-                    // D-Bus / systemd / container-daemon escape entirely.
-                    ui::warn(&format!(
-                        "{} UNIX-socket mask(s) are NOT applied in this run (D-Bus, systemd, \
-                         container runtimes). Below kernel 7.1 Landlock cannot gate connect(2) \
-                         to a pathname socket, so those sockets are reachable from the agent.",
-                        wrapper.socket_mask_count
-                    ));
+                for w in bwrap_fallback_lost_warnings(
+                    wrapper.deny_mask_count,
+                    wrapper.socket_mask_count,
+                    &wrapper.ro_overlays_on_fallback,
+                ) {
+                    ui::warn(&w);
                 }
                 if wrapper.proc_limited_on_fallback {
                     ui::warn(&super::proc_self_limit_text(super::ProcAdvice::SpawnFailed));
@@ -2149,10 +2207,19 @@ pub fn exec(
         sandbox.keychain_substitute.as_ref(),
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
+        sandbox.opencode_auth_refused.as_deref(),
     );
 
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
-    apply_session_env(&mut cmd, sandbox.opencode_v2, &sandbox.extra_env, deny_env);
+    if let Some(n) = apply_session_env(
+        &mut cmd,
+        sandbox.opencode_v2,
+        &sandbox.extra_env,
+        deny_env,
+        inherit_env,
+    ) {
+        ui::warn(n);
+    }
     install_open_url_shims(&mut cmd, sandbox, inherit_env);
     install_push_hint_helper(&mut cmd, sandbox, inherit_env);
     apply_brief_delivery(&mut cmd, sandbox, deny_env, inherit_env);
@@ -2191,6 +2258,38 @@ fn format_bwrap_fallback_warning(agent: crate::agent::Agent, reason: &str) -> St
     } else {
         format!("Bubblewrap could not start ({reason}); using Landlock + seccomp only.")
     }
+}
+
+/// What a spawn-time fallback to plain Landlock loses, one warning each:
+/// the protections `prepare()` already announced as enforced.
+#[cfg(any(target_os = "linux", test))]
+fn bwrap_fallback_lost_warnings(
+    deny_masks: usize,
+    socket_masks: usize,
+    ro_overlays: &[std::path::PathBuf],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if deny_masks > 0 {
+        out.push(format!(
+            "{deny_masks} deny path(s) are NOT enforced in this run: the mount masks \
+             went with Bubblewrap, and Landlock cannot deny subpaths within \
+             allowed directories."
+        ));
+    }
+    if socket_masks > 0 {
+        // Security-relevant, not just a downgrade: below Landlock
+        // ABI v9 (kernel 7.1) nothing else restricts connect(2) to
+        // a pathname UNIX socket, so losing the masks re-opens the
+        // D-Bus / systemd / container-daemon escape entirely.
+        out.push(format!(
+            "{socket_masks} UNIX-socket mask(s) are NOT applied in this run (D-Bus, systemd, \
+             container runtimes). Below kernel 7.1 Landlock cannot gate connect(2) \
+             to a pathname socket, so those sockets are reachable from the agent."
+        ));
+    }
+    // The read-only binds went with Bubblewrap too (#1184).
+    out.extend(super::host_tool_ro_overlays_unenforced_warning(ro_overlays));
+    out
 }
 
 /// Outcome of attempting the bubblewrap-wrapped execution.
@@ -2417,9 +2516,18 @@ fn exec_bwrap(
         sandbox.keychain_substitute.as_ref(),
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
+        sandbox.opencode_auth_refused.as_deref(),
     );
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
-    apply_session_env(&mut cmd, sandbox.opencode_v2, &sandbox.extra_env, deny_env);
+    if let Some(n) = apply_session_env(
+        &mut cmd,
+        sandbox.opencode_v2,
+        &sandbox.extra_env,
+        deny_env,
+        inherit_env,
+    ) {
+        ui::warn(n);
+    }
     install_open_url_shims(&mut cmd, sandbox, inherit_env);
     install_push_hint_helper(&mut cmd, sandbox, inherit_env);
     apply_brief_delivery(&mut cmd, sandbox, deny_env, inherit_env);
@@ -2822,6 +2930,17 @@ fn read_confirm_byte_with_timeout(
 mod child_pid_tests {
     use super::*;
 
+    #[test]
+    fn bwrap_fallback_lost_warnings_names_the_overlays() {
+        assert!(bwrap_fallback_lost_warnings(0, 0, &[]).is_empty());
+        let p = std::path::PathBuf::from("/home/u/.cache/pre-commit");
+        let w = bwrap_fallback_lost_warnings(2, 1, std::slice::from_ref(&p));
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].starts_with("2 deny path(s)"));
+        assert!(w[1].starts_with("1 UNIX-socket mask(s)"));
+        assert!(w[2].contains("/home/u/.cache/pre-commit"), "{}", w[2]);
+    }
+
     /// #724: once the child is reaped, the forwarding handler must have no pid.
     #[test]
     #[allow(clippy::disallowed_methods)] // fixed /bin/sh
@@ -3019,6 +3138,126 @@ mod pnpm_path_tests {
         assert_eq!(path(&cmd), std::ffi::OsString::from(&want));
         append_pnpm_home_dirs(&mut cmd, &roots);
         assert_eq!(path(&cmd), std::ffi::OsString::from(&want));
+    }
+}
+
+#[cfg(test)]
+mod gh_config_dir_pin_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The gh wrapper the launch writes carries the config dir located at
+    /// launch, so the gate can pin it.
+    #[test]
+    fn installed_gh_wrapper_bakes_in_the_launch_gh_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = tmp.path().join("path");
+        let scratch = tmp.path().join("scratch");
+        for d in [&home, &bin, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let gh = bin.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh_guard = crate::config::GhGuardPolicy {
+            enabled: true,
+            scope_check: false,
+            ..Default::default()
+        };
+        let git_guard = crate::config::GitGuardPolicy {
+            enabled: false,
+            ..Default::default()
+        };
+        let h = home.to_str().unwrap();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(h)),
+                ("PATH", Some(bin.to_str().unwrap())),
+                ("GH_CONFIG_DIR", None),
+                ("XDG_CONFIG_HOME", None),
+                ("XDG_DATA_HOME", None),
+            ],
+            || {
+                #[allow(clippy::disallowed_methods)] // absolute path, never run: only carries env
+                let mut cmd = std::process::Command::new("/usr/bin/true");
+                super::install_command_wrappers(
+                    &mut cmd,
+                    &scratch,
+                    tmp.path(),
+                    &[],
+                    &gh_guard,
+                    &git_guard,
+                    true,
+                    None,
+                    None,
+                    None,
+                );
+            },
+        );
+        let script = std::fs::read_to_string(scratch.join("bin/gh")).unwrap();
+        assert!(
+            script.contains(&format!(" --gh-config-dir '{h}/.config/gh' ")),
+            "{script}"
+        );
+        // gh appends `gh` to XDG_DATA_HOME itself, so the wrapper carries the
+        // data dir's parent.
+        assert!(
+            script.contains(&format!(" --gh-xdg-data-home '{h}/.local/share' ")),
+            "{script}"
+        );
+        temp_env::with_vars(
+            [("HOME", Some("/h")), ("GH_CONFIG_DIR", Some("rel"))],
+            || {
+                assert_eq!(super::launch_gh_config_dir(), None);
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod git_transport_env_record_tests {
+    /// The git wrapper records the transport env vars the agent starts with,
+    /// so the gate can compare them at push time.
+    #[test]
+    fn installed_git_wrapper_records_the_child_transport_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let gh_guard = crate::config::GhGuardPolicy {
+            enabled: false,
+            ..Default::default()
+        };
+        let git_guard = crate::config::GitGuardPolicy {
+            enabled: true,
+            ..Default::default()
+        };
+        #[allow(clippy::disallowed_methods)] // absolute path, never run: only carries env
+        let mut cmd = std::process::Command::new("/usr/bin/true");
+        cmd.env("GIT_SSH_COMMAND", "ssh -i key");
+        // Inherited, not set on `cmd`: the `--inherit-env` shape.
+        temp_env::with_var("GIT_SSH", Some("/k/ssh"), || {
+            super::spell_out_inherited_transport_env(&mut cmd);
+        });
+        super::install_command_wrappers(
+            &mut cmd,
+            &scratch,
+            tmp.path(),
+            &[],
+            &gh_guard,
+            &git_guard,
+            true,
+            None,
+            None,
+            None,
+        );
+        let Ok(script) = std::fs::read_to_string(scratch.join("bin/git")) else {
+            return; // no git available
+        };
+        assert!(
+            script
+                .contains(r#""transport_env":{"GIT_SSH":"/k/ssh","GIT_SSH_COMMAND":"ssh -i key"}"#),
+            "{script}"
+        );
     }
 }
 
@@ -3475,6 +3714,7 @@ echo "failed to read keyring" >&2; exit 1"#,
                         false,
                         false,
                         true,
+                        None,
                     );
                     assert_eq!(
                         scratch.path().join(".gh-token").exists(),
@@ -3504,7 +3744,7 @@ echo "failed to read keyring" >&2; exit 1"#,
                 ("COPILOT_GITHUB_TOKEN", None),
             ],
             || {
-                FAKE_GH_TOKEN.with(|t| *t.borrow_mut() = Some("ghp_fake".into()));
+                let _fake = FakeGhToken::set("ghp_fake");
                 for wrapper in [false, true] {
                     let scratch = tempfile::tempdir().unwrap();
                     let mut cmd = Command::new("true");
@@ -3518,6 +3758,7 @@ echo "failed to read keyring" >&2; exit 1"#,
                         false,
                         false,
                         wrapper,
+                        None,
                     );
                     assert_eq!(
                         scratch.path().join(".gh-token").exists(),
@@ -3528,7 +3769,6 @@ echo "failed to read keyring" >&2; exit 1"#,
                         assert!(!scratch.path().join(".gh-exec-token").exists());
                     }
                 }
-                FAKE_GH_TOKEN.with(|t| *t.borrow_mut() = None);
             },
         );
     }
@@ -3942,7 +4182,7 @@ mod keychain_substitute_tests {
     fn session_env_keeps_user_opencode_auth_content_on_v1_only() {
         let mut v1 = Command::new("true");
         v1.env("OPENCODE_AUTH_CONTENT", "{}");
-        apply_session_env(&mut v1, false, &[], &[]);
+        assert_eq!(apply_session_env(&mut v1, false, &[], &[], false), None);
         let set: Vec<_> = v1.get_envs().collect();
         assert_eq!(
             set,
@@ -3951,9 +4191,22 @@ mod keychain_substitute_tests {
 
         let mut v2 = Command::new("true");
         v2.env("OPENCODE_AUTH_CONTENT", "{}");
-        apply_session_env(&mut v2, true, &[], &[]);
+        assert_eq!(
+            apply_session_env(&mut v2, true, &[], &[], false),
+            Some(OPENCODE_V2_AUTH_CONTENT_NOTICE),
+            "#1077: the v2 drop must be announced"
+        );
         let set: Vec<_> = v2.get_envs().collect();
         assert_eq!(set, vec![("OPENCODE_AUTH_CONTENT".as_ref(), None)]);
+
+        let mut none = Command::new("true");
+        temp_env::with_var("OPENCODE_AUTH_CONTENT", None::<&str>, || {
+            assert_eq!(apply_session_env(&mut none, true, &[], &[], true), None);
+        });
+        temp_env::with_var("OPENCODE_AUTH_CONTENT", Some("{}"), || {
+            let mut inh = Command::new("true");
+            assert!(apply_session_env(&mut inh, true, &[], &[], true).is_some());
+        });
     }
 
     #[test]
@@ -3963,7 +4216,13 @@ mod keychain_substitute_tests {
             ("OPENAI_API_KEY".to_string(), "x".to_string()),
             ("KEEP".to_string(), "y".to_string()),
         ];
-        apply_session_env(&mut cmd, false, &extra, &["OPENAI_API_KEY".to_string()]);
+        apply_session_env(
+            &mut cmd,
+            false,
+            &extra,
+            &["OPENAI_API_KEY".to_string()],
+            false,
+        );
         let set: Vec<_> = cmd.get_envs().collect();
         assert_eq!(set, vec![("KEEP".as_ref(), Some("y".as_ref()))]);
     }

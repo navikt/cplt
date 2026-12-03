@@ -29,12 +29,16 @@ mod project_tests {
 
     use crate::common::{git_cmd, home_temp_dir};
 
-    /// These tests drive real toolchains (Go, Gradle, .NET, Maven caches)
-    /// that live under the real HOME, so they run with it, and with cplt's
-    /// state moved to the scratch HOME so no launch state lands in it.
+    /// The scratch HOME: toolchain caches (Gradle, Maven, npm, .NET) the
+    /// tests fill must not land in the real HOME (#1273).
+    /// The real JDK and .NET SDK stay granted: they live outside HOME.
     fn cplt_cmd() -> std::process::Command {
         let mut cmd = crate::common::cplt_cmd();
-        crate::common::with_real_home(&mut cmd);
+        for var in ["JAVA_HOME", "DOTNET_ROOT"] {
+            if let Some(v) = std::env::var_os(var) {
+                cmd.env(var, v);
+            }
+        }
         cmd
     }
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -201,6 +205,9 @@ mod project_tests {
         require_sandbox!();
         let home = home_temp_dir("copilot-auth");
         let project = TempProject::new("copilot-auth");
+        // Its own repository, so the launch does not resolve to the checkout
+        // and walk into other tests' fixtures there.
+        project.git_init();
         let bin = home.path().join("bin");
         let keychains = home.path().join("Library/Keychains");
         for dir in [&bin, &keychains, &home.path().join("gh")] {
@@ -576,6 +583,36 @@ echo SCRATCH_CACHE_CONSUMED_ONCE
         assert!(!out.status.success(), "{stdout}\n{stderr}");
         assert!(!stdout.contains("ghp_e2e_real_token"), "{stdout}");
         assert!(stderr.contains("the proxy is off"), "{stderr}");
+    }
+
+    /// #1197: `--print-profile` never starts the proxy, so the config key
+    /// `cplt config init` writes must not make it refuse.
+    #[test]
+    fn print_profile_works_with_inject_github_token_in_config() {
+        require_sandbox!();
+        let home = home_temp_dir("inject-print-profile");
+        let project = tempfile::tempdir().unwrap();
+        let config = home.path().join("cplt.toml");
+        std::fs::write(&config, "[proxy]\ninject_github_token = true\n").unwrap();
+        let mut cmd = cplt_cmd();
+        for var in cplt::token_inject::USER_CA_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .env("CPLT_CONFIG", &config)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".data"))
+            .env("XDG_STATE_HOME", home.path().join(".state"))
+            .env("XDG_CACHE_HOME", home.path().join(".cache"))
+            .current_dir(project.path())
+            .args(["--yes", "--agent", "shell", "--print-profile"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("(deny default)"), "{stdout}");
     }
 
     /// A CA variable denied on the command line refuses the launch too.
@@ -1068,7 +1105,21 @@ fun main() {
         let current_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{current_path}", fake_copilot_dir.display());
 
+        // Under the scratch HOME a runner's JDK and .NET SDK (in the real
+        // HOME's toolcache) are outside every known SDK root: grant them.
+        let sdks: Vec<String> = ["JAVA_HOME", "DOTNET_ROOT"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter(|p| Path::new(p).is_dir())
+            .flat_map(|p| ["--allow-exec".to_string(), p.to_string_lossy().into_owned()])
+            .collect();
+        // Java takes user.home from the passwd entry, not HOME, so Gradle
+        // would use the real ~/.gradle: point it at the scratch HOME's.
+        let gradle_home = crate::common::scratch_home().join(".gradle");
+        fs::create_dir_all(&gradle_home).unwrap();
         let output = cplt_cmd()
+            .args(&sdks)
+            .env("GRADLE_USER_HOME", &gradle_home)
             .args(["--yes", "--no-validate"])
             // These tests read detail-tier output: per-file audit lines, proxy start.
             .arg("--verbose")
@@ -1986,17 +2037,12 @@ if git reflog >/dev/null 2>&1; then echo "RESULT:git_reflog:OK"; else echo "RESU
         require_sandbox!();
         let project = TempProject::scaffold_node();
 
-        // Only test dirs that actually exist on this machine
-        let mut home_dirs = Vec::new();
-        let home = std::env::var("HOME").unwrap();
-        for dir in &[".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"] {
-            if Path::new(&home).join(dir).exists() {
-                home_dirs.push(*dir);
-            }
-        }
-        if home_dirs.is_empty() {
-            eprintln!("SKIPPED: no sensitive home dirs exist to test");
-            return;
+        // Planted in the scratch HOME the child runs with.
+        let home = crate::common::scratch_home();
+        let home_dirs = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"];
+        for dir in &home_dirs {
+            fs::create_dir_all(home.join(dir)).unwrap();
+            fs::write(home.join(dir).join("secret"), "x").unwrap();
         }
 
         let script = script_read_secrets(&[], &home_dirs);
@@ -2457,11 +2503,12 @@ fi
         assert_result_fail(&stdout, "bare_hook_write");
     }
 
-    /// A granted bare repository whose `config` is a planted FIFO times out
-    /// `git rev-parse --git-common-dir`, so git-free discovery must still
-    /// recognize the bare repo layout and emit persistence denies on `hooks/`.
+    /// A granted bare repository whose `config` is a planted FIFO cannot be
+    /// read in time, so its `core.hooksPath` is unknown and the launch refuses
+    /// (fail closed) with a retry hint, rather than running with the hooks
+    /// directory git would use unprotected.
     #[test]
-    fn granted_bare_repo_with_fifo_config_hooks_blocked() {
+    fn granted_bare_repo_with_fifo_config_refuses_the_launch() {
         require_sandbox!();
         let project = TempProject::scaffold_node();
         let bare = TempProject::new("bare-fifo-config");
@@ -2495,11 +2542,10 @@ fi
             run_cplt(&project, &fake_dir, &["--allow-write", &bare_path]);
 
         assert!(
-            success,
-            "cplt should succeed.\nstdout: {stdout}\nstderr: {stderr}"
+            !success && stderr.contains("core.hooksPath") && stderr.contains("launch again"),
+            "cplt must refuse.\nstdout: {stdout}\nstderr: {stderr}"
         );
-        assert_result_ok(&stdout, &stderr, "write_control");
-        assert_result_fail(&stdout, "bare_hook_write");
+        assert!(!stdout.contains("RESULT:bare_hook_write:OK"), "{stdout}");
     }
 
     /// #214: the post-session audit runs git in `project_dir` only. A session
@@ -2815,6 +2861,73 @@ if cat secrets/k.txt >/dev/null 2>&1; then echo "RESULT:launch_secret:OK"; else 
         assert!(
             stderr.contains("less restricted"),
             "in terms of what the session can now do.\nstderr: {stderr}"
+        );
+    }
+
+    /// A launch creates the missing directories above the protected project
+    /// paths, so nothing can be renamed onto their names, and leaves them in
+    /// place after the session.
+    #[test]
+    fn launch_creates_protected_ancestors_and_leaves_them() {
+        require_sandbox!();
+        let project = TempProject::scaffold_node();
+        project.git_init();
+        project.write_file(".github/keep", "");
+        let root = project.canonical_path();
+        let output = cplt_cmd()
+            .args(["--yes", "--no-validate", "--agent", "shell"])
+            .args(["--project-dir", &root.to_string_lossy()])
+            .args([
+                "--",
+                "-c",
+                "test -d .opencode && echo OPENCODE_PRESENT; \
+                 mkdir -p s/plugins; perl -e 'rename(q(s), q(.opencode)) or exit 1' \
+                 && echo RENAME_OK",
+            ])
+            .current_dir(&root)
+            .env("CPLT_CONFIG", "/dev/null/nonexistent")
+            .env_remove("CPLT_TEST_NO_PLACEHOLDERS")
+            .output()
+            .expect("cplt should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("OPENCODE_PRESENT"), "{stdout}\n{stderr}");
+        assert!(!stdout.contains("RENAME_OK"), "{stdout}\n{stderr}");
+        assert!(
+            root.join(".opencode").is_dir(),
+            "placeholders stay after the session"
+        );
+        assert!(root.join(".agents").is_dir());
+        assert!(!root.join(".opencode/plugins").exists());
+        assert!(root.join(".github/keep").exists());
+    }
+
+    /// A tree too large for the nested-repository walk is said at launch.
+    #[test]
+    fn a_truncated_nested_walk_warns_at_launch() {
+        let project = TempProject::scaffold_node();
+        project.git_init();
+        let root = project.canonical_path();
+        for i in 0..20_001 {
+            fs::create_dir(root.join(format!("d{i}"))).unwrap();
+        }
+        let out = cplt_cmd()
+            .args([
+                "--yes",
+                "--no-validate",
+                "--agent",
+                "shell",
+                "--print-profile",
+            ])
+            .args(["--project-dir", &root.to_string_lossy()])
+            .env("CPLT_CONFIG", "/dev/null/nonexistent")
+            .output()
+            .expect("cplt");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("stopped at its directory limit")
+                && stderr.contains("core.hooksPath set by a repository it did not reach"),
+            "{stderr}"
         );
     }
 
@@ -3202,7 +3315,11 @@ allow_env_files = true
             return; // the temp dir is not under $HOME here; nothing to spell
         };
         let tilde = format!("~/{}", rel.display());
-        let output = cplt_cmd()
+        // `~` must expand to the HOME `rel` came from; the launch is refused
+        // before any tool runs, so nothing is written there.
+        let mut cmd = cplt_cmd();
+        crate::common::with_real_home(&mut cmd);
+        let output = cmd
             .args(["--yes", "--no-validate"])
             .args(["--project-dir", &project.canonical_path().to_string_lossy()])
             .args(["--repo-dir", &named_path.to_string_lossy()])
@@ -4037,6 +4154,8 @@ echo "RESULT:sent:OK"
     fn go_available() -> bool {
         Command::new("go")
             .arg("version")
+            // Go keeps telemetry state under HOME (#1273).
+            .env("HOME", crate::common::scratch_home())
             .output()
             .is_ok_and(|o| o.status.success())
     }
@@ -5449,7 +5568,7 @@ esac
         // Create fake .m2 and .gradle dirs under the real HOME so the
         // sandbox profile's home-tool-dir rules apply.
         // The HOME the child runs with: see `cplt_cmd` above.
-        let home = crate::common::real_home().display().to_string();
+        let home = crate::common::scratch_home().display().to_string();
         let m2_dir = PathBuf::from(&home).join(".m2/repository/com/example");
         let gradle_dir = PathBuf::from(&home).join(".gradle/caches/test-cplt-e2e");
 
@@ -5531,7 +5650,7 @@ fi
         let project = TempProject::scaffold_maven();
 
         // The HOME the child runs with: see `cplt_cmd` above.
-        let home = crate::common::real_home().display().to_string();
+        let home = crate::common::scratch_home().display().to_string();
         let socket_dir = PathBuf::from(&home).join(".gradle/daemon/cplt-test");
         fs::create_dir_all(&socket_dir).ok();
 
@@ -5603,7 +5722,8 @@ fi
 
 # Test 2: UDS in scratch dir (TMPDIR) — build tools may create sockets here
 if command -v python3 >/dev/null 2>&1; then
-    SCRATCH_SOCK="${{TMPDIR:-/tmp}}/cplt-test-scratch.sock"
+    # Short: under the scratch HOME the TMPDIR path nears sun_path's 104 bytes.
+    SCRATCH_SOCK="${{TMPDIR:-/tmp}}/s.sock"
     rm -f "$SCRATCH_SOCK"
     SCRATCH_RESULT=$(python3 -c "
 import socket, os

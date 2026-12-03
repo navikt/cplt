@@ -305,6 +305,21 @@ impl Shared {
 }
 
 impl Broker {
+    /// The socket path an inspect-only run (`--print-profile`) plans with in
+    /// place of [`Self::start`], which binds, sweeps and creates dirs (#1220).
+    /// The name is a placeholder; a real session dir is random anyway.
+    #[must_use]
+    pub fn planned_socket() -> PathBuf {
+        #[cfg(target_os = "macos")]
+        let dir = Path::new(crate::sandbox::PLAYWRIGHT_SOCKET_ROOT).join(format!(
+            "{}inspect-only",
+            crate::sandbox::PLAYWRIGHT_SOCKET_DIR_PREFIX
+        ));
+        #[cfg(not(target_os = "macos"))]
+        let dir = Path::new("/tmp").join("cplt-mcp-inspect-only");
+        dir.join("m")
+    }
+
     /// Bind the socket and serve `specs`. The child's egress goes through the
     /// proxy on `proxy_port`, whose allowlist already holds the specs' hosts.
     /// `open_domains`: the session's `proxy.allow_private_domains`, which
@@ -862,8 +877,30 @@ fn child_temp_base(home: &Path) -> std::io::Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(&state)?;
-    // Canonical: Seatbelt matches resolved paths (a symlinked HOME).
-    let base = state.canonicalize()?.join("mcp-tmp");
+    // A linked state dir (dotfile managers) is fine when its target is a
+    // directory of ours no one else can write; launch validation has already
+    // refused one inside a tree the agent can write. Canonical: Seatbelt
+    // matches resolved paths (a symlinked HOME). The resolved dir is opened
+    // once without following links and both checks read that one handle, so
+    // a link swapped between them cannot pass.
+    let real = state.canonicalize()?;
+    if std::fs::symlink_metadata(&state)?.file_type().is_symlink() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let m = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&real)?
+            .metadata()?;
+        // SAFETY: getuid(2) cannot fail.
+        if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o022 != 0 {
+            return Err(std::io::Error::other(format!(
+                "{} links to a directory that is not yours or that others can write; \
+                 point it at a directory you own with mode 0700, or replace the link",
+                state.display()
+            )));
+        }
+    }
+    let base = real.join("mcp-tmp");
     match std::fs::DirBuilder::new().mode(0o700).create(&base) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
@@ -1034,10 +1071,7 @@ fn linux_child_command(
     })?;
     let cplt = std::env::current_exe()?;
     let disable_userns = disables_userns(&bwrap);
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| shared.home.join(".config"));
+    let config_home = super::xdg_dir("XDG_CONFIG_HOME", &shared.home, ".config");
     let write_dirs: Vec<PathBuf> = spec
         .credential
         .linux_write_dirs
@@ -1083,9 +1117,10 @@ fn linux_child_command(
     }
     // HOME, then the config and data dirs nais may be pointed at outside it:
     // each hidden unless /tmp, /run or an earlier one covers it already.
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && spec.credential.keychain);
+    let data_home = spec
+        .credential
+        .keychain
+        .then(|| super::xdg_dir("XDG_DATA_HOME", home, ".local/share"));
     let hide = hidden_dirs(home, &config_home, data_home.as_deref());
     let read_paths: Vec<PathBuf> = spec
         .credential
@@ -2299,6 +2334,8 @@ mod tests {
         // The real interpreter, not the /usr/bin stub (see below).
         let out = Command::new("/usr/bin/python3")
             .args(["-c", "import sys; print(sys.executable)"])
+            // The stub caches under $HOME/Library/Caches (#1273).
+            .env("HOME", std::env::temp_dir())
             .output()
             .unwrap();
         let py_bin = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2349,6 +2386,7 @@ mod tests {
             Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", &profile, "--"])
                 .args(args)
+                .env("HOME", &home)
                 .output()
                 .unwrap()
                 .status
@@ -2369,6 +2407,8 @@ mod tests {
         // and fails inside a sandbox on CI runners (as in tests/mcp_broker.rs).
         let out = Command::new("/usr/bin/python3")
             .args(["-c", "import sys; print(sys.executable)"])
+            // The stub caches under $HOME/Library/Caches (#1273).
+            .env("HOME", std::env::temp_dir())
             .output()
             .unwrap();
         let py_bin = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2378,7 +2418,12 @@ mod tests {
             "import socket;socket.socket(socket.AF_UNIX).connect({:?})",
             sock.display().to_string()
         );
-        let host = |a: &[&str]| Command::new(a[0]).args(&a[1..]).status().unwrap().success();
+        let host = |a: &[&str]| {
+            // python's xcrun stub caches under $HOME/Library/Caches (#1273).
+            let mut c = Command::new(a[0]);
+            c.args(&a[1..]).env("HOME", &home);
+            c.status().unwrap().success()
+        };
         assert!(
             host(&[py_bin, "-c", &s]),
             "control: socket unreachable on the host"
@@ -2664,6 +2709,29 @@ mod tests {
         let link = home.path().join("link");
         std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
         assert!(check_private_dir(&link).is_err());
+        // A symlinked state dir is refused before anything is created through it.
+        let home2 = tempfile::tempdir().unwrap();
+        let config = home2.path().join(".config");
+        std::fs::create_dir(&config).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            target.path(),
+            home2.path().join(crate::sandbox::CPLT_STATE_DIR),
+        )
+        .unwrap();
+        // A linked state dir to a private dir of ours is supported.
+        assert!(
+            child_temp_dir(home2.path()).is_ok(),
+            "linked private state dir"
+        );
+        // One others can write is refused, and nothing is created through it.
+        std::fs::remove_dir_all(target.path().join("mcp-tmp")).unwrap();
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            child_temp_dir(home2.path()).is_err(),
+            "world-writable target"
+        );
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
     }
 
     #[cfg(target_os = "macos")]

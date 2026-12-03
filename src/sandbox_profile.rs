@@ -220,6 +220,7 @@ fn profile_locked(
         &mut sb,
         &home,
         config.extra_read,
+        config.extra_deny,
         config.protect_pnpm_config,
     );
     emit_denied_dotfile_overrides(
@@ -228,6 +229,7 @@ fn profile_locked(
         config.extra_read,
         config.extra_write,
         config.extra_exec,
+        config.extra_deny,
     );
     emit_gpg_signing_rules(&mut sb, &home, config.allow_gpg_signing, config.extra_deny);
     emit_docker_rules(&mut sb, &home, config.allow_docker, config.extra_deny);
@@ -299,6 +301,11 @@ fn profile_locked(
         config.managed_worktree_root,
         config.deny_nested_git,
     );
+    emit_repo_hooks_denies(
+        &mut sb,
+        config.repo_hooks_dirs,
+        &writable_roots(&project_roots, config.extra_write),
+    );
     // Same reason, and the fix for the same bug one tree over: keeps the
     // agent's own auto-executing config unwritable even when a user
     // `allow.write` covers the whole config dir.
@@ -315,6 +322,12 @@ fn profile_locked(
     // project or an `allow.write` tree, and the deny at its target must beat
     // that grant (#524).
     emit_home_config_write_denies(&mut sb, config, &home);
+    // Same reason: a broad `allow.write` (`~`, `~/.config`, `~/Library`) is
+    // accepted, but the host's login and autostart files stay read-only.
+    // Unlike other explicit user grants, which go after the denies so the
+    // user wins, this deny follows them: it protects the host outside the
+    // sandbox, not data the agent works on.
+    emit_host_login_write_denies(&mut sb, config);
     // Same reason, in the other direction: `process-exec` is granted
     // profile-wide, so an `allow.write` tree is executable unless something
     // says otherwise, and only a rule after every allow can say it.
@@ -337,7 +350,17 @@ fn profile_locked(
     }
     // Reads the grants back from the profile text so no grant can be missed.
     emit_user_deny_pins(&mut sb, config);
-    emit_grant_root_pins(&mut sb);
+    // A launch creates these before generating the profile; `--print-profile`
+    // does not (#1198), so it counts them as existing to print the same pins.
+    let created: Vec<&Path> = config
+        .agent_dirs
+        .iter()
+        // A file grant is never pinned while missing (#923 review).
+        .filter(|d| !d.is_file)
+        .map(|d| d.path.as_path())
+        .chain(config.scratch_dir)
+        .collect();
+    emit_grant_root_pins(&mut sb, &created);
 
     sb
 }
@@ -349,7 +372,7 @@ fn profile_locked(
 /// Pin every root whose parent is not itself writable: no unlink or rename,
 /// no create (for roots that exist). Both spellings, as Seatbelt matches the resolved path. Reads
 /// the grants back from the text, so a new grant anywhere is covered.
-fn emit_grant_root_pins(sb: &mut String) {
+fn emit_grant_root_pins(sb: &mut String, created: &[&Path]) {
     let roots = emitted_write_subpaths(sb);
     let mut pins: Vec<PathBuf> = roots
         .iter()
@@ -357,7 +380,7 @@ fn emit_grant_root_pins(sb: &mut String) {
         .filter(|r| !roots.iter().any(|o| o != *r && r.starts_with(o)))
         // A missing root stays creatable (tools make their caches on first
         // use); a symlink planted there is refused at the next launch.
-        .filter(|r| r.symlink_metadata().is_ok())
+        .filter(|r| r.symlink_metadata().is_ok() || created.iter().any(|c| c.starts_with(r)))
         .flat_map(|r| [r.clone(), crate::config::canonicalize_deepest(r)])
         .filter(|r| validate_sbpl_path(r).is_ok())
         .collect();
@@ -1598,6 +1621,35 @@ const HOME_DENY_ROOTS: &[&str] = &[
     ".nuget",
     ".konan",
 ];
+
+/// Write-deny every hooks directory a repository configures with
+/// `core.hooksPath`, as `<gitdir>/hooks` is: git runs hooks from there, outside
+/// the sandbox. Reading and executing stay allowed, so husky's `.husky/_`
+/// hooks still run for an in-sandbox `git commit`.
+///
+/// The directories between a writable root and the hooks directory are pinned
+/// against rename and rmdir for the reason `emit_gitdir_denies` pins the
+/// gitdir: `mv .husky h2`, a write under `h2/_`, and `mv h2 .husky` would
+/// otherwise never name the denied path. A hooks directory outside every
+/// writable root is denied too, at no cost: nothing there was writable.
+fn emit_repo_hooks_denies(sb: &mut String, hooks_dirs: &[PathBuf], roots: &[String]) {
+    if hooks_dirs.is_empty() {
+        return;
+    }
+    sbpl!(sb, ";; Repository hooks directories (core.hooksPath)");
+    for dir in hooks_dirs {
+        sbpl!(sb, "(deny file-write* (subpath \"{}\"))", dir.display());
+    }
+    let roots: Vec<&Path> = roots.iter().map(Path::new).collect();
+    for anc in crate::sandbox::repo_hooks_ancestors(hooks_dirs, &roots) {
+        sbpl!(
+            sb,
+            "(deny file-write-unlink (literal \"{}\"))",
+            anc.display()
+        );
+    }
+    sbpl!(sb);
+}
 
 fn emit_git_persistence_denies(
     sb: &mut String,
@@ -2945,6 +2997,60 @@ fn emit_home_config_write_denies(sb: &mut String, config: &SandboxConfig, home: 
     sbpl!(sb);
 }
 
+/// Write denies for the host login and autostart paths a user `allow.write`
+/// covers ([`super::host_persistence_protect_paths`]). `subpath` matches a file
+/// exactly and a directory with everything under it.
+fn emit_host_login_write_denies(sb: &mut String, config: &SandboxConfig) {
+    let paths: Vec<PathBuf> = super::host_persistence_protect_paths(config)
+        .into_iter()
+        .filter(|p| validate_sbpl_path(p).is_ok())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    sbpl!(
+        sb,
+        ";; Host login and autostart files stay read-only under allow.write"
+    );
+    let exempt = super::host_persistence_exempt(config);
+    for p in paths {
+        // An explicit grant inside the entry keeps its own subtree writable.
+        let keep: Vec<String> = exempt
+            .iter()
+            .filter(|(_, e)| *e == p)
+            .filter(|(g, _)| validate_sbpl_path(g).is_ok())
+            .map(|(g, _)| format!(" (require-not (subpath \"{}\"))", g.display()))
+            .collect();
+        let p = p.display();
+        if keep.is_empty() {
+            sbpl!(sb, "(deny file-write* (subpath \"{p}\"))");
+        } else {
+            let keep = keep.concat();
+            sbpl!(
+                sb,
+                "(deny file-write* (require-all (subpath \"{p}\"){keep}))"
+            );
+        }
+    }
+    for dir in super::host_persistence_zsh_dirs(config) {
+        let d = escape_regex(&dir.to_string_lossy());
+        sbpl!(
+            sb,
+            "(deny file-write* (regex #\"^{d}/\\.(zshrc|zprofile|zshenv|zlogin|zlogout)\\.zwc$\"))"
+        );
+        sbpl!(sb, "(deny file-write* (regex #\"^{d}/\\.zcompdump\"))");
+    }
+    // Rename pins (#923 pattern): moving an ancestor aside would leave the
+    // entry recreatable under a fresh tree the denies do not name.
+    for dir in super::host_persistence_pin_dirs(config) {
+        if validate_sbpl_path(&dir).is_ok() {
+            let d = dir.display();
+            sbpl!(sb, "(deny file-write-unlink (literal \"{d}\"))");
+        }
+    }
+    sbpl!(sb);
+}
+
 /// Where an OpenCode v2 session's file grants go: after the home grants and
 /// before every deny, so each deny still wins over them.
 pub const V2_GRANTS: &str = ";; OpenCode v2 grants (#710)";
@@ -2970,9 +3076,12 @@ fn overridable_credential_files(home: &Path, protect_pnpm_config: bool) -> Vec<S
 }
 
 /// Overridable credential files that `extra_read` explicitly re-allows.
+/// A file an overlapping `--deny-path` covers is left out, so the deny wins
+/// as it does on Linux (#1222).
 fn registry_config_overrides(
     home: &str,
     extra_read: &[PathBuf],
+    extra_deny: &[PathBuf],
     protect_pnpm_config: bool,
 ) -> Vec<String> {
     let home_path = Path::new(home);
@@ -2981,6 +3090,7 @@ fn registry_config_overrides(
         .filter(|file| {
             let full_path = resolved(home_path.join(file));
             extra_read.iter().any(|p| p == &full_path)
+                && !extra_deny.iter().any(|d| full_path.starts_with(d))
         })
         .collect()
 }
@@ -3284,9 +3394,10 @@ fn emit_registry_config_overrides(
     sb: &mut String,
     home: &str,
     extra_read: &[PathBuf],
+    extra_deny: &[PathBuf],
     protect_pnpm_config: bool,
 ) {
-    let overrides = registry_config_overrides(home, extra_read, protect_pnpm_config);
+    let overrides = registry_config_overrides(home, extra_read, extra_deny, protect_pnpm_config);
     if !overrides.is_empty() {
         sbpl!(
             sb,
@@ -3333,23 +3444,6 @@ fn denied_dotfile_override_paths(home: &Path, path: &Path) -> Vec<String> {
         return forms;
     }
     Vec::new()
-}
-
-/// Whether a user grant on `allow` is re-emitted *after* the `--deny-path`
-/// rules, so it beats an overlapping user deny under SBPL last-match-wins:
-/// the credential-dir re-allows ([`emit_denied_dotfile_overrides`]) and the
-/// registry-file re-allows ([`registry_config_overrides`]). Every other user
-/// grant comes before the denies and loses to them. Used only to word the
-/// allow/deny overlap warning truthfully.
-pub(crate) fn allow_outranks_user_deny(
-    home: &Path,
-    allow: &Path,
-    protect_pnpm_config: bool,
-) -> bool {
-    !denied_dotfile_override_paths(home, allow).is_empty()
-        || overridable_credential_files(home, protect_pnpm_config)
-            .iter()
-            .any(|f| resolved(home.join(f)) == allow)
 }
 
 /// Keep a grant that names an SSH private key file itself working (#595).
@@ -3413,26 +3507,38 @@ fn emit_named_ssh_key_grants(
 /// macOS. `subpath` matches a plain file exactly as `literal` did, so the
 /// file case is unchanged and the directory case now means the same thing on
 /// both backends: the subtree the user named.
+///
+/// A grant an explicit `--deny-path` covers (same path or an ancestor) is not
+/// re-allowed. A deny strictly inside a grant keeps the grant and is repeated
+/// right after it, as [`reallow_below_user_denies`] does, so last-match-wins
+/// keeps the child closed. That matches Linux, where bubblewrap masks only the
+/// denied path and the parent grant stands (#1222). Before, this re-allow came
+/// after the user denies and beat them.
 fn emit_denied_dotfile_overrides(
     sb: &mut String,
     home: &str,
     extra_read: &[PathBuf],
     extra_write: &[PathBuf],
     extra_exec: &[PathBuf],
+    extra_deny: &[PathBuf],
 ) {
     let home_path = Path::new(home);
+    let undenied = |p: &&PathBuf| !extra_deny.iter().any(|d| p.starts_with(d));
     // A path granted both ways is emitted once, from the write list.
     let read_only: Vec<String> = extra_read
         .iter()
         .filter(|p| !extra_write.contains(p) && !extra_exec.contains(p))
+        .filter(undenied)
         .flat_map(|p| denied_dotfile_override_paths(home_path, p))
         .collect();
     let writable: Vec<String> = extra_write
         .iter()
+        .filter(undenied)
         .flat_map(|p| denied_dotfile_override_paths(home_path, p))
         .collect();
     let executable: Vec<String> = extra_exec
         .iter()
+        .filter(undenied)
         .flat_map(|p| denied_dotfile_override_paths(home_path, p))
         .collect();
 
@@ -3454,7 +3560,36 @@ fn emit_denied_dotfile_overrides(
         sbpl!(sb, "(allow file-read* (subpath \"{path}\"))");
         sbpl!(sb, "(allow file-map-executable (subpath \"{path}\"))");
     }
+    for d in
+        denies_inside_dotfile_grants(home_path, extra_read, extra_write, extra_exec, extra_deny)
+    {
+        let d = d.to_string_lossy();
+        sbpl!(sb, "(deny file-read* (subpath \"{d}\"))");
+        sbpl!(sb, "(deny file-write* (subpath \"{d}\"))");
+    }
     sbpl!(sb);
+}
+
+/// `--deny-path` entries strictly inside a credential-dir grant that
+/// [`emit_denied_dotfile_overrides`] re-allows; they are repeated after it.
+fn denies_inside_dotfile_grants<'a>(
+    home: &Path,
+    extra_read: &[PathBuf],
+    extra_write: &[PathBuf],
+    extra_exec: &[PathBuf],
+    extra_deny: &'a [PathBuf],
+) -> Vec<&'a PathBuf> {
+    let granted: Vec<&PathBuf> = extra_read
+        .iter()
+        .chain(extra_write)
+        .chain(extra_exec)
+        .filter(|p| !extra_deny.iter().any(|d| p.starts_with(d)))
+        .filter(|p| !denied_dotfile_override_paths(home, p).is_empty())
+        .collect();
+    extra_deny
+        .iter()
+        .filter(|d| granted.iter().any(|g| d.starts_with(g)))
+        .collect()
 }
 
 /// The first explicit `--deny-path` that overlaps `root` in any direction:
@@ -3711,8 +3846,12 @@ impl ReadDenies {
         }
 
         // 2. `emit_registry_config_overrides`
-        for file in registry_config_overrides(&home, config.extra_read, config.protect_pnpm_config)
-        {
+        for file in registry_config_overrides(
+            &home,
+            config.extra_read,
+            config.extra_deny,
+            config.protect_pnpm_config,
+        ) {
             for p in home_spellings(&home, &file) {
                 rules.push(ReadRule::AllowLiteral(PathBuf::from(p)));
             }
@@ -3724,10 +3863,20 @@ impl ReadDenies {
             .iter()
             .chain(config.extra_write)
             .chain(config.extra_exec)
+            .filter(|p| !config.extra_deny.iter().any(|d| p.starts_with(d)))
         {
             for p in denied_dotfile_override_paths(config.home_dir, path) {
                 rules.push(ReadRule::AllowSubpath(PathBuf::from(p)));
             }
+        }
+        for d in denies_inside_dotfile_grants(
+            config.home_dir,
+            config.extra_read,
+            config.extra_write,
+            config.extra_exec,
+            config.extra_deny,
+        ) {
+            rules.push(ReadRule::DenySubpath(d.clone()));
         }
 
         // 4. `emit_gpg_signing_rules`
@@ -4363,6 +4512,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// #1198: `--print-profile` creates nothing, so a root a launch would
+    /// create (an agent dir, the scratch base) still gets its pin.
+    #[test]
+    fn grant_root_pins_count_would_be_created_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("home/.copilot");
+        let grant = format!("(allow file-write* (subpath \"{}\"))\n", root.display());
+        let pin = format!("(deny file-write-create (literal \"{}\"))", root.display());
+        let mut sb = grant.clone();
+        emit_grant_root_pins(&mut sb, &[]);
+        assert!(!sb.contains(&pin), "a missing root stays creatable");
+        let mut sb = grant;
+        emit_grant_root_pins(&mut sb, &[&root.join("x")]);
+        assert!(sb.contains(&pin), "{sb}");
+    }
 
     #[test]
     fn key_root_over_a_system_ca_dir_is_flagged() {
@@ -5306,6 +5471,8 @@ mod tests {
             java_home: None,
             dotnet_root: None,
             git_hooks_path: None,
+            repo_hooks_dirs: &[],
+            repo_hooks_unreadable: &[],
             git_common_dir: None,
             root_agents_md: None,
             allow_gpg_signing: false,
@@ -7608,5 +7775,201 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// #1282: Copilot settings (`config.json`, `settings*`) and `agents/` are
+    /// writable by default on macOS, while hooks, plugins, MCP/LSP configs,
+    /// extensions, pkg, skills, permissions-config.json, and credentials stay
+    /// protected.
+    #[test]
+    fn copilot_settings_and_agents_writable_while_hooks_plugins_mcp_and_creds_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+            ],
+            || {
+                let dirs = Agent::Copilot.config_dirs(&home);
+                let mut opts = test_options(&project, &home);
+                opts.agent = Agent::Copilot;
+                opts.agent_dirs = &dirs;
+                let p = generate_profile(&opts, &[]);
+                let copilot = home.join(".copilot");
+
+                assert!(p.contains(&format!(
+                    "(allow file-write* (subpath \"{}\"))",
+                    copilot.display()
+                )));
+                for writable_sub in ["config.json", "settings.json", "agents"] {
+                    assert!(
+                        !p.contains(&format!(
+                            "(deny file-write* (subpath \"{}\"))",
+                            copilot.join(writable_sub).display()
+                        )),
+                        "{writable_sub} must be writable by default"
+                    );
+                }
+                for denied_sub in [
+                    "hooks",
+                    "mcp-config.json",
+                    "lsp-config.json",
+                    "extensions",
+                    "installed-plugins",
+                    "pkg",
+                    "skills",
+                    "permissions-config.json",
+                ] {
+                    assert!(
+                        p.contains(&format!(
+                            "(deny file-write* (subpath \"{}\"))",
+                            copilot.join(denied_sub).display()
+                        )),
+                        "{denied_sub} must remain write-denied"
+                    );
+                }
+                assert!(p.contains(&format!(
+                    "(deny file-read* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-read* (subpath \"{}\"))",
+                    home.join(".aws").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    home.join(".aws").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-read* (literal \"{}\"))",
+                    home.join(".netrc").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (literal \"{}\"))",
+                    home.join(".netrc").display()
+                )));
+            },
+        );
+    }
+
+    /// #1282: OpenCode's `opencode.json`, `opencode.jsonc`, `cli.json` (only
+    /// when present as a regular file), and `agent/`/`agents/` are writable by
+    /// default on macOS, while the config dir itself (hooks, plugins, MCP,
+    /// commands/scripts, skills) and credentials stay protected.
+    #[test]
+    fn opencode_config_files_and_agent_dirs_writable_while_rest_and_creds_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+        let oc = xdg_cfg.join("opencode");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&oc).unwrap();
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || {
+                // Without cli.json: only opencode.json, opencode.jsonc, auth.json, agent/, agents/.
+                let dirs = Agent::OpenCode.config_dirs(&home);
+                let mut opts = test_options(&project, &home);
+                opts.agent = Agent::OpenCode;
+                opts.agent_dirs = &dirs;
+                let p = generate_profile(&opts, &[]);
+
+                assert!(
+                    !p.contains(&format!(
+                        "(allow file-write* (subpath \"{}\"))",
+                        oc.display()
+                    )),
+                    "OpenCode config dir itself must stay read-only"
+                );
+                for file in ["opencode.json", "opencode.jsonc"] {
+                    assert!(p.contains(&format!(
+                        "(allow file-write* (literal \"{}\"))",
+                        oc.join(file).display()
+                    )));
+                }
+                assert!(
+                    !p.contains(&format!(
+                        "(allow file-write* (literal \"{}\"))",
+                        oc.join("cli.json").display()
+                    )),
+                    "absent cli.json must not be granted"
+                );
+                for sub in ["agent", "agents"] {
+                    let d = oc.join(sub);
+                    assert!(p.contains(&format!(
+                        "(allow file-write* (subpath \"{}\"))",
+                        d.display()
+                    )));
+                    assert!(p.contains(&format!(
+                        "(deny process-exec (subpath \"{}\"))",
+                        d.display()
+                    )));
+                }
+                for ro_sub in ["hooks", "plugins", "plugin", "commands", "tools", "skills"] {
+                    assert!(!p.contains(&format!(
+                        "(allow file-write* (subpath \"{}\"))",
+                        oc.join(ro_sub).display()
+                    )));
+                }
+                assert!(p.contains(&format!(
+                    "(deny file-read* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+                assert!(p.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    home.join(".ssh").display()
+                )));
+
+                // With cli.json present as a regular file: granted.
+                std::fs::write(oc.join("cli.json"), "{}").unwrap();
+                let dirs = Agent::OpenCode.config_dirs(&home);
+                opts.agent_dirs = &dirs;
+                let p_with_cli = generate_profile(&opts, &[]);
+                assert!(p_with_cli.contains(&format!(
+                    "(allow file-write* (literal \"{}\"))",
+                    oc.join("cli.json").display()
+                )));
+
+                // Symlinked cli.json: refused (not a regular file).
+                std::fs::remove_file(oc.join("cli.json")).unwrap();
+                // The target exists, so `metadata` (follows) would see a file.
+                std::fs::write(oc.join("opencode.json"), "{}").unwrap();
+                std::os::unix::fs::symlink(oc.join("opencode.json"), oc.join("cli.json")).unwrap();
+                let dirs = Agent::OpenCode.config_dirs(&home);
+                opts.agent_dirs = &dirs;
+                let p_link = generate_profile(&opts, &[]);
+                assert!(!p_link.contains(&format!(
+                    "(allow file-write* (literal \"{}\"))",
+                    oc.join("cli.json").display()
+                )));
+            },
+        );
     }
 }

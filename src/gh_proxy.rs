@@ -73,9 +73,143 @@ pub fn set_gh_hosts(hosts: &[String]) {
     let _ = GH_HOSTS.set(hosts.iter().map(|h| h.to_ascii_lowercase()).collect());
 }
 
+static GH_EXTENSIONS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set the extensions the guard lets run (`gh_guard.allow_extensions`). Once
+/// per process, from the flags baked into the `gh-gate` wrapper.
+pub fn set_gh_extensions(names: &[String]) {
+    let _ = GH_EXTENSIONS.set(names.to_vec());
+}
+
+fn gh_extensions() -> &'static [String] {
+    GH_EXTENSIONS.get_or_init(Vec::new)
+}
+
+/// Whether `word` is a gh built-in top-level command, after alias mapping.
+/// `co` is not: it is gh's default user alias for `pr checkout`, and
+/// redefinable like any other.
+pub fn is_gh_builtin(word: &str) -> bool {
+    let word = canonical_command(word);
+    word != "co"
+        && (GH_COMMANDS.contains(&word) || ["accessibility", "help", "version"].contains(&word))
+}
+
+/// Decision for a top-level word that is not a gh built-in, or `None` for a
+/// built-in. Such a word is a user alias or an extension. Aliases live in gh
+/// config the agent can write, so the guard cannot know what one runs; only
+/// extensions the user named in `gh_guard.allow_extensions` run (#1099).
+fn non_builtin_decision(command: &str, allowed: &[String]) -> Option<PolicyResult> {
+    if is_gh_builtin(command) {
+        return None;
+    }
+    Some(if allowed.iter().any(|n| n == command) {
+        PolicyResult {
+            decision: Decision::Allow,
+            reason: "extension listed in gh_guard.allow_extensions",
+        }
+    } else {
+        PolicyResult {
+            decision: Decision::Block,
+            reason: "not a gh built-in command: a user alias or extension the guard cannot \
+                     resolve. Run the built-in command it stands for (`gh pr checkout`, not \
+                     `gh co`); to run an extension, name it with \
+                     `cplt config set --force gh_guard.allow_extensions <NAME>`",
+        }
+    })
+}
+
+/// For a listed extension, the argv that runs it as `gh extension exec <name>`.
+/// The plain `gh <name>` form runs a same-named user alias when no extension is
+/// installed, and aliases live in config the agent can write; `extension exec`
+/// ignores aliases and fails when the extension is absent.
+///
+/// gh reads the first word after `extension exec` as the name, so nothing may
+/// precede it: a `-R`/`--repo` before the name comes back as the repository to
+/// pin through `GH_REPO`, and any other word there is refused.
+pub fn listed_extension_argv(args: &[&str]) -> Option<Result<ExtensionRun, String>> {
+    listed_extension_argv_for(args, gh_extensions())
+}
+
+/// Refusal for a word before a listed extension's name that cannot be carried
+/// over to `gh extension exec <name>`.
+pub fn extension_flag_refusal(flag: &str) -> Refusal {
+    Refusal {
+        headline: format!("'{flag}' before a gh extension name is not allowed."),
+        guidance: "The guard runs a listed extension as 'gh extension exec <name>', where \
+            only -R/--repo can be carried over. Put other flags after the extension name."
+            .to_string(),
+        agent_note: &[RESTRICTED, NOTE],
+    }
+}
+
+/// A listed extension's argv (`extension exec <name> ...`) and the `-R` repo
+/// given before the name, if any.
+pub type ExtensionRun = (Vec<String>, Option<String>);
+
+fn listed_extension_argv_for(
+    args: &[&str],
+    listed: &[String],
+) -> Option<Result<ExtensionRun, String>> {
+    let root = root_command(args).0?;
+    let word = args[root];
+    if is_gh_builtin(word) || !listed.iter().any(|n| n == word) {
+        return None;
+    }
+    let mut repo = None;
+    let mut prefix = args[..root].iter();
+    while let Some(&a) = prefix.next() {
+        let value = match a {
+            "-R" | "--repo" => prefix.next().copied(),
+            _ => a
+                .strip_prefix("--repo=")
+                .or_else(|| a.strip_prefix("-R").filter(|v| !v.is_empty())),
+        };
+        match value {
+            Some(v) if !v.is_empty() => repo = Some(v.to_string()),
+            _ => return Some(Err(a.to_string())),
+        }
+    }
+    let mut out = vec!["extension".to_string(), "exec".to_string()];
+    out.extend(args[root..].iter().map(ToString::to_string));
+    Some(Ok((out, repo)))
+}
+
 /// The GitHub hosts the guard accepts; `["github.com"]` unless configured.
 pub fn gh_hosts() -> &'static [String] {
     GH_HOSTS.get_or_init(|| vec![DEFAULT_GH_HOST.to_string()])
+}
+
+static GH_CONFIG_DIR_PIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static GH_XDG_DATA_HOME_PIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Set the `XDG_DATA_HOME` that puts gh's data dir (where extensions live)
+/// where it was at launch. Once per process, like [`set_gh_config_dir`].
+pub fn set_gh_xdg_data_home(dir: &Path) {
+    let _ = GH_XDG_DATA_HOME_PIN.set(dir.to_path_buf());
+}
+
+/// Set gh's config dir as located at launch. Once per process: `gh-gate` sets
+/// it from the flag baked into its wrapper. A later call is ignored.
+pub fn set_gh_config_dir(dir: &Path) {
+    let _ = GH_CONFIG_DIR_PIN.set(dir.to_path_buf());
+}
+
+/// Point a real `gh` the gate runs at the config dir captured at launch.
+///
+/// `GH_CONFIG_DIR` (then `XDG_CONFIG_HOME`, then `HOME`) picks the
+/// `config.yml` gh reads aliases and `http_unix_socket` from, and the agent
+/// sets all three. An agent-written config could define aliases, or route the gate's own lookups and the token it attaches
+/// to a socket the agent listens on. `GH_CONFIG_DIR` outranks the other two.
+/// gh's data dir is pinned the same way through `XDG_DATA_HOME`, the only
+/// variable gh reads for it: extensions run from it with the token the gate
+/// attaches.
+pub fn pin_gh_config(cmd: &mut std::process::Command) {
+    if let Some(dir) = GH_CONFIG_DIR_PIN.get() {
+        cmd.env("GH_CONFIG_DIR", dir);
+    }
+    if let Some(dir) = GH_XDG_DATA_HOME_PIN.get() {
+        cmd.env("XDG_DATA_HOME", dir);
+    }
 }
 
 /// Whether the github.com token cplt cached may go to this approved `gh` exec.
@@ -2001,6 +2135,56 @@ fn subcommand_short_value_flags(command: &str, subcommand: Option<&str>) -> &'st
     }
 }
 
+/// gh's built-in top-level command aliases (gh 2.105, `ALIASES:` in `--help`).
+const GH_COMMAND_ALIASES: &[(&str, &str)] = &[
+    ("a11y", "accessibility"),
+    ("agent", "agent-task"),
+    ("agent-tasks", "agent-task"),
+    ("agents", "agent-task"),
+    ("at", "attestation"),
+    ("cs", "codespace"),
+    ("ext", "extension"),
+    ("extensions", "extension"),
+    ("rs", "ruleset"),
+    ("skills", "skill"),
+];
+
+/// gh's built-in subcommand aliases, as (canonical command, alias, canonical
+/// subcommand). `ls` for `list` is handled for every group.
+const GH_SUBCOMMAND_ALIASES: &[(&str, &str, &str)] = &[
+    ("extension", "uninstall", "remove"),
+    ("gist", "new", "create"),
+    ("issue", "new", "create"),
+    ("pr", "co", "checkout"),
+    ("pr", "new", "create"),
+    ("release", "new", "create"),
+    ("repo", "new", "create"),
+    ("secret", "remove", "delete"),
+    ("skill", "add", "install"),
+    ("skill", "show", "preview"),
+    ("variable", "remove", "delete"),
+];
+
+/// Map a built-in alias to the command gh runs, so policy sees the real
+/// command: unresolved, `gh pr new` was an unknown subcommand and passed under
+/// `unknown_command = allow` (#1099).
+fn canonical_command(word: &str) -> &str {
+    GH_COMMAND_ALIASES
+        .iter()
+        .find(|(a, _)| *a == word)
+        .map_or(word, |&(_, c)| c)
+}
+
+fn canonical_subcommand<'a>(command: &str, word: &'a str) -> &'a str {
+    if word == "ls" {
+        return "list";
+    }
+    GH_SUBCOMMAND_ALIASES
+        .iter()
+        .find(|(c, a, _)| *c == command && *a == word)
+        .map_or(word, |&(_, _, s)| s)
+}
+
 /// Parse a `gh` command line into its structured components.
 ///
 /// Expects `args` to be the arguments *after* the `gh` binary name,
@@ -2055,7 +2239,7 @@ pub fn parse_command(args: &[&str]) -> Option<ParsedCommand> {
         return None;
     }
 
-    let command = args[idx].to_string();
+    let command = canonical_command(args[idx]).to_string();
     idx += 1;
 
     // Special case: `gh api` has no subcommand — the next positional is the endpoint
@@ -2070,11 +2254,23 @@ pub fn parse_command(args: &[&str]) -> Option<ParsedCommand> {
         let mut override_method: Option<String> = None;
         let mut note_header = |h: &str| {
             let (name, value) = h.split_once(':').unwrap_or((h, ""));
+            // Proxies and frameworks often treat `_` as `-` in header names.
             if matches!(
-                name.trim().to_ascii_lowercase().as_str(),
+                name.trim().to_ascii_lowercase().replace('_', "-").as_str(),
                 "x-http-method-override" | "x-http-method" | "x-method-override"
             ) {
                 let v = value.trim().to_uppercase();
+                // A DELETE named anywhere stays a DELETE: a later header must
+                // not turn it into a write `allow_api_write` would approve.
+                if override_method.as_deref() == Some("DELETE") {
+                    return;
+                }
+                // Repeated: which one the server honours is not ours to
+                // guess, so it is blocked the way DELETE is.
+                if override_method.is_some() {
+                    override_method = Some("DELETE".to_string());
+                    return;
+                }
                 override_method = Some(if matches!(v.as_str(), "" | "GET" | "HEAD") {
                     "POST".to_string()
                 } else {
@@ -2190,7 +2386,8 @@ pub fn parse_command(args: &[&str]) -> Option<ParsedCommand> {
             }
             i += 1;
         }
-        if override_method.is_some() {
+        // `-X DELETE` is what gh sends, whatever the header claims.
+        if override_method.is_some() && method.as_deref() != Some("DELETE") {
             method = override_method;
         }
 
@@ -2261,7 +2458,7 @@ pub fn parse_command(args: &[&str]) -> Option<ParsedCommand> {
             }
             a => {
                 if subcommand.is_none() {
-                    subcommand = Some(a.to_string());
+                    subcommand = Some(canonical_subcommand(&command, a).to_string());
                 }
             }
         }
@@ -2290,6 +2487,10 @@ pub fn evaluate_with_policy(cmd: &ParsedCommand, allow_api_write: bool) -> Polic
     // Special handling for `gh api`
     if cmd.command == "api" {
         return evaluate_api(cmd, allow_api_write);
+    }
+
+    if let Some(result) = non_builtin_decision(&cmd.command, gh_extensions()) {
+        return result;
     }
 
     let sub = cmd.subcommand.as_deref().unwrap_or("");
@@ -2585,6 +2786,10 @@ fn api_destination_host(cmd: &ParsedCommand) -> &str {
     }
 }
 
+/// `gh api` reads that name no owner or repository: service metadata only.
+const GLOBAL_STATIC_API_READS: &[&str] =
+    &["rate_limit", "meta", "zen", "octocat", "emojis", "versions"];
+
 /// Check if a command targets the expected repository.
 ///
 /// `startup_repo` should be in "owner/name" format. Explicit repository targets
@@ -2595,7 +2800,7 @@ fn api_destination_host(cmd: &ParsedCommand) -> &str {
 /// explicit -R or a matching /repos/ path.
 ///
 /// Security: write operations (`has_input_flags` or non-GET method) never use the
-/// relative-path fallback — they require an explicit /repos/{owner}/{repo}/... match.
+/// static-read fallback — they require an explicit /repos/{owner}/{repo}/... match.
 /// This prevents scope-check bypass via top-level endpoints (e.g. `gists`, `app/...`)
 /// that don't start with a deny-listed prefix.
 pub fn is_repo_in_scope(
@@ -2627,18 +2832,14 @@ pub fn is_repo_in_scope(
             if is_api_write(cmd) {
                 return None;
             }
-            // For reads: check if this looks like a relative path (no leading absolute prefix)
-            // that gh CLI resolves to the current repo (e.g., `gh api pulls/67/comments`).
+            // gh does not prefix a bare path with the current repository: `gh api
+            // pulls/1` requests `https://api.github.com/pulls/1`. So a path without
+            // `repos/{owner}/{repo}` is a top-level endpoint (`organizations/{id}`,
+            // `repositories/{id}`, `teams/{id}`, `gists`, ...) that can name any
+            // owner's data. Only a fixed set of endpoints that carry no owner or
+            // repository data passes, and only from an in-scope checkout.
             let path = decoded.strip_prefix('/').unwrap_or(&decoded);
-            if !path.starts_with("repos/")
-                && !path.starts_with("orgs/")
-                && !path.starts_with("users/")
-                && !path.starts_with("user")
-                && !path.starts_with("notifications")
-                && !path.starts_with("graphql")
-            {
-                // Relative read endpoint — gh CLI resolves to the invocation cwd's
-                // repo, which must still be a member of the immutable startup scope.
+            if GLOBAL_STATIC_API_READS.contains(&path.trim_end_matches('/')) {
                 // The pin sets `GH_HOST` to a non-github.com member's host,
                 // which `--hostname` overrides: the two must agree.
                 return invocation_repo
@@ -2647,7 +2848,7 @@ pub fn is_repo_in_scope(
                         cmd.hostname.is_none() || split_member(member).0.eq_ignore_ascii_case(host)
                     });
             }
-            // Absolute non-repo endpoint (e.g., /orgs/..., /user/...) — not in scope.
+            // Any other top-level endpoint (orgs/, organizations/, user, ...) — not in scope.
             return None;
         }
         // No endpoint at all for gh api — shouldn't happen, but deny
@@ -2656,6 +2857,37 @@ pub fn is_repo_in_scope(
 
     // Non-api commands: no -R flag → implicitly targets the invocation cwd's repo.
     invocation_repo.and_then(|repo| scope_member(scope, repo))
+}
+
+/// For a `gh api` path without `repos/{owner}/{repo}`, the spelling that reads
+/// the same path in an in-scope repository: gh sends a bare path to the API
+/// root, so `pulls/1` never meant the current repository.
+fn bare_api_path_hint(
+    cmd: &ParsedCommand,
+    invocation_repo: Option<&str>,
+    scope: &[String],
+) -> String {
+    let Some(endpoint) = cmd.api_endpoint.as_deref().filter(|_| cmd.command == "api") else {
+        return String::new();
+    };
+    let Ok(path) = github_api_endpoint_path(endpoint) else {
+        return String::new();
+    };
+    if extract_repo_from_api_path(path).is_some() {
+        return String::new();
+    }
+    let member = invocation_repo
+        .and_then(|repo| scope_member(scope, repo))
+        .or_else(|| scope.first().cloned());
+    let Some(member) = member else {
+        return String::new();
+    };
+    format!(
+        "gh sends a path without repos/<owner>/<repo> to the API root, not to this repository. \
+         Use repos/{}/{}.\n",
+        split_member(&member).1,
+        path.trim_start_matches('/')
+    )
 }
 
 /// The scope member `target` names, in the spelling captured at launch.
@@ -3057,7 +3289,7 @@ fn decode_api_path(path: &str) -> Option<String> {
 /// subcommand that reads working-tree content, move it onto the shared path.
 #[allow(clippy::disallowed_methods)] // `real_git` is a git::trusted_git() path supplied by the caller
 pub fn detect_current_repo(real_git: &Path, project_dir: &Path) -> Result<String, String> {
-    let mut command = std::process::Command::new(real_git);
+    let mut command = crate::clean_env::helper_command(real_git);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
@@ -3176,6 +3408,9 @@ pub fn cplt_unrunnable_body(cplt: &str, feature: &str) -> String {
 /// starts — the launch repository plus every `--repo-dir` root on GitHub.
 /// `real_git` is the trusted Git binary used to verify an implicit target's cwd.
 /// `cplt_bin` is the path to the cplt binary (for calling `gh-gate`).
+/// `gh_config_dir` is gh's config dir as located at launch, pinned for every
+/// real `gh` the gate runs; `gh_xdg_data_home` likewise pins its data dir
+/// (extensions) as the parent of the launch data dir.
 /// Policy flags are baked into the wrapper invocation so the gate doesn't
 /// re-read config at runtime (security: agent could edit config files).
 pub fn generate_wrapper_script(
@@ -3184,9 +3419,17 @@ pub fn generate_wrapper_script(
     real_git: Option<&str>,
     cplt_bin: &str,
     policy: &crate::config::GhGuardPolicy,
+    gh_config_dir: Option<&str>,
+    gh_xdg_data_home: Option<&str>,
 ) -> String {
     let cplt_escaped = shell_escape(cplt_bin);
     let gh_escaped = shell_escape(real_gh);
+    let config_dir_flag = gh_config_dir
+        .map(|dir| format!(" --gh-config-dir {}", shell_escape(dir)))
+        .unwrap_or_default()
+        + &gh_xdg_data_home
+            .map(|dir| format!(" --gh-xdg-data-home {}", shell_escape(dir)))
+            .unwrap_or_default();
     let repo_scope_flag = repo_scope
         .iter()
         .map(|repo| format!("--repo-scope {}", shell_escape(repo)))
@@ -3235,12 +3478,17 @@ pub fn generate_wrapper_script(
             .map(|host| format!(" --gh-host {}", shell_escape(host)))
             .collect()
     };
+    let ext_flag: String = policy
+        .allow_extensions
+        .iter()
+        .map(|name| format!(" --allow-extension {}", shell_escape(name)))
+        .collect();
     format!(
         r#"#!/bin/sh
 # cplt gh proxy — blocks destructive gh operations in sandboxed agents.
 # This wrapper is auto-generated. Do not edit.
 
-exec {cplt_escaped} gh-gate --real-gh {gh_escaped} {repo_scope_flag} {real_git_flag} {mode_flag} {scope_flag} {auth_flag} {unknown_flag} {api_write_flag} {pr_merge_flag}{hosts_flag} -- "$@"
+exec {cplt_escaped} gh-gate --real-gh {gh_escaped} {repo_scope_flag} {real_git_flag} {mode_flag} {scope_flag} {auth_flag} {unknown_flag} {api_write_flag} {pr_merge_flag}{hosts_flag}{ext_flag}{config_dir_flag} -- "$@"
 "#
     )
 }
@@ -3549,6 +3797,9 @@ fn gate_decision(
             agent_note: &[RESTRICTED, NOTE],
         });
     }
+    if let Some(Err(flag)) = listed_extension_argv(args) {
+        return Err(extension_flag_refusal(&flag));
+    }
     let Some(cmd) = parse_command(args) else {
         // No command parsed — this happens for `gh --help`, `gh --version`, `gh help`, etc.
         // These are read-only informational invocations — always allow.
@@ -3827,7 +4078,7 @@ fn gate_decision(
                         scope_label(&scope),
                     ),
                     guidance: format!(
-                        "Reason: {}\n\
+                        "{}Reason: {}\n\
                          Ways forward: read-only commands take an explicit repository — \
                          `gh pr view -R <owner>/<repo> <number>`, `gh pr diff -R <owner>/<repo> \
                          <number>`, `gh issue view -R <owner>/<repo> <number>` — and REST GET \
@@ -3840,6 +4091,7 @@ fn gate_decision(
                          machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>` \
                          and it joins the scope set — beside this repository or inside it, \
                          either works. Otherwise relaunch cplt against that repository.",
+                        bare_api_path_hint(&cmd, invocation_repo.as_deref(), &scope),
                         result.reason,
                     ),
                     agent_note: &[RESTRICTED, NOTE],
@@ -3943,7 +4195,8 @@ fn graphql_approval(
     let graphql_targets = crate::gh_graphql::check(args, &scope).map_err(refuse)?;
     Ok(GateApproval {
         repo_scope: None,
-        host_pin: None,
+        // The check names repositories without a host: hold gh to github.com.
+        host_pin: Some(DEFAULT_GH_HOST.to_string()),
         check_merge_protection: false,
         graphql_targets,
     })
@@ -4299,7 +4552,6 @@ const GH_COMMANDS: &[&str] = &[
     "secret",
     "skill",
     "ssh-key",
-    "stack",
     "status",
     "variable",
     "workflow",
@@ -4816,12 +5068,102 @@ fn push_positionals<'a>(push_args: &[&'a str]) -> Vec<&'a str> {
 /// flag at all. The refspec form is checked only against positionals so a `+` in a
 /// flag value can't produce a false positive.
 fn push_is_force(push_args: &[&str]) -> bool {
-    if push_args.iter().any(|a| is_force_push_flag(a)) {
+    // Mirroring and pruning discard remote refs the way a force does. Deleting
+    // one named branch is judged separately, by [`push_deletion_refused`].
+    if push_args
+        .iter()
+        .any(|a| is_force_push_flag(a) || matches!(*a, "--mirror" | "--prune"))
+    {
         return true;
     }
     push_positionals(push_args)
         .iter()
         .any(|a| a.starts_with('+'))
+}
+
+fn push_is_delete(push_args: &[&str]) -> bool {
+    push_args.iter().any(|a| matches!(*a, "--delete" | "-d"))
+}
+
+/// The remote refs a push deletes: every refspec under `--delete`/`-d`, and
+/// each `:dst` refspec otherwise. A lone `:` is the matching push, not a
+/// deletion.
+fn push_deleted_refs<'a>(push_args: &[&'a str]) -> Vec<&'a str> {
+    let positionals = push_positionals(push_args);
+    let refspecs = if positionals.len() == 1 && positionals[0].contains(':') {
+        &positionals[..]
+    } else {
+        positionals.get(1..).unwrap_or(&[])
+    };
+    let deleting = push_is_delete(push_args);
+    refspecs
+        .iter()
+        .filter_map(|spec| {
+            let bare = spec.strip_prefix('+').unwrap_or(spec);
+            if deleting {
+                Some(bare)
+            } else {
+                bare.strip_prefix(':').filter(|d| !d.is_empty())
+            }
+        })
+        .collect()
+}
+
+/// The first deleted ref that is not provably an ordinary, unprotected branch.
+///
+/// Deleting a feature branch stays allowed under force-push prevention. Not
+/// allowed: an unknown default branch (fail closed), the default branch or a
+/// `main`/`master` floor name, a non-branch ref, a name git could expand on the
+/// remote (`heads/x`), and a bare name that `is_plain_remote_branch` does not
+/// confirm — git resolves a bare `v0` to the tag when one exists.
+fn push_deletion_refused<'a>(
+    push_args: &[&'a str],
+    default_branch: Option<&str>,
+    is_plain_remote_branch: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    push_deleted_refs(push_args).into_iter().find(|name| {
+        let qualified = name.strip_prefix("refs/heads/");
+        let b = qualified.unwrap_or(name);
+        default_branch.is_none()
+            || b.is_empty()
+            || b.contains('*')
+            || ["refs/", "heads/", "tags/"]
+                .iter()
+                .any(|p| b.starts_with(p))
+            || is_protected_branch(b, default_branch)
+            || (qualified.is_none() && !is_plain_remote_branch(b))
+    })
+}
+
+/// Whether every URL a push to `remote` writes to has `refs/heads/<name>` and
+/// no `refs/tags/<name>`. Probes the push URLs (`pushurl`, `pushInsteadOf`
+/// applied), not the fetch URL. No resolvable push URL means no.
+/// `ls-remote` patterns match on a path tail, so the refs are compared whole.
+fn remote_has_only_branch(real_git: &Path, repo_args: &[&str], remote: &str, name: &str) -> bool {
+    let urls = push_urls(real_git, repo_args, remote);
+    !urls.is_empty()
+        && urls.iter().all(|url| {
+            // `ls-remote` applies `url.*.insteadOf` to the URL again; `push`
+            // does not. Probe only a URL that ls-remote leaves unchanged.
+            let unchanged = run_git(real_git, repo_args, &["ls-remote", "--get-url", "--", url])
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == url);
+            if !unchanged {
+                return false;
+            }
+            let Some(out) = run_git(
+                real_git,
+                repo_args,
+                &["ls-remote", "--heads", "--tags", "--", url, name],
+            ) else {
+                return false;
+            };
+            let refs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split('\t').nth(1).map(ToString::to_string))
+                .collect();
+            refs.iter().any(|r| *r == format!("refs/heads/{name}"))
+                && !refs.iter().any(|r| *r == format!("refs/tags/{name}"))
+        })
 }
 
 /// Config key prefixes that can redirect where a push lands (`remote.*`, `url.*`,
@@ -4843,6 +5185,37 @@ const SENSITIVE_CONFIG_PREFIXES: &[&str] = &[
     "include.",
     "includeif.",
     "submodule.",
+    // The program that carries an ssh:// or git:// push. With the URL unchanged
+    // it can still connect anywhere, so it decides the destination as much as
+    // `remote.*.url` does.
+    "core.sshcommand",
+    "core.gitproxy",
+    "ssh.",
+    // `http.proxy` and `http.<url>.proxy`; see [`config_key_matches`].
+    "http.*proxy",
+];
+
+/// Whether lowercased `key` matches `pattern`: a prefix, or with one `*` a
+/// prefix and a suffix.
+fn config_key_matches(key: &str, pattern: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((head, tail)) => {
+            key.len() >= head.len() + tail.len() && key.starts_with(head) && key.ends_with(tail)
+        }
+        None => key.starts_with(pattern),
+    }
+}
+
+/// Environment variables that choose the transport program for a push, the
+/// environment form of `core.sshCommand`, `ssh.variant` and `core.gitProxy`.
+/// Their values are recorded at launch; a push under a changed value is refused.
+pub const TRANSPORT_ENV_VARS: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_SSH_VARIANT",
+    "GIT_PROXY_COMMAND",
+    // Where git looks for `git-remote-<scheme>` and its other helpers.
+    "GIT_EXEC_PATH",
 ];
 
 /// The first `-c` / `--config-env` key an agent supplied that matches a
@@ -4864,7 +5237,7 @@ fn injected_config_key(args: &[&str], prefixes: &[&str]) -> Option<(&'static str
         let lower = key.to_ascii_lowercase();
         prefixes
             .iter()
-            .any(|p| lower.starts_with(p))
+            .any(|p| config_key_matches(&lower, p))
             .then(|| key.to_string())
     };
     let mut i = 0;
@@ -4929,7 +5302,7 @@ fn env_injected_config_key(vars: &[(String, String)], prefixes: &[&str]) -> Opti
         let lower = key.trim_matches(['\'', '"', ' ']).to_ascii_lowercase();
         prefixes
             .iter()
-            .any(|p| lower.starts_with(p))
+            .any(|p| config_key_matches(&lower, p))
             .then_some(lower)
     };
 
@@ -5091,6 +5464,27 @@ fn is_remote_scope_mutation(sub: &str, sub_args: &[&str]) -> bool {
     }
 }
 
+/// `git config` flags that never write.
+const SAFE_READ_FLAGS: &[&str] = &[
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--list",
+    "-l",
+    "--local",
+    "--global",
+    "--system",
+    "--worktree",
+    "--includes",
+    "--no-includes",
+    "-z",
+    "--null",
+    "--name-only",
+    "--show-origin",
+    "--show-scope",
+];
+
 /// True if `git config` args write to a key that can redirect the enforced scope.
 ///
 /// Key families that qualify:
@@ -5107,26 +5501,6 @@ fn is_remote_scope_mutation(sub: &str, sub_args: &[&str]) -> bool {
 /// invocation whose flags are exclusively known value-less read/location flags
 /// and whose positionals are `[<key>]` or `["get", <key>]` is allowed as a read.
 fn config_sets_remote_url(sub_args: &[&str]) -> bool {
-    const SAFE_READ_FLAGS: &[&str] = &[
-        "--get",
-        "--get-all",
-        "--get-regexp",
-        "--get-urlmatch",
-        "--list",
-        "-l",
-        "--local",
-        "--global",
-        "--system",
-        "--worktree",
-        "--includes",
-        "--no-includes",
-        "-z",
-        "--null",
-        "--name-only",
-        "--show-origin",
-        "--show-scope",
-    ];
-
     let lowered: Vec<String> = sub_args.iter().map(|a| a.to_lowercase()).collect();
     if lowered.iter().any(|a| {
         matches!(a.as_str(), "-e" | "edit")
@@ -5147,15 +5521,20 @@ fn config_sets_remote_url(sub_args: &[&str]) -> bool {
     }) {
         return true;
     }
-    let touches_scope_key = lowered.iter().any(|key| {
+    config_writes_key(&lowered, |key| {
         key == "remote.origin.url"
             || key == "remote.origin.pushurl"
             || key == "include.path"
             || (key.starts_with("url.")
                 && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof")))
             || (key.starts_with("includeif.") && key.ends_with(".path"))
-    });
-    if !touches_scope_key {
+    })
+}
+
+/// Whether lowercased `git config` args name a key matching `is_key` in any
+/// form other than a plain read.
+fn config_writes_key(lowered: &[String], is_key: impl Fn(&str) -> bool) -> bool {
+    if !lowered.iter().any(|k| is_key(k)) {
         return false;
     }
     let all_flags_safe_read = lowered
@@ -5168,6 +5547,27 @@ fn config_sets_remote_url(sub_args: &[&str]) -> bool {
         .collect();
     let is_read_shape = all_flags_safe_read && matches!(positionals.as_slice(), [_] | ["get", _]);
     !is_read_shape
+}
+
+/// Whether `git remote set-url` or a `git config` write sets any remote's
+/// `url` or `pushurl`. Under `protect_default_branch_only` the next launch
+/// would record such a URL, and the default branch learned for the old one,
+/// so it is refused in the session that could set it. Every `set-url` form
+/// counts, so git's abbreviated options need no parsing.
+fn writes_push_url(sub: &str, sub_args: &[&str]) -> bool {
+    match sub {
+        "remote" => remote_verb(sub_args).is_some_and(|(_, v)| v == "set-url"),
+        "config" => {
+            let lowered: Vec<String> = sub_args.iter().map(|a| a.to_lowercase()).collect();
+            lowered.iter().any(|a| {
+                matches!(a.as_str(), "-e" | "edit")
+                    || (a.starts_with("--e") && "--edit".starts_with(a.as_str()))
+            }) || config_writes_key(&lowered, |k| {
+                k.starts_with("remote.") && (k.ends_with(".pushurl") || k.ends_with(".url"))
+            })
+        }
+        _ => false,
+    }
 }
 
 /// True if the invocation is `git subtree push` (the only remote-write subtree form).
@@ -5323,6 +5723,17 @@ pub fn gate_git(
         });
     }
 
+    // The flag form of GIT_EXEC_PATH. Bare `--exec-path` only prints.
+    if prevent_push && args[..i].iter().any(|a| a.starts_with("--exec-path=")) {
+        return Err(Refusal {
+            headline: "'git --exec-path=…' is not allowed while push prevention is active."
+                .to_string(),
+            guidance: "It picks the helper programs that connect to a remote. Run git without it."
+                .to_string(),
+            agent_note: &[NOTE],
+        });
+    }
+
     if (prevent_push || prevent_force_push)
         && let Some((flag, key)) = injected_sensitive_config_key(&args[..i])
     {
@@ -5363,6 +5774,16 @@ pub fn gate_git(
             guidance: "The gh-guard derives the enforced repository scope from the 'origin' remote;\n\
                        rewriting it could redirect in-scope operations to another repository.\n\
                        Read-only inspection (git remote -v, git config --get remote.origin.url) is still allowed."
+                .to_string(),
+            agent_note: &[NOTE],
+        });
+    }
+
+    if prevent_push && protect_default_branch_only && writes_push_url(sub, sub_args) {
+        return Err(Refusal {
+            headline: format!("'git {sub}' would set a remote's push URL."),
+            guidance: "protect_default_branch_only judges pushes by the push URLs recorded when a session\n\
+                       starts, so a push URL may only be changed outside the sandbox."
                 .to_string(),
             agent_note: &[NOTE],
         });
@@ -5415,12 +5836,14 @@ pub fn gate_git(
 
     // `git subtree push` is a remote write — block it like a bare push while
     // leaving the local subtree forms (add/pull/split/merge) allowed.
-    if prevent_push && sub == "subtree" && is_subtree_push(sub_args) {
+    // `git lfs push` uploads objects to the remote the same way.
+    if prevent_push && matches!(sub, "subtree" | "lfs") && is_subtree_push(sub_args) {
         return Err(Refusal {
-            headline: "'git subtree push' is not allowed in this environment.".to_string(),
-            guidance: "Push prevention is enabled — 'subtree push' performs a remote write.\n\
-                       Local subtree operations (add/pull/split/merge) are still allowed."
-                .to_string(),
+            headline: format!("'git {sub} push' is not allowed in this environment."),
+            guidance: format!(
+                "Push prevention is enabled — '{sub} push' performs a remote write.\n\
+                 Local {sub} operations are still allowed."
+            ),
             agent_note: &[NOTE],
         });
     }
@@ -5449,6 +5872,38 @@ pub fn gate_git(
         });
     }
 
+    // A deletion is not a force push, but it has to be provably an ordinary
+    // branch: see `push_deletion_refused`.
+    // Skipped when every push is refused below anyway. A namespace
+    // (`--namespace`, GIT_NAMESPACE) moves the remote refs out of what the probe
+    // sees, so a deletion under one is refused.
+    let push_refused_anyway =
+        prevent_push && !protect_default_branch_only && allow_push_rules.is_empty();
+    if sub == "push" && !push_refused_anyway && !push_deleted_refs(sub_args).is_empty() {
+        let remote = push_dest_remote(sub_args, real_git, &repo_args);
+        let namespaced = args[..i].iter().any(|a| a.starts_with("--namespace"))
+            || std::env::var_os("GIT_NAMESPACE").is_some();
+        let default_branch = repo_facts
+            .default_branch(&remote, &repo_args, real_git)
+            .filter(|_| !namespaced);
+        if let Some(name) = push_deletion_refused(sub_args, default_branch, |b| {
+            real_git.is_some_and(|git| remote_has_only_branch(git, &repo_args, &remote, b))
+        }) {
+            return Err(Refusal {
+                headline: format!(
+                    "Deleting '{name}' on '{remote}' is not allowed in this environment."
+                ),
+                guidance: format!(
+                    "Only an ordinary branch of the repository this session was launched in can be deleted:\n\
+                     not the default branch, main or master, and not a tag or other ref. A bare name is\n\
+                     allowed only when the remote has that branch and no tag of the same name.\n\
+                     To delete a feature branch, spell it out: `git push {remote} :refs/heads/<branch>`."
+                ),
+                agent_note: &[NOTE],
+            });
+        }
+    }
+
     // Recursive submodule pushes run through git's own child git, not this
     // wrapper, so no remote or branch rule applies to them. Refuse them.
     if prevent_push && sub == "push" && push_recurses_submodules(sub_args, real_git, &repo_args) {
@@ -5458,6 +5913,91 @@ pub fn gate_git(
             guidance: "Submodule pushes would not get the push rules applied.\n\
                        Push each submodule separately from its own directory, then push this repository\n\
                        with `--recurse-submodules=no` (or `=check`)."
+                .to_string(),
+            agent_note: &[NOTE],
+        });
+    }
+
+    // `--receive-pack`/`--exec` and `remote.<n>.receivepack`/`uploadpack` pick
+    // the program git runs for the push, and with it the repository written to,
+    // so the guard's verdict about the remote's URL would not bind. A push URL
+    // with surrounding whitespace or control characters is read by the guard
+    // under another spelling than git uses. Refuse both while a push guard is on.
+    if (prevent_push || prevent_force_push) && sub == "push" {
+        let program_override = sub_args
+            .iter()
+            .take_while(|a| **a != "--")
+            .find(|a| {
+                ["--receive-pack", "--exec"]
+                    .iter()
+                    .any(|f| *a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+            })
+            .map(|a| format!("'git push {}'", a.split('=').next().unwrap_or(a)))
+            .or_else(|| {
+                real_git
+                    .and_then(|git| unsafe_push_config(git, &repo_args))
+                    .map(|key| format!("Config '{key}'"))
+            });
+        if let Some(what) = program_override {
+            return Err(Refusal {
+                headline: format!("{what} is not allowed while push prevention is active."),
+                guidance: "Pushes are judged by the repository git will write to. A custom receive-pack program,\n\
+                           or a push URL with surrounding whitespace or control characters, makes that differ\n\
+                           from what the guard checks. Remove it and push to the remote by name."
+                    .to_string(),
+                agent_note: &[NOTE],
+            });
+        }
+    }
+
+    // The transport settings recorded at launch still apply. `core.sshCommand`
+    // and friends decide where an ssh:// or git:// push connects without
+    // changing its URL, so a push URL check alone says nothing once they move.
+    if prevent_push
+        && sub == "push"
+        && let Some(name) = repo_facts.changed_transport_env(std::env::vars())
+    {
+        return Err(Refusal {
+            headline: format!("{name} differs from its value when this session started."),
+            guidance: format!(
+                "{name} picks the program that connects to the remote, so it is recorded at launch.\n\
+                 Restore it, or start a new session with the value you need."
+            ),
+            agent_note: &[NOTE],
+        });
+    }
+    if prevent_push
+        && sub == "push"
+        && (protect_default_branch_only || !allow_push_rules.is_empty())
+        && !repo_facts.transport_unchanged(&repo_args, real_git)
+    {
+        return Err(Refusal {
+            headline: "Git transport settings changed since this session started.".to_string(),
+            guidance: "core.sshCommand, core.gitProxy, ssh.* and the http/remote proxy keys are recorded at launch, because they decide\n\
+                       where a push connects. Restore them, or change them outside the sandbox and start a new session."
+                .to_string(),
+            agent_note: &[NOTE],
+        });
+    }
+
+    if prevent_push
+        && protect_default_branch_only
+        && sub == "push"
+        && repo_facts.trusted_ssh.is_empty()
+        && let Some(git) = real_git
+        && !repo_facts.ssh_recorded(&repo_args, real_git)
+        && push_urls(
+            git,
+            &repo_args,
+            &push_dest_remote(sub_args, real_git, &repo_args),
+        )
+        .iter()
+        .any(|u| is_ssh_url(u))
+    {
+        return Err(Refusal {
+            headline: "No trusted ssh was found when this session started.".to_string(),
+            guidance: "An ssh push runs the ssh found at launch in the system bin directories, and there was none.\n\
+                       Install ssh there, set core.sshCommand or GIT_SSH_COMMAND before starting cplt, or push over https."
                 .to_string(),
             agent_note: &[NOTE],
         });
@@ -5495,27 +6035,46 @@ pub fn gate_git(
 
         // The repository's real default branch, resolved in the repo this
         // command targets. `None` means it could not be determined.
-        let default_branch =
-            if sub == "push" && (protect_default_branch_only || !allow_push_rules.is_empty()) {
-                // The remote the push truly lands on, not an assumed `origin`:
-                // the *branch* yardstick has to come from the same remote the
-                // push writes to, or `remote.pushDefault` picks which remote's
-                // default branch the guard compares against.
-                let remote = push_dest_remote(&args[i + 1..], real_git, &repo_args);
-                // Baked at launch, never re-read here: `refs/remotes/<remote>/HEAD`
-                // is agent-writable, so asking the sandboxed repository at gate time
-                // let the agent choose the guard's yardstick (GHSA-cm6f-3wjh-x9qx).
-                let resolved = repo_facts
-                    .default_branch(&remote, &repo_args, real_git)
-                    .map(ToString::to_string);
-                if resolved.is_none() && protect_default_branch_only {
-                    block_hints.push(if repo_facts.describes(&repo_args, real_git) {
+        let default_branch = if sub == "push"
+            && (protect_default_branch_only || !allow_push_rules.is_empty())
+        {
+            // The remote the push truly lands on, not an assumed `origin`:
+            // the *branch* yardstick has to come from the same remote the
+            // push writes to, or `remote.pushDefault` picks which remote's
+            // default branch the guard compares against.
+            let remote = push_dest_remote(&args[i + 1..], real_git, &repo_args);
+            // Baked at launch, never re-read here: `refs/remotes/<remote>/HEAD`
+            // is agent-writable, so asking the sandboxed repository at gate time
+            // let the agent choose the guard's yardstick (GHSA-cm6f-3wjh-x9qx).
+            let mut resolved = repo_facts
+                .default_branch(&remote, &repo_args, real_git)
+                .map(ToString::to_string);
+            // The yardstick describes the repository the remote pushed to at
+            // launch. If its push URL has changed since, it describes nothing
+            // this push writes to.
+            let moved = resolved.is_some()
+                && protect_default_branch_only
+                && !repo_facts.push_urls_unchanged(&remote, &repo_args, real_git);
+            if moved {
+                resolved = None;
+                block_hints.push(format!(
+                    "protect_default_branch_only is set, but remote '{remote}' no longer pushes \
+                         to the URL it had when this session started (pushurl or \
+                         insteadOf/pushInsteadOf changed), so the protected branch recorded for it \
+                         does not describe where this push goes. Restore the remote's push URL, or \
+                         start a new session."
+                ));
+            }
+            if resolved.is_none() && protect_default_branch_only && !moved {
+                block_hints.push(if repo_facts.describes(&repo_args, real_git) {
                         format!(
                             "protect_default_branch_only is set, but the default branch of remote \
-                         '{remote}' could not be determined when this session started, so the \
-                         guard cannot tell a feature branch from the protected one. Run \
-                         `git remote set-head {remote} -a` (it records refs/remotes/{remote}/HEAD \
-                         locally, no push) OUTSIDE the sandbox and start a new session."
+                         '{remote}' could not be determined for the URL it pushes to when this \
+                         session started, so the guard cannot tell a feature branch from the \
+                         protected one. Run `git remote set-head {remote} --auto` (it records \
+                         refs/remotes/{remote}/HEAD locally, no push) OUTSIDE the sandbox and start \
+                         a new session. If the remote has a separate push URL, it must name the \
+                         same repository as its fetch URL (check `git remote -v`)."
                         )
                     } else if repo_args.is_empty() {
                         // No redirect flag, and still not the launch repository:
@@ -5551,11 +6110,11 @@ pub fn gate_git(
                      the redirect, or from a session launched in that repository."
                             .to_string()
                     });
-                }
-                resolved
-            } else {
-                None
-            };
+            }
+            resolved
+        } else {
+            None
+        };
 
         if protect_default_branch_only && sub == "push" {
             let push_args = &args[i + 1..];
@@ -5575,12 +6134,14 @@ pub fn gate_git(
             if is_feature_branch {
                 // Feature branch push allowed, but still enforce force-push prevention
                 if prevent_force_push {
-                    let has_force = push_is_force(push_args);
+                    let has_force = push_forces(push_args, real_git, &repo_args);
                     if has_force {
                         return Err(Refusal {
-                            headline: "'git push --force' is not allowed in this environment."
+                            headline: "Force push is not allowed in this environment."
                                 .to_string(),
-                            guidance: "Force push prevention is enabled — regular push to feature branches is allowed but force push is blocked."
+                            guidance: "Force push prevention is enabled — regular push to feature branches is allowed but force push is blocked.\n\
+                                       This includes --force, --mirror, --prune, a `+` refspec, and a `+` refspec or\n\
+                                       `mirror = true` in the remote's git config."
                                 .to_string(),
                             agent_note: &[NOTE],
                         });
@@ -5624,7 +6185,7 @@ pub fn gate_git(
         // Check allow_push exception rules before blocking
         if sub == "push" && !allow_push_rules.is_empty() {
             let push_args = &args[i + 1..];
-            let has_force = push_is_force(push_args);
+            let has_force = push_forces(push_args, real_git, &repo_args);
             // Resolve where the push actually lands, then authorize against
             // EVERY push URL of that destination. A bare `git push` follows
             // git's own remote resolution (`branch.<b>.pushRemote` →
@@ -5748,13 +6309,25 @@ pub fn gate_git(
 
     // If only force push prevention is active (prevent_push=false, prevent_force_push=true),
     // check for force push flags on push commands
+    // `send-pack` is push's plumbing with its own force and mirror spellings;
+    // rather than parse those too, it is refused while force push is.
+    if !prevent_push && prevent_force_push && sub == "send-pack" {
+        return Err(Refusal {
+            headline: "'git send-pack' is not allowed in this environment.".to_string(),
+            guidance: "Force push prevention is enabled — use 'git push' instead.".to_string(),
+            agent_note: &[NOTE],
+        });
+    }
+
     if !prevent_push && prevent_force_push && sub == "push" {
         let push_args = &args[i + 1..];
-        let has_force = push_is_force(push_args);
+        let has_force = push_forces(push_args, real_git, &repo_args);
         if has_force {
             return Err(Refusal {
-                headline: "'git push --force' is not allowed in this environment.".to_string(),
-                guidance: "Force push prevention is enabled — regular push is allowed but force push is blocked."
+                headline: "Force push is not allowed in this environment.".to_string(),
+                guidance: "Force push prevention is enabled — regular push is allowed but force push is blocked.\n\
+                           This includes --force, --mirror, --prune, a `+` refspec, and a `+` refspec or\n\
+                           `mirror = true` in the remote's git config."
                     .to_string(),
                 agent_note: &[NOTE],
             });
@@ -6072,6 +6645,23 @@ fn push_target_branches(
     };
 
     if !refspecs.is_empty() {
+        // A colon-less refspec names only the source. Git maps it to a
+        // destination through `remote.<dest>.push`, or to the upstream under
+        // `push.default=upstream`/`tracking`, so its own name is not
+        // necessarily where it lands. Those configurations cannot be bound.
+        let deleting = push_is_delete(push_args);
+        if !deleting
+            && refspecs
+                .iter()
+                .any(|s| !s.strip_prefix('+').unwrap_or(s).contains(':'))
+        {
+            let Some(git) = real_git else {
+                return PushTargets::Unconstrainable;
+            };
+            if config_redirects_push(git, repo_args, remote_positional) {
+                return PushTargets::Unconstrainable;
+            }
+        }
         // Explicit refspecs override push.default and any configured push
         // refspec, so the destinations are exactly their target refs — but only
         // once the *shape* of each refspec is accounted for. Comparing a token
@@ -6081,12 +6671,26 @@ fn push_target_branches(
         let mut branches = Vec::new();
         for spec in refspecs {
             let bare = spec.strip_prefix('+').unwrap_or(spec);
-            if bare.contains(':') {
+            if bare.contains(':') || deleting {
                 // Explicit destination: a remote-side ref NAME, taken literally.
-                let dst = refspec_target_branch(bare);
+                // With `--delete` every refspec is such a name.
+                let dst = if deleting {
+                    bare.strip_prefix("refs/heads/").unwrap_or(bare)
+                } else {
+                    refspec_target_branch(bare)
+                };
                 // `:` and `src:` push the matching set; a `*` destination is a
                 // multi-ref pattern. Neither can be enumerated against a glob.
                 if dst.is_empty() || dst.contains('*') {
+                    return PushTargets::Unconstrainable;
+                }
+                // A destination outside `refs/heads/` (`refs/tags/x`), or one
+                // git expands on the remote through `refs/<dst>` (`heads/x`,
+                // `tags/x`), is not a plain branch name this check can judge.
+                if ["refs/", "heads/", "tags/"]
+                    .iter()
+                    .any(|p| dst.starts_with(p))
+                {
                     return PushTargets::Unconstrainable;
                 }
                 branches.push(dst.to_string());
@@ -6117,22 +6721,71 @@ fn push_target_branches(
     let Some(git) = real_git else {
         return PushTargets::Unconstrainable; // cannot probe config → fail closed
     };
-    if let Some(mode) = git_config_value(git, repo_args, "push.default")
-        && matches!(mode.as_str(), "matching" | "upstream" | "tracking")
+    if git_config_value(git, repo_args, "push.default").as_deref() == Some("matching")
+        || config_redirects_push(git, repo_args, remote_positional)
     {
-        return PushTargets::Unconstrainable;
-    }
-    let dest_remote = match remote_positional {
-        Some(r) => r.to_string(),
-        None => resolve_push_dest_remote(git, repo_args),
-    };
-    if git_config_value(git, repo_args, &format!("remote.{dest_remote}.push")).is_some() {
         return PushTargets::Unconstrainable;
     }
     match resolve_current_branch(git, repo_args) {
         Some(b) => PushTargets::Branches(vec![b]),
         None => PushTargets::Unconstrainable, // undeterminable branch → fail closed
     }
+}
+
+/// Whether config sends a push somewhere other than the named source branch:
+/// `push.default` `upstream`/`tracking`, a `remote.<dest>.push` refspec, or
+/// `remote.<dest>.mirror`. Read through the real git, so the agent-writable
+/// global and repository config files are both seen.
+fn config_redirects_push(real_git: &Path, repo_args: &[&str], remote: Option<&str>) -> bool {
+    if let Some(mode) = git_config_value(real_git, repo_args, "push.default")
+        && matches!(mode.as_str(), "upstream" | "tracking")
+    {
+        return true;
+    }
+    let remote = remote.map_or_else(
+        || resolve_push_dest_remote(real_git, repo_args),
+        ToString::to_string,
+    );
+    git_config_value(real_git, repo_args, &format!("remote.{remote}.push")).is_some()
+        || remote_mirrors(real_git, repo_args, &remote)
+}
+
+fn remote_mirrors(real_git: &Path, repo_args: &[&str], remote: &str) -> bool {
+    run_git(
+        real_git,
+        repo_args,
+        &[
+            "config",
+            "--bool",
+            "--get",
+            &format!("remote.{remote}.mirror"),
+        ],
+    )
+    .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+/// Whether a push forces or deletes, from argv or from the destination's config
+/// (`remote.<dest>.mirror`, a `+` in any `remote.<dest>.push`). Config is only
+/// consulted when git can be queried.
+fn push_forces(push_args: &[&str], real_git: Option<&Path>, repo_args: &[&str]) -> bool {
+    if push_is_force(push_args) {
+        return true;
+    }
+    let Some(git) = real_git else {
+        return false;
+    };
+    let remote = push_dest_remote(push_args, real_git, repo_args);
+    remote_mirrors(git, repo_args, &remote)
+        || run_git(
+            git,
+            repo_args,
+            &["config", "--get-all", &format!("remote.{remote}.push")],
+        )
+        .is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim().starts_with('+'))
+        })
 }
 
 /// Git global flags that redirect which repository a command operates on.
@@ -6219,13 +6872,65 @@ fn repo_target_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// and the caller fails closed. The token is always a push positional, which
 /// `push_positionals` never lets start with `-`, so it cannot be read as a flag.
 /// Run a read-only query against `real_git`, bounded by [`crate::git::GIT_TIMEOUT`].
-#[allow(clippy::disallowed_methods)] // `real_git` is a git::trusted_git() path supplied by the caller
 fn run_git(real_git: &Path, repo_args: &[&str], args: &[&str]) -> Option<std::process::Output> {
-    let mut cmd = std::process::Command::new(real_git);
-    cmd.args(repo_args).args(args);
-    crate::git::output_bounded(cmd, crate::git::GIT_TIMEOUT)
-        .ok()
-        .filter(|o| o.status.success())
+    run_git_any_status(real_git, repo_args, args).filter(|o| o.status.success())
+}
+
+/// Set by the gh and git gates, which run inside the sandbox as the agent.
+static IN_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as a gate: its git queries must see the session's own
+/// `GIT_*`, exactly as the command it gates will, or a variable the queries
+/// drop (`GIT_REFERENCE_BACKEND`) redirects the push past them.
+pub fn enter_gate() {
+    IN_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Which inherited `GIT_*` a query keeps. In the gate: all of them, see
+/// [`enter_gate`]. At launch, in the parent outside the sandbox: only where the
+/// repository is, never credentials or config (`GIT_PASSWORD`,
+/// `GIT_CONFIG_PARAMETERS`, `GIT_ASKPASS`).
+fn git_env_passes(key: &str, in_gate: bool) -> bool {
+    const LOCATION: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+    ];
+    if in_gate {
+        key.starts_with("GIT_")
+    } else {
+        LOCATION.contains(&key)
+    }
+}
+
+/// [`run_git`] without the success filter, for callers that read the exit code.
+#[allow(clippy::disallowed_methods)] // `real_git` is a git::trusted_git() path supplied by the caller
+fn run_git_any_status(
+    real_git: &Path,
+    repo_args: &[&str],
+    args: &[&str],
+) -> Option<std::process::Output> {
+    // Runs in the parent at launch too: only the helper env, no user secret.
+    let mut cmd = crate::clean_env::helper_command(real_git);
+    for (key, value) in std::env::vars_os() {
+        if git_env_passes(
+            &key.to_string_lossy(),
+            IN_GATE.load(std::sync::atomic::Ordering::Relaxed),
+        ) {
+            cmd.env(key, value);
+        }
+    }
+    // The session runs git with GIT_CONFIG_NOSYSTEM=1 (HARDENING_ENV_VARS);
+    // facts captured at launch must see the same config the gate later does.
+    cmd.args(repo_args)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    crate::git::output_bounded(cmd, crate::git::GIT_TIMEOUT).ok()
 }
 
 fn resolve_token_branch(real_git: &Path, repo_args: &[&str], token: &str) -> Option<String> {
@@ -6312,6 +7017,108 @@ fn push_urls(real_git: &Path, repo_args: &[&str], remote: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// The first config key that changes which program or repository a push
+/// reaches in a way the guard does not model: any `remote.<n>.receivepack` or
+/// `uploadpack`, any `remote.<n>.vcs` (git runs `git-remote-<vcs>` from
+/// PATH), or a remote URL / `url.<base>` rewrite whose value or base has
+/// surrounding whitespace or a control character. `git remote get-url` output
+/// is line-split and trimmed, so such a URL is probed under another spelling
+/// than the one git pushes to.
+fn unsafe_push_config(real_git: &Path, repo_args: &[&str]) -> Option<String> {
+    let output = run_git_any_status(
+        real_git,
+        repo_args,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(remote\..*\.(url|pushurl|receivepack|uploadpack|vcs)|url\..*\.(insteadof|pushinsteadof))$",
+        ],
+    );
+    // Exit status 1 with no output is "no match". Anything else that is not
+    // success — an unreadable config, a timeout — cannot be shown safe.
+    let output = match output {
+        Some(o) if o.status.success() => o,
+        Some(o) if o.status.code() == Some(1) && o.stdout.is_empty() => return None,
+        _ => return Some("<git config could not be read>".to_string()),
+    };
+    let bad = |s: &str| s != s.trim() || s.chars().any(char::is_control);
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|r| !r.is_empty())
+        .find_map(|record| {
+            let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+            let base = key
+                .strip_prefix("url.")
+                .and_then(|k| k.rsplit_once('.'))
+                .map_or("", |(b, _)| b);
+            (key.ends_with(".receivepack")
+                || key.ends_with(".uploadpack")
+                || (key.starts_with("remote.") && key.ends_with(".vcs"))
+                || bad(value)
+                || bad(base))
+            .then(|| key.to_string())
+        })
+}
+
+/// `GIT_SSH_COMMAND` for an approved `git push`: the trusted `ssh` recorded
+/// at launch, when no ssh program was recorded. git finds `ssh` through PATH,
+/// so without this a directory the agent put first on PATH would pick the
+/// program that connects, with no setting changed. PATH itself is left alone
+/// so hooks keep the caller's tools. `None` for anything else.
+pub fn push_ssh_command(args: &[&str], facts: &RepoFacts, real_git: &Path) -> Option<String> {
+    let i = git_subcommand_index(args)?;
+    if args[i] != "push" || facts.trusted_ssh.is_empty() {
+        return None;
+    }
+    let repo_args = repo_target_args(&args[..i]);
+    (!facts.ssh_recorded(&repo_args, Some(real_git)))
+        .then(|| facts.pinned_ssh_command())
+        .flatten()
+}
+
+/// Whether `url` is one git reaches over ssh: an `ssh://` URL or the
+/// scp-like `host:path` form (a colon before any slash).
+fn is_ssh_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if let Some((scheme, _)) = lower.split_once("://") {
+        return matches!(scheme, "ssh" | "git+ssh" | "ssh+git");
+    }
+    url.split_once(':')
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+/// The non-empty [`TRANSPORT_ENV_VARS`] in `vars`. An empty value is dropped:
+/// git would try to run it and fail, so it cannot pick a destination.
+pub fn transport_env(
+    vars: impl Iterator<Item = (String, String)>,
+) -> std::collections::BTreeMap<String, String> {
+    vars.filter(|(k, v)| !v.is_empty() && TRANSPORT_ENV_VARS.contains(&k.as_str()))
+        .collect()
+}
+
+/// The transport settings (`core.sshCommand`, `core.gitProxy`, `ssh.*`,
+/// `http.proxy`, `http.<url>.proxy`, `remote.<name>.proxy`) git
+/// sees in the repository `repo_args` targets, as raw `config -z` output.
+/// `None` when git cannot answer.
+fn transport_config(real_git: &Path, repo_args: &[&str]) -> Option<String> {
+    let output = run_git_any_status(
+        real_git,
+        repo_args,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(core\.(sshcommand|gitproxy)|ssh\..*|http\.(.*\.)?proxy|remote\..*\.proxy)$",
+        ],
+    )?;
+    match output.status.code() {
+        Some(0) => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Some(1) if output.stdout.is_empty() => Some(String::new()),
+        _ => None,
+    }
 }
 
 /// A single git config value in the repository `repo_args` targets, or `None`.
@@ -6423,6 +7230,11 @@ pub struct RepoFacts {
     /// Remote name → its default branch, from `refs/remotes/<remote>/HEAD`.
     #[serde(default)]
     pub default_branches: std::collections::BTreeMap<String, String>,
+    /// Remote name → its push URLs as git spells them (after insteadOf,
+    /// pushInsteadOf and `pushurl`), so a push is judged by the repository it
+    /// writes to: the default branch above describes these URLs and no others.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub push_urls: std::collections::BTreeMap<String, Vec<String>>,
     /// The same facts for each repository named with `--repo-dir`, captured at
     /// the same moment from the same trusted git.
     ///
@@ -6434,6 +7246,19 @@ pub struct RepoFacts {
     /// level by construction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named: Vec<RepoFacts>,
+    /// `core.sshCommand`, `core.gitProxy`, `ssh.*` and the proxy keys as git reported them at
+    /// launch (`config -z` records). They pick where a push connects, so a push
+    /// is refused when they differ at gate time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport_config: String,
+    /// Absolute path of the `ssh` found in the trusted bin directories at
+    /// launch. An approved push runs it unless an ssh program was recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trusted_ssh: String,
+    /// [`TRANSPORT_ENV_VARS`] the agent started with. Set by the launch from
+    /// the child's environment.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub transport_env: std::collections::BTreeMap<String, String>,
     /// The session's managed worktree root (`$CPLT_WORKTREE_ROOT`), the only
     /// place `git worktree add` may target (#962). Baked into the wrapper:
     /// the agent can set the env var to anything.
@@ -6523,13 +7348,20 @@ impl RepoFacts {
         let (Some(dir), false) = (dir, self.project_dir.is_empty()) else {
             return false;
         };
-        match (
+        let same_dir = match (
             std::fs::canonicalize(dir),
             std::fs::canonicalize(&self.project_dir),
         ) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
-        }
+        };
+        // `-C` only moves the working directory; `GIT_DIR` in the environment
+        // still picks the repository. So the common dir must match as well.
+        same_dir
+            && (self.git_common_dir.is_empty()
+                || real_git
+                    .and_then(|git| git_common_dir(git, repo_args))
+                    .is_some_and(|d| d == self.git_common_dir))
     }
 
     /// The baked default branch of `remote`, or `None` when there is no baked
@@ -6548,6 +7380,72 @@ impl RepoFacts {
             .default_branches
             .get(remote)
             .map(String::as_str)
+    }
+
+    /// Whether the transport settings of the targeted repository match the ones
+    /// recorded at launch. A repository outside the session is held to the
+    /// launch repository's record; no git to ask fails closed.
+    fn transport_unchanged(&self, repo_args: &[&str], real_git: Option<&Path>) -> bool {
+        let Some(git) = real_git else {
+            return false;
+        };
+        let member = self.target(repo_args, Some(git)).unwrap_or(self);
+        transport_config(git, repo_args).is_some_and(|now| now == member.transport_config)
+    }
+
+    /// The first [`TRANSPORT_ENV_VARS`] entry whose value in `vars` differs
+    /// from the one recorded at launch.
+    fn changed_transport_env(
+        &self,
+        vars: impl Iterator<Item = (String, String)>,
+    ) -> Option<&'static str> {
+        let mut now = transport_env(vars);
+        // The pin an approved push sets is not a change: a pre-push hook's own
+        // `git push` inherits it.
+        if !self.transport_env.contains_key("GIT_SSH_COMMAND")
+            && now.get("GIT_SSH_COMMAND") == self.pinned_ssh_command().as_ref()
+        {
+            now.remove("GIT_SSH_COMMAND");
+        }
+        TRANSPORT_ENV_VARS
+            .iter()
+            .copied()
+            .find(|name| now.get(*name) != self.transport_env.get(*name))
+    }
+
+    /// The `GIT_SSH_COMMAND` an approved push sets: the trusted ssh, quoted.
+    fn pinned_ssh_command(&self) -> Option<String> {
+        (!self.trusted_ssh.is_empty())
+            .then(|| format!("'{}'", self.trusted_ssh.replace('\'', "'\\''")))
+    }
+
+    /// Whether the session recorded its own ssh program for the targeted
+    /// repository: `GIT_SSH`, `GIT_SSH_COMMAND` or `core.sshCommand`.
+    fn ssh_recorded(&self, repo_args: &[&str], real_git: Option<&Path>) -> bool {
+        let member = self.target(repo_args, real_git).unwrap_or(self);
+        self.transport_env.contains_key("GIT_SSH")
+            || self.transport_env.contains_key("GIT_SSH_COMMAND")
+            || member
+                .transport_config
+                .split('\0')
+                .any(|r| r.split('\n').next() == Some("core.sshcommand"))
+    }
+
+    /// Whether `remote` still pushes to the URLs captured for it at launch.
+    /// A remote with no captured URLs never matches (fail closed).
+    fn push_urls_unchanged(
+        &self,
+        remote: &str,
+        repo_args: &[&str],
+        real_git: Option<&Path>,
+    ) -> bool {
+        let (Some(member), Some(git)) = (self.target(repo_args, real_git), real_git) else {
+            return false;
+        };
+        member
+            .push_urls
+            .get(remote)
+            .is_some_and(|baked| *baked == push_urls(git, repo_args, remote))
     }
 }
 
@@ -6616,11 +7514,26 @@ fn capture_repo_facts_for(real_git: &Path, project_dir: &Path, remotes: &[String
             .to_string_lossy()
             .into_owned(),
         git_common_dir: git_common_dir(real_git, &repo_args).unwrap_or_default(),
+        transport_config: transport_config(real_git, &repo_args).unwrap_or_default(),
         ..RepoFacts::default()
     };
     for remote in remotes {
-        if let Some(branch) = resolve_default_branch(real_git, &repo_args, remote) {
+        let urls = push_urls(real_git, &repo_args, remote);
+        // `refs/remotes/<remote>/HEAD` was learned from the fetch URL. It is a
+        // fact about the push only when every push URL names that repository;
+        // a push URL set later (perhaps by an earlier session) gets no
+        // yardstick, and pushes to it fail closed until one is learned for it.
+        let fetch = run_git(real_git, &repo_args, &["remote", "get-url", "--", remote])
+            .map(|o| crate::trust::normalize_remote_url(String::from_utf8_lossy(&o.stdout).trim()));
+        let same_repo = !urls.is_empty()
+            && urls
+                .iter()
+                .all(|u| fetch.as_deref() == Some(crate::trust::normalize_remote_url(u).as_str()));
+        if same_repo && let Some(branch) = resolve_default_branch(real_git, &repo_args, remote) {
             facts.default_branches.insert(remote.clone(), branch);
+        }
+        if !urls.is_empty() {
+            facts.push_urls.insert(remote.clone(), urls);
         }
     }
     facts
@@ -7154,6 +8067,9 @@ pub fn generate_git_wrapper_script(
         && repo_facts.named.is_empty()
         && repo_facts.worktree_root.is_empty()
         && repo_facts.git_common_dir.is_empty()
+        && repo_facts.transport_env.is_empty()
+        && repo_facts.transport_config.is_empty()
+        && repo_facts.trusted_ssh.is_empty()
     {
         String::new()
     } else {
@@ -7180,6 +8096,67 @@ exec {cplt_escaped} git-gate --real-git {git_escaped} {mode_flag} {prevent_push_
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
     use super::*;
+
+    /// Runs only as the child of [`launch_and_gate_git_env_is_exact`]: real
+    /// process env, a fake git that records the env it was given.
+    #[test]
+    #[ignore = "child of launch_and_gate_git_env_is_exact"]
+    fn git_env_child() {
+        let Some(git) = std::env::var_os("CPLT_TEST_FAKE_GIT") else {
+            return;
+        };
+        if std::env::var_os("CPLT_TEST_GATE").is_some() {
+            enter_gate();
+        }
+        let _ = capture_repo_facts(Path::new(&git), Path::new("/"));
+    }
+
+    /// Launch facts get only repository-location GIT_*; the gate gets every
+    /// session GIT_*, so its queries see what the gated command will.
+    #[test]
+    fn launch_and_gate_git_env_is_exact() {
+        use std::os::unix::fs::PermissionsExt;
+        for gate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let git = dir.path().join("git");
+            std::fs::write(&git, "#!/bin/sh\nenv >> \"$0.env\"\nexit 1\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--ignored", "--exact", "gh_proxy::tests::git_env_child"])
+                .env("CPLT_TEST_FAKE_GIT", &git)
+                .env("GIT_DIR", "/loc")
+                .env("GIT_PASSWORD", "canary-pw")
+                .env("GIT_CONFIG_PARAMETERS", "'x.y=canary-cfg'")
+                .env("GIT_REFERENCE_BACKEND", "canary-refs")
+                .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1");
+            if gate {
+                cmd.env("CPLT_TEST_GATE", "1");
+            }
+            assert!(cmd.output().unwrap().status.success());
+            let seen = std::fs::read_to_string(dir.path().join("git.env")).unwrap();
+            assert!(seen.contains("GIT_DIR=/loc"), "{seen}");
+            assert!(!seen.contains("CPLT_TEST_FAKE_GIT"), "{seen}");
+            for leak in [
+                "canary-pw",
+                "canary-cfg",
+                "canary-refs",
+                "GIT_DISCOVERY_ACROSS",
+            ] {
+                assert_eq!(seen.contains(leak), gate, "gate={gate} {leak}: {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn launch_repo_lookup_gets_only_the_helper_env() {
+        let Some(git) = crate::git::trusted_git() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let before = crate::clean_env::helper_env_calls();
+        let _ = detect_current_repo(git, dir.path());
+        assert_eq!(crate::clean_env::helper_env_calls(), before + 1);
+    }
 
     /// One object, three renderings: the launch prints the block form, warn
     /// mode the same body under a label that does not say BLOCKED, and the
@@ -7467,7 +8444,7 @@ mod tests {
     #[test]
     fn default_deny_unknown_commands() {
         let parsed = ParsedCommand {
-            command: "invented-future-cmd".to_string(),
+            command: "pr".to_string(),
             subcommand: Some("destroy".to_string()),
             repo_flag: None,
             method: None,
@@ -7673,6 +8650,96 @@ mod tests {
             assert_eq!(misplaced_flag(args), Some(""), "{args:?}");
             assert!(gate(args, Path::new("."), &policy).is_err(), "{args:?}");
         }
+    }
+
+    /// #1099: built-in aliases get the canonical command's decision, and words
+    /// that are not built-ins (user aliases, extensions) are refused, under
+    /// `unknown_command = allow` too.
+    #[test]
+    fn gh_aliases_resolve_before_policy() {
+        let allow = GatePolicy {
+            unknown_command: UnknownCommandDecision::Allow,
+            ..GatePolicy::default()
+        };
+        for (alias, canonical) in [
+            (&["gist", "new", "-"][..], &["gist", "create", "-"][..]),
+            (&["pr", "new"], &["pr", "create"]),
+            (&["cs", "delete"], &["codespace", "delete"]),
+            (&["ext", "uninstall", "x"], &["extension", "remove", "x"]),
+            (&["secret", "remove", "X"], &["secret", "delete", "X"]),
+            (&["pr", "ls"], &["pr", "list"]),
+        ] {
+            let a = parse_command(alias).unwrap();
+            let c = parse_command(canonical).unwrap();
+            assert_eq!(
+                (&a.command, &a.subcommand),
+                (&c.command, &c.subcommand),
+                "{alias:?}"
+            );
+            assert_eq!(evaluate(&a).decision, evaluate(&c).decision, "{alias:?}");
+        }
+        for args in [
+            &["gist", "new", "-"][..],
+            &["cs", "delete"],
+            &["ext", "exec", "x"],
+        ] {
+            assert!(gate(args, Path::new("."), &allow).is_err(), "{args:?}");
+        }
+        // An extension runs only when listed, by its exact name; a listed name
+        // does not open built-ins, `co`, or other words.
+        let listed = vec!["dash".to_string()];
+        assert_eq!(
+            non_builtin_decision("dash", &listed).unwrap().decision,
+            Decision::Allow
+        );
+        for word in ["dashx", "Dash", "co", "my-alias", "stack"] {
+            assert_eq!(
+                non_builtin_decision(word, &listed).unwrap().decision,
+                Decision::Block,
+                "{word}"
+            );
+        }
+        assert!(non_builtin_decision("pr", &listed).is_none());
+        for args in [
+            &["co", "1"][..],
+            &["my-alias"],
+            &["some-extension", "run"],
+            &["stack", "list"],
+        ] {
+            let p = parse_command(args).unwrap();
+            assert_eq!(evaluate(&p).decision, Decision::Block, "{args:?}");
+            assert!(gate(args, Path::new("."), &allow).is_err(), "{args:?}");
+        }
+        for args in [&["help"][..], &["version"], &["a11y"]] {
+            let p = parse_command(args).unwrap();
+            assert_ne!(evaluate(&p).decision, Decision::Block, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn listed_extension_argv_puts_the_name_first() {
+        let listed = vec!["dash".to_string()];
+        let run = |a: &[&str]| listed_extension_argv_for(a, &listed);
+        let ok = |a: &[&str], repo: Option<&str>| {
+            let (argv, r) = run(a).unwrap().unwrap();
+            assert_eq!(argv[..3], ["extension", "exec", "dash"], "{a:?}");
+            assert_eq!(r.as_deref(), repo, "{a:?}");
+        };
+        ok(&["dash", "-x"], None);
+        ok(&["-R", "o/r", "dash"], Some("o/r"));
+        ok(&["-Rfoo/bar", "dash"], Some("foo/bar"));
+        ok(&["--repo=o/r", "dash"], Some("o/r"));
+        ok(&["--repo", "o/r", "dash"], Some("o/r"));
+        for a in [
+            &["--", "dash"][..],
+            &["-h", "x", "dash"],
+            &["--hostname=x", "dash"],
+            &["--repo=", "dash"],
+        ] {
+            assert!(run(a).unwrap().is_err(), "{a:?}");
+        }
+        assert!(run(&["pr", "list"]).is_none());
+        assert!(run(&["other"]).is_none());
     }
 
     #[test]
@@ -7933,8 +9000,8 @@ mod tests {
     }
 
     #[test]
-    fn api_relative_path_in_scope() {
-        // Relative paths like `pulls/67/comments` are resolved by gh to current repo
+    fn api_relative_path_is_not_in_scope() {
+        // gh sends `pulls/67/comments` to the API root, not to the cwd's repo
         let cmd = ParsedCommand {
             command: "api".to_string(),
             subcommand: None,
@@ -7945,11 +9012,11 @@ mod tests {
             api_endpoint: Some("pulls/67/comments".to_string()),
             hostname: None,
         };
-        assert!(in_scope(&cmd, "navikt/cplt", Some("navikt/cplt")));
+        assert!(!in_scope(&cmd, "navikt/cplt", Some("navikt/cplt")));
     }
 
     #[test]
-    fn api_relative_path_with_query_string_in_scope() {
+    fn api_relative_path_with_query_string_is_not_in_scope() {
         let cmd = ParsedCommand {
             command: "api".to_string(),
             subcommand: None,
@@ -7960,7 +9027,107 @@ mod tests {
             api_endpoint: Some("pulls?state=open".to_string()),
             hostname: None,
         };
-        assert!(in_scope(&cmd, "navikt/cplt", Some("navikt/cplt")));
+        assert!(!in_scope(&cmd, "navikt/cplt", Some("navikt/cplt")));
+    }
+
+    #[test]
+    fn api_top_level_reads_are_not_in_scope() {
+        let cwd = Some("navikt/cplt");
+        for ep in [
+            "repositories/123/hooks",
+            "organizations/9919/audit-log",
+            "enterprises/acme/audit-log",
+            "teams/1/members",
+            "gists",
+            "/issues",
+            "installation/repositories",
+            "app/installations",
+            "search/code?q=x",
+        ] {
+            let cmd = parse_command(&["api", ep]).unwrap();
+            assert!(!in_scope(&cmd, "navikt/cplt", cwd), "{ep}");
+        }
+        for ep in ["rate_limit", "/meta", "zen"] {
+            let cmd = parse_command(&["api", ep]).unwrap();
+            assert!(in_scope(&cmd, "navikt/cplt", cwd), "{ep}");
+            assert!(!in_scope(&cmd, "navikt/cplt", Some("other/repo")), "{ep}");
+        }
+    }
+
+    #[test]
+    fn method_override_never_downgrades_delete() {
+        for args in [
+            &[
+                "api",
+                "-X",
+                "DELETE",
+                "-H",
+                "X-HTTP-Method: GET",
+                "repos/navikt/cplt/x",
+            ][..],
+            &[
+                "api",
+                "-H",
+                "X-HTTP-Method-Override: DELETE",
+                "-H",
+                "X-HTTP-Method-Override: GET",
+                "repos/navikt/cplt/x",
+            ],
+            &[
+                "api",
+                "-H",
+                "X-HTTP-Method-Override: GET",
+                "-X",
+                "DELETE",
+                "repos/navikt/cplt/x",
+            ],
+            &[
+                "api",
+                "-H",
+                "X-HTTP-Method-Override: PATCH",
+                "-H",
+                "x-method-override: POST",
+                "repos/navikt/cplt/x",
+            ],
+        ] {
+            let cmd = parse_command(args).unwrap();
+            assert_eq!(cmd.method.as_deref(), Some("DELETE"), "{args:?}");
+            assert_eq!(
+                evaluate_with_policy(&cmd, true).decision,
+                Decision::Block,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_gh_config_sets_the_launch_data_home() {
+        set_gh_xdg_data_home(Path::new("/launch/share"));
+        let mut cmd = std::process::Command::new("/bin/true");
+        cmd.env("XDG_DATA_HOME", "/agent/share");
+        pin_gh_config(&mut cmd);
+        let got = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "XDG_DATA_HOME")
+            .and_then(|(_, v)| v);
+        assert_eq!(got, Some(std::ffi::OsStr::new("/launch/share")));
+    }
+
+    #[test]
+    fn wrapper_script_bakes_in_gh_config_dir() {
+        let script = generate_wrapper_script(
+            "/usr/bin/gh",
+            &[],
+            None,
+            "/c",
+            &crate::config::GhGuardPolicy::default(),
+            Some("/Users/u/.config/gh"),
+            Some("/Users/u/.local/share"),
+        );
+        assert!(script.contains(
+            "--no-allow-pr-merge --gh-config-dir '/Users/u/.config/gh' \
+             --gh-xdg-data-home '/Users/u/.local/share' -- \"$@\""
+        ));
     }
 
     #[test]
@@ -8089,6 +9256,8 @@ mod tests {
             Some("/usr/bin/git"),
             "/usr/local/bin/cplt",
             &crate::config::GhGuardPolicy::default(),
+            None,
+            None,
         );
         assert_eq!(
             script,
@@ -8108,7 +9277,7 @@ mod tests {
             hosts: ghe_hosts(),
             ..Default::default()
         };
-        let script = generate_wrapper_script("/usr/bin/gh", &[], None, "/c", &policy);
+        let script = generate_wrapper_script("/usr/bin/gh", &[], None, "/c", &policy, None, None);
         assert!(
             script.contains(
                 "--no-allow-pr-merge --gh-host 'github.com' --gh-host 'example.ghe.com' -- \"$@\""
@@ -8641,6 +9810,8 @@ mod tests {
             Some("/usr/bin/git"),
             "/usr/local/bin/cplt",
             &policy,
+            None,
+            None,
         );
         assert!(script.contains("/usr/bin/gh"));
         assert!(script.contains("--repo-scope 'navikt/cplt'"));
@@ -8666,11 +9837,23 @@ mod tests {
             Some("/usr/bin/git"),
             "/usr/local/bin/cplt",
             &policy,
+            None,
+            None,
         );
         assert!(
             script.contains("--allow-api-write"),
             "wrapper must bake in --allow-api-write when policy has allow_api_write=true"
         );
+    }
+
+    #[test]
+    fn wrapper_script_bakes_in_allow_extensions() {
+        let policy = crate::config::GhGuardPolicy {
+            allow_extensions: vec!["dash".to_string()],
+            ..Default::default()
+        };
+        let script = generate_wrapper_script("/usr/bin/gh", &[], None, "/c", &policy, None, None);
+        assert!(script.contains(" --allow-extension "), "{script}");
     }
 
     #[test]
@@ -8686,6 +9869,8 @@ mod tests {
                 None,
                 "/usr/local/bin/cplt",
                 &policy,
+                None,
+                None,
             );
             assert!(script.contains(flag), "{flag} missing: {script}");
         }
@@ -9297,6 +10482,8 @@ mod tests {
             &["-HX-HTTP-Method: POST"],
             &["--header", "x-http-method-override:put"],
             &["--header=X-HTTP-Method-Override: PUT"],
+            &["-H", "X_HTTP_Method_Override: PUT"],
+            &["-H", "x_method-override: DELETE"],
         ] {
             let mut args = vec!["api", "repos/o/r/pulls/1/merge"];
             args.extend_from_slice(header);
@@ -9417,6 +10604,17 @@ mod tests {
                 .unwrap();
         assert_eq!(approval.graphql_targets.len(), 1);
         assert_eq!(approval.repo_scope, None);
+        assert_eq!(approval.host_pin.as_deref(), Some("github.com"));
+        let read = [
+            "api",
+            "graphql",
+            "-f",
+            "query={ repository(owner: \"navikt\", name: \"cplt\") { pullRequests(first: 1) { nodes { number } } } }",
+        ];
+        let approval =
+            gate_with_repo_scope(&read, &GatePolicy::default(), &["navikt/cplt".into()], None)
+                .unwrap();
+        assert_eq!(approval.host_pin.as_deref(), Some("github.com"));
     }
 
     // Only exact `graphql` reaches the GraphQL checker; every other spelling of
@@ -10100,6 +11298,8 @@ mod tests {
             Some("/path/with'quote/git"),
             "/path/with\"dq/cplt",
             &policy,
+            None,
+            None,
         );
         assert!(script.contains("gh-gate"));
         // Should use single-quote escaping, no unescaped double quotes in paths
@@ -10450,6 +11650,138 @@ mod tests {
         assert!(branches(&["origin", "HEAD"]).is_none());
         assert!(branches(&["origin"]).is_none()); // bare remote, no git to probe
         assert!(branches(&[]).is_none());
+    }
+
+    #[test]
+    fn push_target_branches_refuses_non_branch_destinations() {
+        let branches = |args: &[&str]| match push_target_branches(args, None, &[]) {
+            PushTargets::Branches(b) => Some(b),
+            PushTargets::Unconstrainable => None,
+        };
+        for dst in [
+            "feat:refs/tags/v1",
+            "feat:refs/notes/x",
+            "feat:heads/release/2026",
+            "feat:tags/v1",
+        ] {
+            assert!(branches(&["origin", dst]).is_none(), "{dst}");
+        }
+        assert_eq!(
+            branches(&["origin", "feat:refs/heads/feat"]),
+            Some(vec!["feat".to_string()])
+        );
+    }
+
+    #[test]
+    fn push_is_force_counts_mirror_and_judges_deletion_by_branch() {
+        assert!(push_is_force(&["--mirror", "origin"]));
+        assert!(push_is_force(&["--prune", "origin", "feat"]));
+        assert!(!push_is_force(&["origin", ":"]));
+        assert!(!push_is_force(&["origin", ":feat"]));
+        assert!(!push_is_force(&["origin", "--delete", "feat"]));
+        let yes = |_: &str| true;
+        for args in [
+            &["origin", "--delete", "main"][..],
+            &["-d", "origin", "trunk"],
+            &["origin", ":main"],
+            &[":refs/heads/trunk"],
+            &["origin", ":refs/tags/v1"],
+            &["origin", "--delete", "tags/v1"],
+        ] {
+            assert!(
+                push_deletion_refused(args, Some("trunk"), yes).is_some(),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["origin", "--delete", "feat"][..],
+            &["origin", ":feat"],
+            &["origin", "feat:feat", ":old"],
+            &["origin", "main:main"],
+        ] {
+            assert!(
+                push_deletion_refused(args, Some("trunk"), yes).is_none(),
+                "{args:?}"
+            );
+        }
+        // Unknown default: fail closed.
+        assert!(push_deletion_refused(&["origin", ":refs/heads/feat"], None, yes).is_some());
+        // A bare name the remote does not confirm as a branch only (e.g. a tag).
+        assert!(
+            push_deletion_refused(&["origin", "--delete", "v0"], Some("main"), |_| false).is_some()
+        );
+        assert!(
+            push_deletion_refused(&["origin", ":refs/heads/v0"], Some("main"), |_| false).is_none()
+        );
+    }
+
+    #[test]
+    fn push_target_branches_fails_closed_when_config_redirects_a_named_source() {
+        let Some(git) = git_or_skip() else { return };
+        let (_tmp, repo) = scratch_repo("feat", "https://github.com/o/o.git")
+            .expect("git present: scratch repo must build");
+        let dir = repo.to_string_lossy().into_owned();
+        let repo_args = ["-C", dir.as_str()];
+        let set = |k: &str, v: Option<&str>| {
+            let mut cmd = std::process::Command::new(&git);
+            cmd.args(["-C", &dir, "config"]);
+            match v {
+                Some(v) => cmd.args([k, v]),
+                None => cmd.args(["--unset", k]),
+            };
+            assert!(cmd.status().unwrap().success());
+        };
+        let enumerated = |args: &[&str]| {
+            matches!(
+                push_target_branches(args, Some(&git), &repo_args),
+                PushTargets::Branches(_)
+            )
+        };
+        assert!(enumerated(&["origin", "feat"]));
+        for (k, v) in [
+            ("push.default", "upstream"),
+            ("push.default", "tracking"),
+            ("remote.origin.push", "refs/heads/feat:refs/heads/main"),
+            ("remote.origin.mirror", "true"),
+        ] {
+            set(k, Some(v));
+            assert!(!enumerated(&["origin", "feat"]), "{k}={v}");
+            assert!(!enumerated(&["origin"]), "{k}={v}");
+            set(k, None);
+        }
+        // An explicit destination is not remapped by config.
+        set("push.default", Some("upstream"));
+        assert!(enumerated(&["origin", "feat:feat"]));
+        set("push.default", None);
+
+        assert!(!push_forces(&["origin", "feat"], Some(&git), &repo_args));
+        set(
+            "remote.origin.push",
+            Some("+refs/heads/feat:refs/heads/feat"),
+        );
+        assert!(push_forces(&["origin", "feat"], Some(&git), &repo_args));
+        set("remote.origin.push", None);
+        set("remote.origin.mirror", Some("true"));
+        assert!(push_forces(&["origin"], Some(&git), &repo_args));
+    }
+
+    #[test]
+    fn send_pack_refused_under_force_push_prevention_and_lfs_push_under_push_prevention() {
+        let send = ["send-pack", "--force", "origin", "HEAD:refs/heads/x"];
+        assert!(gate_git_t(&send, false, true, false, &[], None).is_err());
+        assert!(gate_git_t(&send, false, false, false, &[], None).is_ok());
+        assert!(
+            gate_git_t(
+                &["lfs", "push", "origin", "x"],
+                true,
+                true,
+                false,
+                &[],
+                None
+            )
+            .is_err()
+        );
+        assert!(gate_git_t(&["lfs", "ls-files"], true, true, false, &[], None).is_ok());
     }
 
     #[test]
@@ -12112,21 +13444,21 @@ mod tests {
             &["push", "--set-upstream", "origin", "agent/fix-123"][..],
             &["push", "--no-verify", "origin", "agent/fix-123"][..],
             &["push", "--atomic", "--signed", "origin", "agent/fix-123"][..],
-            &[
-                "push",
-                "--receive-pack=/usr/bin/git-receive-pack",
-                "origin",
-                "agent/fix-123",
-            ][..],
-            &[
-                "push",
-                "--exec=/usr/bin/git-receive-pack",
-                "origin",
-                "agent/fix-123",
-            ][..],
             &["push", "origin", "--", "agent/fix-123"][..],
         ] {
             assert!(gate(args, &[]).is_ok(), "{args:?} must stay allowed");
+        }
+        // A custom receive-pack program decides which repository is written to.
+        for opt in [
+            "--receive-pack=/usr/bin/git-receive-pack",
+            "--exec=/usr/bin/git-receive-pack",
+            "--receive-pack",
+            "--exec",
+        ] {
+            assert!(
+                gate(&["push", opt, "origin", "agent/fix-123"], &[]).is_err(),
+                "{opt} must be refused"
+            );
         }
 
         // Refspecs stay refspecs from the second positional on.
@@ -13195,6 +14527,194 @@ mod tests {
         assert_eq!(launch_repo(&git, &repo).as_deref(), Ok("o/o"));
     }
 
+    /// Push config the guard cannot model is named; ordinary remotes are not.
+    #[test]
+    fn unsafe_push_config_flags_programs_and_odd_spellings() {
+        let Some((_tmp, repo)) =
+            scratch_repo_with_default("trunk", "https://github.com/o/o.git", "trunk")
+        else {
+            return; // no git available
+        };
+        let git = which_git().unwrap();
+        let dir = repo.to_string_lossy().into_owned();
+        let args = ["-C", dir.as_str()];
+        assert_eq!(unsafe_push_config(&git, &args), None);
+        for (key, value) in [
+            ("remote.origin.receivepack", "git-receive-pack"),
+            ("remote.origin.uploadpack", "git-upload-pack"),
+            ("remote.origin.vcs", "x"),
+            ("remote.origin.pushurl", "https://github.com/o/o.git "),
+            ("remote.origin.pushurl", "a\nb"),
+            ("url. https://github.com/o/.pushinsteadof", "x"),
+        ] {
+            assert!(run_in(&git, &repo, &["config", key, value]), "{key}");
+            assert!(
+                unsafe_push_config(&git, &args).is_some(),
+                "{key}={value:?} must be flagged"
+            );
+            assert!(run_in(&git, &repo, &["config", "--unset-all", key]));
+        }
+        assert_eq!(unsafe_push_config(&git, &args), None);
+        // A git that cannot answer is not proof of safety.
+        assert!(unsafe_push_config(Path::new("/nonexistent/git"), &args).is_some());
+        let failing = repo.join("failing-git.sh");
+        std::fs::write(&failing, "#!/bin/sh\nexit 128\n").unwrap();
+        std::fs::set_permissions(
+            &failing,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(unsafe_push_config(&failing, &args).is_some());
+    }
+
+    /// Under protect_default_branch_only a session may not set any remote's
+    /// push URL; reads and other modes are unaffected.
+    #[test]
+    fn protect_mode_refuses_push_url_writes() {
+        for args in [
+            &["remote", "set-url", "--push", "upstream", "u"][..],
+            &["config", "remote.upstream.pushurl", "u"][..],
+            &["config", "--add", "remote.upstream.pushurl", "u"][..],
+            // Abbreviated long option, which git accepts as --push.
+            &["remote", "set-url", "--pus", "upstream", "u"][..],
+            // A new fetch URL would be recorded next launch next to the
+            // default branch learned for the old one.
+            &["remote", "set-url", "upstream", "u"][..],
+            &["config", "remote.upstream.url", "u"][..],
+        ] {
+            assert!(
+                gate_git_t(args, true, true, true, &[], None).is_err(),
+                "{args:?}"
+            );
+            assert!(
+                gate_git_t(args, true, true, false, &[], None).is_ok(),
+                "{args:?} outside protect mode"
+            );
+        }
+        for args in [
+            &["config", "--get", "remote.upstream.pushurl"][..],
+            &["remote", "get-url", "upstream"][..],
+        ] {
+            assert!(
+                gate_git_t(args, true, true, true, &[], None).is_ok(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_ssh_url_matches_git_ssh_forms() {
+        for u in [
+            "ssh://h/x.git",
+            "git+ssh://h/x",
+            "git@github.com:o/r.git",
+            "h:x",
+        ] {
+            assert!(is_ssh_url(u), "{u}");
+        }
+        for u in [
+            "https://h/x",
+            "/srv/x.git",
+            "./a:b",
+            "file:///x",
+            "../x.git",
+        ] {
+            assert!(!is_ssh_url(u), "{u}");
+        }
+    }
+
+    /// Transport settings pick where an ssh:// push connects with its URL
+    /// unchanged, so a push is refused once they differ from launch.
+    #[test]
+    fn a_changed_transport_setting_refuses_the_push() {
+        let Some((_tmp, repo)) =
+            scratch_repo_with_default("main", "ssh://git@github.com/o/o.git", "main")
+        else {
+            return; // no git available
+        };
+        let git = which_git().unwrap();
+        make_branches(&git, &repo, &["feature"]);
+        let mut facts = capture_repo_facts(&git, &repo);
+        facts.trusted_ssh = "/usr/bin/ssh".to_string();
+        let dir = repo.to_string_lossy().into_owned();
+        let push = |facts: &RepoFacts| {
+            gate_git(
+                &["-C", dir.as_str(), "push", "origin", "feature"],
+                true,
+                true,
+                true,
+                &[],
+                Some(&git),
+                facts,
+            )
+        };
+        assert!(push(&facts).is_ok(), "unchanged transport must not refuse");
+        for (key, value) in [
+            ("core.sshCommand", "/x/ssh"),
+            ("core.gitProxy", "/x/proxy"),
+            ("ssh.variant", "simple"),
+            ("http.proxy", "http://127.0.0.1:1"),
+            ("http.https://github.com/.proxy", "http://127.0.0.1:1"),
+            ("remote.origin.proxy", "http://127.0.0.1:1"),
+        ] {
+            assert!(run_in(&git, &repo, &["config", key, value]));
+            let err = push(&facts).expect_err(key);
+            assert!(
+                err.headline.contains("transport"),
+                "{key}: {}",
+                err.headline
+            );
+            assert!(run_in(&git, &repo, &["config", "--unset", key]));
+            assert!(push(&facts).is_ok(), "{key} restored");
+        }
+        // The command-line form is refused before any push runs.
+        assert!(
+            gate_git_t(
+                &["-c", "core.sshCommand=/x/ssh", "status"],
+                true,
+                true,
+                true,
+                &[],
+                None
+            )
+            .is_err()
+        );
+        for args in [
+            &["-c", "http.proxy=http://x", "status"][..],
+            &["-c", "http.https://github.com/.proxy=http://x", "status"],
+            &["--config-env=http.proxy=VAR", "status"],
+            &["--config-env", "HTTP.Proxy=VAR", "status"],
+        ] {
+            assert!(
+                gate_git_t(args, true, true, true, &[], None).is_err(),
+                "{args:?}"
+            );
+        }
+        // Other http settings stay allowed.
+        assert!(
+            gate_git_t(
+                &["-c", "http.sslVerify=true", "status"],
+                true,
+                true,
+                true,
+                &[],
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            gate_git_t(
+                &["-c", "ssh.variant=simple", "status"],
+                true,
+                true,
+                true,
+                &[],
+                None
+            )
+            .is_err()
+        );
+    }
+
     /// The advisory, verbatim: default branch `trunk`, stock configuration.
     /// `git push origin trunk` is refused; the agent rewrites
     /// `refs/remotes/origin/HEAD` (an ordinary ref file, `symbolic-ref` is an
@@ -13309,7 +14829,7 @@ mod tests {
         .expect_err("no baked default branch must refuse, not fall back to allowing")
         .to_string();
         assert!(
-            err.contains("could not be determined when this session started"),
+            err.contains("could not be determined for the URL it pushes to"),
             "the refusal must name the missing launch-time fact, got: {err}"
         );
     }
@@ -14312,6 +15832,21 @@ mod tests {
             &RepoFacts::default(),
         );
         assert!(!empty.contains("--repo-facts"), "got: {empty}");
+        // Each launch record alone is enough to bake the facts.
+        for set in [
+            |f: &mut RepoFacts| f.transport_config = "core.sshcommand\nx\0".to_string(),
+            |f: &mut RepoFacts| f.trusted_ssh = "/usr/bin/ssh".to_string(),
+            |f: &mut RepoFacts| {
+                f.transport_env
+                    .insert("GIT_SSH".to_string(), "x".to_string());
+            },
+        ] {
+            let mut facts = RepoFacts::default();
+            set(&mut facts);
+            let script =
+                generate_git_wrapper_script("/usr/bin/git", "/usr/local/bin/cplt", &policy, &facts);
+            assert!(script.contains("--repo-facts='"), "got: {script}");
+        }
     }
 
     #[test]

@@ -26,8 +26,8 @@ mod e2e_tests {
     use crate::common::{
         bare_origin_repo, binary_path, cplt_cmd, cplt_cmd_with_ambient_config, cplt_local,
         fake_agent, git_cmd, git_ok, hold_port, home_temp_dir, make_config_home,
-        processes_with_env, project_dir, real_home, sandbox_usable, scratch_home, shim_cmd,
-        signal_group, temp_repo,
+        processes_with_env, project_dir, sandbox_usable, scratch_home, shim_cmd, signal_group,
+        temp_repo,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -225,6 +225,93 @@ mod e2e_tests {
         );
     }
 
+    /// gh's config dir moved into the project is refused at launch, also
+    /// through a link from outside the project; the default location is not.
+    #[test]
+    fn e2e_gh_config_dir_in_writable_tree_is_refused() {
+        let project = project_dir().join("target/e2e-ghcfg");
+        let gh = project.join("gh");
+        std::fs::create_dir_all(&gh).unwrap();
+        let link = scratch_home().join("linked-gh");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&gh, &link).unwrap();
+        for (var, val) in [
+            ("GH_CONFIG_DIR", gh.clone()),
+            ("GH_CONFIG_DIR", link.clone()),
+            ("XDG_DATA_HOME", project.clone()),
+        ] {
+            let out = cplt_cmd()
+                .args(["--print-profile"])
+                .env(var, &val)
+                .current_dir(&project)
+                .output()
+                .expect("binary should run");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{var}={}", val.display());
+            assert!(stderr.contains("writable inside the sandbox"), "{stderr}");
+        }
+        let out = cplt_cmd()
+            .args(["--print-profile"])
+            .current_dir(&project)
+            .output()
+            .expect("binary should run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A relative gh dir value is refused, never skipped.
+    #[test]
+    fn e2e_gh_relative_dir_is_refused() {
+        for var in ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            let out = cplt_cmd()
+                .args(["--print-profile"])
+                .env(var, "rel/dir")
+                .current_dir(project_dir())
+                .output()
+                .expect("binary should run");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{var}: {stderr}");
+            assert!(stderr.contains("is a relative path"), "{var}: {stderr}");
+        }
+    }
+
+    /// The default gh dirs are checked too when HOME is not itself writable.
+    #[test]
+    fn e2e_gh_default_dir_write_grant_is_refused() {
+        let home = home_temp_dir("ghdefault");
+        for sub in [".config/gh", ".local/share/gh"] {
+            let dir = home.path().join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = cplt_cmd()
+                .args(["--print-profile", "--allow-write"])
+                .arg(&dir)
+                .env("HOME", home.path())
+                .current_dir(project_dir())
+                .output()
+                .expect("binary should run");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{sub}: {stderr}");
+            assert!(
+                stderr.contains("writable inside the sandbox"),
+                "{sub}: {stderr}"
+            );
+        }
+        let out = cplt_cmd()
+            .args(["--print-profile"])
+            .env("HOME", home.path())
+            .current_dir(project_dir())
+            .output()
+            .expect("binary should run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn e2e_print_profile_blocks_sensitive_dirs() {
         let output = cplt_cmd()
@@ -242,6 +329,72 @@ mod e2e_tests {
                 "profile should deny {dir}.\nstdout: {stdout}"
             );
         }
+    }
+
+    /// Every file and directory under `root`, relative to it.
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(p.clone());
+                }
+                out.push(p.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// #1198, #1215, #1220: inspect commands write nothing to HOME or any
+    /// XDG dir. `--print-profile` runs on an empty HOME, so a scratch dir,
+    /// agent dir, MCP temp base or gh state it created would show. `cplt
+    /// check` runs live probes, so it gets a real scratch dir (removed on
+    /// drop) and stages a probe binary in `~/.cache`; both bases exist on any
+    /// used machine and are made before it runs, so only new files count.
+    #[test]
+    fn e2e_inspect_commands_leave_home_untouched() {
+        let tmp = crate::common::home_temp_dir("inspect");
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        // Its own repo: `home_temp_dir` sits in the developer's HOME, which
+        // may itself be a checkout the project would otherwise resolve to.
+        assert!(crate::common::git_ok(&project, &["init", "--quiet"]));
+        let run = |args: &[&str]| {
+            let before = tree(&root);
+            let out = cplt_cmd()
+                .args(args)
+                .current_dir(&project)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .env("XDG_RUNTIME_DIR", root.join("run"))
+                // The probe shell must not pick up the developer's tool
+                // managers (mise writes its own state on start).
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .output()
+                .expect("binary should run");
+            assert!(
+                out.status.success(),
+                "{args:?} failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(tree(&root), before, "{args:?} wrote to the host");
+        };
+        run(&["--print-profile"]);
+        run(&["--agent", "claude", "--print-profile"]);
+        assert!(!home.join(".claude").exists() && !home.join(".claude.json").exists());
+        std::fs::create_dir_all(home.join(".cache")).unwrap();
+        std::fs::create_dir_all(cplt::scratch::ScratchDir::base(&home)).unwrap();
+        run(&["check"]);
     }
 
     #[test]
@@ -318,7 +471,8 @@ mod e2e_tests {
             .expect("tempdir");
         let xdg = tmp.path().join("xdg");
         let output = cplt_cmd()
-            .args(["--print-profile", "--agent", "opencode"])
+            // gh guard off: XDG_CONFIG_HOME sits in the project on purpose.
+            .args(["--print-profile", "--agent", "opencode", "--no-gh-guard"])
             .env("XDG_CONFIG_HOME", &xdg)
             .current_dir(project_dir())
             .output()
@@ -502,9 +656,11 @@ mod e2e_tests {
         assert!(output.status.success(), "{stderr}");
         assert!(
             stderr.contains(&format!(
-                "allow.read {} overlaps deny.paths {}: the deny wins",
+                "allow.read {} overlaps deny.paths {}: {} is denied and the rest of {} stays granted",
                 outer.display(),
-                inner.display()
+                inner.display(),
+                inner.display(),
+                outer.display()
             )),
             "{stderr}"
         );
@@ -599,6 +755,198 @@ mod e2e_tests {
             output.status.success(),
             "--doctor should exit 0 when copilot is installed.\nstderr: {stderr}"
         );
+    }
+
+    /// The launcher's exec-time argv and environment stay readable by any
+    /// same-user process, sandboxed or not. A value exported to cplt must not
+    /// appear there: cplt re-execs itself with an empty environment first.
+    #[test]
+    fn e2e_launcher_procargs_hold_no_exported_value() {
+        require_sandbox!();
+        let home = crate::common::make_config_home("clean-env");
+        let repo = crate::common::temp_repo("navikt/probe");
+        // Needle and marker are assembled in the script: the parent's argv
+        // carries the script text, so a literal would always match.
+        let script = r#"/usr/bin/python3 -I -c '
+import ctypes, os
+mib = (ctypes.c_int * 3)(1, 49, os.getppid())
+n = ctypes.c_size_t(1 << 20)
+b = ctypes.create_string_buffer(n.value)
+assert ctypes.CDLL(None).sysctl(mib, 3, b, ctypes.byref(n), None, 0) == 0
+raw = b.raw[: n.value]
+print("parent-is-cplt" if b"--__cplt-" + b"env-fd" in raw else "parent-unknown")
+print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
+'"#;
+        let out = crate::common::cplt_local(&home, repo.path())
+            .args([
+                "--yes",
+                "--no-validate",
+                "--quiet",
+                "--agent",
+                "shell",
+                "--",
+                "-c",
+                script,
+            ])
+            .env("CPLT_TEST_CANARY", "canary-7f3e")
+            .output()
+            .expect("cplt should run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let ctx = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("parent-is-cplt"), "{ctx}");
+        assert!(
+            stdout.contains("clean") && !stdout.contains("LEAK"),
+            "{ctx}"
+        );
+    }
+
+    /// Scans every process while a launch runs: apart from the launcher's
+    /// own first image and its pipe writer (the stated window), nothing cplt
+    /// starts may carry an exported value. Sampling, so it catches a leaking
+    /// spawn often rather than always; the per-site tests are exact.
+    #[test]
+    fn e2e_no_process_started_by_a_launch_carries_an_exported_value() {
+        require_sandbox!();
+        let home = crate::common::make_config_home("clean-env-scan");
+        let repo = crate::common::temp_repo("navikt/probe");
+        for _ in 0..3 {
+            let mut child = crate::common::cplt_local(&home, repo.path())
+                .args([
+                    "--yes",
+                    "--no-validate",
+                    "--quiet",
+                    "--agent",
+                    "shell",
+                    "--",
+                    "-c",
+                    "sleep 1",
+                ])
+                .env("CPLT_TEST_CANARY", "canary-7f3e")
+                .env("GIT_PASSWORD", "canary-7f3e")
+                .env("GIT_ASKPASS", "/nonexistent/canary-7f3e")
+                .env("GIT_CONFIG_PARAMETERS", "'x.y=canary-7f3e'")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("cplt should run");
+            let launcher = child.id().to_string();
+            while child.try_wait().unwrap().is_none() {
+                let ps = Command::new("/bin/ps")
+                    .args(["-E", "-axww", "-o", "pid=,ppid=,command="])
+                    .output()
+                    .expect("ps runs");
+                let text = String::from_utf8_lossy(&ps.stdout);
+                let rows: Vec<(&str, &str, &str)> = text
+                    .lines()
+                    .filter_map(|l| {
+                        let mut f = l.split_whitespace();
+                        Some((f.next()?, f.next()?, l))
+                    })
+                    .collect();
+                // Only what the launcher started: other processes on this
+                // machine may name the canary in their argv.
+                let mut tree = vec![launcher.as_str()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for (pid, ppid, _) in &rows {
+                        if tree.contains(ppid) && !tree.contains(pid) {
+                            tree.push(pid);
+                            grew = true;
+                        }
+                    }
+                }
+                let bin = binary_path();
+                for (pid, _, line) in &rows {
+                    // The stated window: the launcher's first image and the
+                    // pipe writer forked from it (same binary, no marker).
+                    let cmd = line.split_whitespace().nth(2).unwrap_or("");
+                    let writer = Path::new(cmd) == bin && !line.contains("--__cplt-env-fd");
+                    if *pid != launcher && !writer && tree.contains(pid) {
+                        assert!(
+                            !line.contains("canary-7f3e"),
+                            "a spawn carries the exported value: {line}\nlauncher {launcher}, tree {tree:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A re-exec that cannot happen is reported, and the launch goes on.
+    #[test]
+    fn e2e_failed_clean_env_reexec_warns_and_continues() {
+        let out = cplt_cmd()
+            .arg("--version")
+            .env("CPLT_TEST_FAIL_REEXEC", "1")
+            .output()
+            .expect("cplt should run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("the launcher kept the full environment"),
+            "{stderr}"
+        );
+    }
+
+    /// The environment travels on a pipe, never as a file: with a TMPDIR no
+    /// one can create files in, the re-exec still succeeds and leaves nothing.
+    #[test]
+    fn e2e_clean_env_reexec_creates_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir_in(crate::common::real_home()).expect("tempdir");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let out = cplt_cmd()
+            .arg("--version")
+            .env("TMPDIR", tmp.path())
+            .output()
+            .expect("cplt should run");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("kept the full environment"), "{stderr}");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// Read from outside the sandbox: the launcher's exec-time environment,
+    /// by pid, while the session runs.
+    #[test]
+    fn e2e_launcher_procargs_read_by_the_harness_hold_no_exported_value() {
+        require_sandbox!();
+        let home = crate::common::make_config_home("clean-env-ps");
+        let repo = crate::common::temp_repo("navikt/probe");
+        let mut child = crate::common::cplt_local(&home, repo.path())
+            .args([
+                "--yes",
+                "--no-validate",
+                "--quiet",
+                "--agent",
+                "shell",
+                "--",
+                "-c",
+                "echo ready; read _",
+            ])
+            .env("CPLT_TEST_CANARY", "canary-7f3e")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("cplt should run");
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let ps = Command::new("/bin/ps")
+            .args(["-E", "-ww", "-o", "command=", "-p", &child.id().to_string()])
+            .output()
+            .expect("ps runs");
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let seen = String::from_utf8_lossy(&ps.stdout);
+        assert!(seen.contains("--__cplt-env-fd"), "not the launcher: {seen}");
+        assert!(!seen.contains("canary-7f3e"), "{seen}");
     }
 
     /// #1121: an HTTPS GitHub remote with the gh guard off and no helper gets
@@ -958,17 +1306,17 @@ mod e2e_tests {
 
     #[test]
     fn e2e_doctor_hides_the_home_directory() {
-        // Real HOME, opted in: the checkout must sit under the HOME doctor
-        // shortens to `~`. Doctor writes no launch state.
+        // A project under the scratch HOME doctor shortens to `~`; doctor's
+        // version probes must not fill the real HOME's agent caches (#1273).
+        let proj = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
         let output = cplt_cmd()
-            .env("HOME", real_home())
             .args(["--agent", "shell", "doctor"])
-            .current_dir(project_dir())
+            .current_dir(proj.path())
             .output()
             .expect("binary should run");
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let home = std::env::var("HOME").expect("HOME");
+        let home = crate::common::scratch_home().display().to_string();
         // Paths under HOME print as ~/… so the output can be pasted publicly.
         // Findings may legitimately name absolute paths outside HOME.
         assert!(
@@ -979,11 +1327,12 @@ mod e2e_tests {
 
     #[test]
     fn e2e_doctor_verbose_prints_the_inventory() {
-        // Real HOME, opted in, for the same reason as the test above.
+        // A project under the scratch HOME doctor shortens to `~`; doctor's
+        // version probes must not fill the real HOME's agent caches (#1273).
+        let proj = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
         let output = cplt_cmd()
-            .env("HOME", real_home())
             .args(["--agent", "shell", "doctor", "--verbose"])
-            .current_dir(project_dir())
+            .current_dir(proj.path())
             .output()
             .expect("binary should run");
 
@@ -1003,7 +1352,7 @@ mod e2e_tests {
             "Copilot-only auth lines shown for the shell.\nstdout: {stdout}"
         );
         // --verbose is what gets attached to bug reports: paste-safe too.
-        let home = std::env::var("HOME").expect("HOME");
+        let home = crate::common::scratch_home().display().to_string();
         assert!(
             !stdout.contains(&home),
             "--verbose must not print the home directory.\nstdout: {stdout}"
@@ -2915,7 +3264,15 @@ mod e2e_tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("io.example__fake-mcp.json"), spec.to_string()).unwrap();
             let out = cplt_cmd()
-                .args(["--agent", "copilot", "mcp", "status", "--json"])
+                // gh guard off: XDG_CONFIG_HOME sits in a writable tree on purpose.
+                .args([
+                    "--agent",
+                    "copilot",
+                    "--no-gh-guard",
+                    "mcp",
+                    "status",
+                    "--json",
+                ])
                 .env("HOME", &home_path)
                 .env("XDG_CONFIG_HOME", xdg)
                 .current_dir(project_dir())
@@ -4493,6 +4850,41 @@ mod e2e_tests {
         for port in ["5432", "55432", "8099", "8100"] {
             assert!(content.contains(port), "{port} missing: {content}");
         }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A home-scope `allow.write` in a repo proposal needs `--force`.
+    #[test]
+    fn e2e_config_set_repo_home_scope_write_needs_force() {
+        let repo = make_repo_dir("set-repo-home-write");
+        let home = std::env::var("HOME").unwrap();
+        let run = |extra: &[&str]| {
+            cplt_cmd()
+                .args(["config", "set", "--repo", "allow.write", &home])
+                .args(extra)
+                .current_dir(&repo)
+                .output()
+                .expect("should run")
+        };
+        let out = run(&[]);
+        assert!(!out.status.success(), "must need --force");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--force"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !repo.join(".cplt.toml").exists()
+                || !std::fs::read_to_string(repo.join(".cplt.toml"))
+                    .unwrap()
+                    .contains(&home)
+        );
+        let out = run(&["--force"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -13379,6 +13771,7 @@ paths = [
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/opencode_stub.py");
             #[allow(clippy::disallowed_methods)] // absolute path
             let mut stub = std::process::Command::new("/usr/bin/python3")
+                .env("HOME", crate::common::scratch_home())
                 .arg("-I")
                 .arg(script)
                 .arg(&log)
@@ -14220,7 +14613,15 @@ mod agent_stubs {
         let out = cplt_cmd()
             .arg("--allow-write")
             .arg(h.join(".config"))
-            .args(["--no-quiet", "exec", "--", "/bin/echo", "ok"])
+            // gh guard off: the ~/.config grant would trip its config-dir refusal.
+            .args([
+                "--no-gh-guard",
+                "--no-quiet",
+                "exec",
+                "--",
+                "/bin/echo",
+                "ok",
+            ])
             .current_dir(&proj)
             .env("HOME", &h)
             .env("XDG_CONFIG_HOME", h.join(".config"))
@@ -14328,7 +14729,15 @@ mod agent_stubs {
         // warning line names the layer's own remedy.
         let launch_err = |pre: &[&str]| {
             let mut args = pre.to_vec();
-            args.extend(["--no-quiet", "exec", "--", "/bin/echo", "ok"]);
+            // gh guard off: grants over ~/.config would trip its config-dir refusal.
+            args.extend([
+                "--no-gh-guard",
+                "--no-quiet",
+                "exec",
+                "--",
+                "/bin/echo",
+                "ok",
+            ]);
             let out = cplt(&args);
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
             assert!(out.status.success(), "{err}");
@@ -14707,6 +15116,48 @@ mod agent_stubs {
         });
     }
 
+    /// #1219: the launch pre-creates agent dirs, never a file grant: a
+    /// `~/.claude.json` made as a directory breaks Claude.
+    #[test]
+    fn claude_launch_never_makes_claude_json_a_dir() {
+        if !sandbox_usable() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-stub-")
+            .tempdir_in(scratch_home())
+            .unwrap();
+        let h = std::fs::canonicalize(dir.path()).unwrap();
+        let proj = h.join("work/proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        assert!(git_ok(&proj, &["init", "-q"]));
+        let bin = h.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("claude");
+        std::fs::write(&stub, STUB).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = cplt_cmd();
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        let o = cmd
+            .current_dir(&proj)
+            .env("HOME", &h)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .args(["--yes", "--agent", "claude", "--", "exit 0"])
+            .output()
+            .expect("cplt should run");
+        assert!(
+            o.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(h.join(".claude").is_dir(), "the dir grant is pre-created");
+        assert!(
+            !h.join(".claude.json").is_dir(),
+            "~/.claude.json made a dir"
+        );
+    }
+
     /// #972: with the brief on, the fake `claude` gets
     /// `--append-system-prompt-file <scratch>/CPLT_BRIEF.md` first and can read
     /// it; a user's own `--append-system-prompt` is kept and cplt adds none.
@@ -14779,7 +15230,8 @@ mod agent_stubs {
             agent: "copilot",
             bin: "copilot",
             writable: &[".copilot", ".copilot/session-state"],
-            read_only: &[".copilot/settings.json", ".copilot/mcp-config.json"],
+            // settings.json is writable since #1282.
+            read_only: &[".copilot/mcp-config.json", ".copilot/.nav-pilot-state.json"],
             extra_args: "--no-auto-update ",
         });
     }

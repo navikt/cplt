@@ -81,9 +81,7 @@ fn parse_value_for_key(
                     item.trim().to_string()
                 };
                 refuse_private_domain_ip(key_info, &item)?;
-                if is_gh_hosts_key(key_info) {
-                    super::validation::validate_gh_host(&item)?;
-                }
+                validate_gh_element(key_info, &item)?;
                 arr.push(item);
             }
             Ok(toml_edit::Value::Array(arr))
@@ -117,8 +115,12 @@ fn is_private_domains_key(key_info: &ConfigKeyInfo) -> bool {
     (key_info.section, key_info.key) == ("proxy", "allow_private_domains")
 }
 
-fn is_gh_hosts_key(key_info: &ConfigKeyInfo) -> bool {
-    (key_info.section, key_info.key) == ("gh_guard", "hosts")
+fn validate_gh_element(key_info: &ConfigKeyInfo, item: &str) -> Result<(), ConfigError> {
+    match (key_info.section, key_info.key) {
+        ("gh_guard", "hosts") => super::validation::validate_gh_host(item),
+        ("gh_guard", "allow_extensions") => super::validation::validate_gh_extension(item),
+        _ => Ok(()),
+    }
 }
 
 /// Parse a single element value for appending to an array.
@@ -170,8 +172,8 @@ fn parse_element(
                     key_info.section, key_info.key
                 )));
             }
-            if !removing && is_gh_hosts_key(key_info) {
-                super::validation::validate_gh_host(value)?;
+            if !removing {
+                validate_gh_element(key_info, value)?;
             }
             // A `*` in a domain matches nothing: matching is exact host plus
             // subdomains, with no glob syntax (#481). For a file, cplt warns
@@ -408,6 +410,27 @@ pub fn unset_value_in_doc(doc: &mut toml_edit::DocumentMut, key_info: &ConfigKey
     }
 }
 
+/// Why an `allow.write` grant is marked dangerous, if it is: a broader grant
+/// over the known login and autostart paths, or one on such a path.
+pub fn home_scope_write_reason(value: &str) -> Option<&'static str> {
+    let home = std::env::var("HOME").ok()?;
+    let path = super::expand_tilde(value);
+    if !path.is_absolute() {
+        return None;
+    }
+    match crate::sandbox::host_persistence_grant(std::path::Path::new(&home), &path)? {
+        crate::sandbox::PersistenceGrant::Broader => Some(
+            "is dangerous: it covers your home directory's login and autostart files. cplt keeps \
+             the known ones read-only (best effort, not a guarantee), and everything else under \
+             it is writable",
+        ),
+        crate::sandbox::PersistenceGrant::Explicit => Some(
+            "is dangerous: it is a known login or autostart path. cplt honours the grant, so the \
+             agent can write code there that runs on the host outside the sandbox",
+        ),
+    }
+}
+
 /// Returns the security confirmation required to write `value`, if any.
 ///
 /// This is shared by the scriptable config command and interactive settings UI
@@ -427,6 +450,12 @@ pub fn security_confirmation(key_info: &ConfigKeyInfo, value: &str, unset: bool)
                 enabled.join(", ")
             ));
         }
+    }
+    if key_info.section == "allow"
+        && key_info.key == "write"
+        && let Some(reason) = home_scope_write_reason(value)
+    {
+        return Some(reason.to_string());
     }
     if key_info.dangerous
         && (value == "true"
@@ -723,7 +752,17 @@ mod tests {
     #[test]
     fn allow_private_domains_refuses_ip_aliases_at_set() {
         let info = lookup_key("proxy.allow_private_domains").unwrap();
-        for bad in ["10.1", "0x0a.1.2.3", "012.0.0.1", "167772161", "10.0.0.5"] {
+        for bad in [
+            "10.1",
+            "0x0a.1.2.3",
+            "012.0.0.1",
+            "167772161",
+            "10.0.0.5",
+            // #1113: IPv6 literals in each form.
+            "fd00::1",
+            "[::1]",
+            "fe80::1%lo0",
+        ] {
             let mut doc = "".parse::<toml_edit::DocumentMut>().unwrap();
             let err = set_value_in_doc(&mut doc, info, bad)
                 .unwrap_err()
@@ -943,6 +982,22 @@ mod tests {
         unset_value_in_doc(&mut doc, info);
         let result = doc.to_string();
         assert!(result.contains("validate = true"));
+    }
+
+    #[test]
+    fn security_confirmation_marks_home_scope_write_grants() {
+        crate::with_env_lock_no_xdg(|| {
+            let write = lookup_key("allow.write").unwrap();
+            for v in ["~", "~/Library", "~/.config", "/"] {
+                let r = security_confirmation(write, v, false).unwrap();
+                assert!(r.contains("best effort"), "{v}: {r}");
+            }
+            let r = security_confirmation(write, "~/Library/LaunchAgents", false).unwrap();
+            assert!(r.contains("honours the grant"), "{r}");
+            assert!(security_confirmation(write, "~/.zshrc.zwc", false).is_none());
+            assert!(security_confirmation(write, "~/Repos/x", false).is_none());
+            assert!(security_confirmation(write, "~", true).is_none());
+        });
     }
 
     #[test]

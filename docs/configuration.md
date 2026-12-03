@@ -98,6 +98,7 @@ Ids are stable and add-only. A warning without its own id is reported as `warn.u
 | `warn.managed-unsettled` | the managed-config check could not settle at exit |
 | `warn.copilot-trusted-folder` | the session added a Copilot trustedFolders entry |
 | `warn.bubblewrap-unavailable` | bubblewrap unavailable, Landlock + seccomp only |
+| `warn.bubblewrap-overlay-link` | a read-only mount lands on a symlink's target |
 | `warn.session-summary-path-refused` | CPLT_SESSION_SUMMARY path refused |
 | `warn.session-summary-hosts-malformed` | CPLT_SESSION_SUMMARY_HOSTS had malformed entries |
 | `warn.unclassified` | a warning that has no stable id yet |
@@ -555,13 +556,14 @@ Nested repositories are found by a bounded scan (three levels, 20 000
 directories), as for `.git/hooks`. A hard link to `.git/config` from the
 writable tree fails with `EXDEV`, because the bound file is its own mount.
 With `extensions.worktreeConfig` on, a `config.worktree` that does not exist at
-launch is not bound, so the agent can create one. Linked worktree directories
+launch is masked with `/dev/null` when `sandbox.mask_missing_deny_paths` is true.
+With that key off it is not bound, so the agent can create one. Linked worktree directories
 under `.git/worktrees` are pinned, so `git worktree remove` and `prune` fail in
 the session.
 
 ## Worktrees for sub-agents (`sandbox.allow_git_worktrees`)
 
-Off by default, macOS only, since 2026.09.24-164900-53d4462. When on, cplt
+Off by default. Works on macOS, and on Linux with Bubblewrap 0.8 or later. When on, cplt
 gives the session one directory outside your checkout where sub-agents can
 create Git worktrees for parallel work:
 
@@ -603,7 +605,7 @@ policy, checks the private checkout, and publishes it atomically. It:
   is never replaced;
 - also refuses dangling symlinks and symlink targets with `..` after a named
   component, matching the launch/exit checks;
-- creates no branch, so a refused or failed request leaves no ref behind.
+- creates a branch only when you pass `-b`, and deletes it again if the request fails before publishing, so a refused or failed request leaves no ref behind.
 
 `cplt worktree remove` takes a name or a path directly under
 `$CPLT_WORKTREE_ROOT`. It removes only a linked worktree of this repository that
@@ -765,9 +767,9 @@ Two other layouts work too:
 The launch fails, rather than running without the root, if it cannot be
 granted: the root or `~/.cplt-worktrees` is a symlink, is not a directory, or
 is owned by another user, the repository's `commondir` does not match the
-layout Git writes, or a worktree link fails the check above. It also fails on
-Linux, where nothing inside the root would be kernel-enforced; there `cplt config
-set sandbox.allow_git_worktrees true` is refused as well.
+layout Git writes, or a worktree link fails the check above. On Linux it also fails when
+Bubblewrap 0.8 or later is unavailable. `cplt config set
+sandbox.allow_git_worktrees true` is refused only on other operating systems.
 
 Outside a Git repository there is no root to grant. With the key in your
 global config, cplt warns and runs without it. With the key in this checkout's
@@ -968,8 +970,8 @@ The settings below are machine-specific or local CLI preferences, so `.cplt.toml
 | `proxy.upstream` | the corporate proxy is machine-specific and network-specific |
 | `proxy.upstream_no_proxy` | same, and it only means anything alongside `proxy.upstream` |
 | all `[proxy.subscriptions]` keys | subscription sources are security-sensitive, and a repo must not be able to add one |
-| all `[gh_guard]` keys | guard policy is configured globally, not per-repo |
-| all `[git_guard]` keys | guard policy is configured globally, not per-repo |
+| all `[gh_guard]` keys except `gh_guard.enabled` | guard policy is configured globally, not per-repo |
+| all `[git_guard]` keys except `git_guard.enabled` | guard policy is configured globally, not per-repo |
 | `shell.skip` | the PATH shims are shared by every repository on the machine; also refused in `config set --local` |
 
 ### `shell.skip`
@@ -1207,7 +1209,7 @@ Or set the key back to `false`. A token in `config.yaml` (pnpm 11 accepts an `_a
 
 ## Dropping the Keychain grant (`sandbox.keychain_substitute`)
 
-On by default for Copilot and Claude Code, off for the other agents. macOS only; on Linux it does nothing. `.cplt.toml` cannot set it. An explicit value applies to every agent:
+On by default for Copilot and Claude Code, off for the other agents. On macOS it drops the Keychain grant. On Linux, for Copilot, it reads Copilot's Secret Service login with `secret-tool` and passes it as `COPILOT_GITHUB_TOKEN` (inert for other agents on Linux). `.cplt.toml` cannot set it. An explicit value applies to every agent:
 
 ```bash
 cplt config set sandbox.keychain_substitute false   # keep the Keychain grant
@@ -1265,7 +1267,7 @@ On Linux, the agent's host-persistence denies (Copilot's `agents/` and `extensio
 cplt config set sandbox.mask_missing_deny_paths true
 ```
 
-With the key on, a missing directory gets an empty read-only mount, so creating it or writing inside it fails. The agent sees an empty directory where there was none, and bubblewrap leaves that empty directory on disk. It is masked only when its parent directory exists and lies inside a writable grant, after symlinks and `XDG_*` or `CLAUDE_CONFIG_DIR` roots are resolved, so cplt never creates a parent in your home directory. A directory that cannot be masked gets a launch warning naming it. Missing files (`settings.json`, `hooks.json`) are not masked. A config without the key keeps today's behaviour, and `cplt doctor` suggests the change; set the key to `false` to silence that. The key needs bubblewrap and has no effect on macOS, which denies these paths whether they exist or not. See [known impacts](known-impacts.md#linux-missing-host-persistence-directories-appear-empty).
+With the key on, a missing directory gets an empty read-only mount, so creating it or writing inside it fails. The agent sees an empty directory where there was none, and bubblewrap leaves that empty directory on disk. It is masked only when its parent directory exists and lies inside a writable grant, after symlinks and `XDG_*` or `CLAUDE_CONFIG_DIR` roots are resolved, so cplt never creates a parent in your home directory. A directory that cannot be masked gets a launch warning naming it. Missing agent config files (`settings.json`, `hooks.json`) are not masked. A missing `config.worktree` (with `extensions.worktreeConfig` on and `sandbox.allow_git_config_write = false`) is masked with `/dev/null`. The missing login and autostart files under a broad `allow.write` are masked the same way, whether or not this key is on. `--print-profile` and `cplt check` skip these masks, so they create nothing on the host. A config without the key keeps today's behaviour, and `cplt doctor` suggests the change; set the key to `false` to silence that. The key needs bubblewrap and has no effect on macOS, which denies these paths whether they exist or not. See [known impacts](known-impacts.md#linux-missing-host-persistence-directories-appear-empty).
 
 ## Other keys
 
@@ -1286,8 +1288,9 @@ Keys not covered in a section above. `cplt config explain <key>` prints the same
 | `gh_guard.mode` | `block` | `block` refuses, `warn` prints a warning and runs the command, `audit` runs it and logs the decision. See [gh guard](gh-guard.md). |
 | `gh_guard.scope_check` | `true` | Refuses write commands aimed at another repository, for example with `-R`. |
 | `gh_guard.block_auth_token` | `true` | Intercepts `gh auth token` through the wrapper. Copilot can receive a cached token once when eligible; otherwise it refuses. With `false`, real gh answers from whatever credential source it can reach. Does not prevent reading environment tokens, guard caches or allowed credential-helper output. |
-| `gh_guard.inject_token` ⚠️ | `false` | **Deprecated, and no effect on macOS.** `gh` gets its token from the gh guard exec token, and Copilot signs in with `sandbox.keychain_substitute = true` (macOS only). On macOS the key does nothing: cplt accepts it, prints one line at launch while it is `true`, and never refuses a launch over it. Remove it. On Linux it remains a recommended credential handover when native Secret Service authentication fails; native access depends on the backend and agent version, and the keyring is not guaranteed closed. See [Linux keyring access](known-impacts.md#linux-keyring-access-depends-on-the-backend-and-agent-version). On Linux, for Copilot only, and only while `gh_guard.enabled` is on: puts your `gh` token in the sandbox environment at launch, where every subprocess can read it. The token goes into `GH_TOKEN`, or the next of `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` that `deny.env` leaves in place. Not needed for `gh` itself: the gh guard hands the real `gh` the exec token (see [gh guard](gh-guard.md#how-gh-itself-authenticates)). Skipped when the agent already has a token. |
-| `gh_guard.unknown_command` | `block` | What to do with a `gh` command the guard does not classify: `block` or `allow`. |
+| `gh_guard.inject_token` ⚠️ | `false` | **Deprecated, and no effect on macOS.** `gh` gets its token from the gh guard exec token, and Copilot signs in with `sandbox.keychain_substitute = true` (on macOS it drops the Keychain grant; on Linux it reads Copilot's Secret Service login with `secret-tool` and passes it as `COPILOT_GITHUB_TOKEN`). On macOS the key does nothing: cplt accepts it, prints one line at launch while it is `true`, and never refuses a launch over it. Remove it. On Linux it remains a recommended credential handover when the Secret Service lookup does not run or finds nothing; native access depends on the backend and agent version, and the keyring is not guaranteed closed. See [Linux keyring access](known-impacts.md#linux-keyring-access-depends-on-the-backend-and-agent-version). On Linux, for Copilot only, and only while `gh_guard.enabled` is on: puts your `gh` token in the sandbox environment at launch, where every subprocess can read it. The token goes into `GH_TOKEN`, or the next of `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` that `deny.env` leaves in place. Not needed for `gh` itself: the gh guard hands the real `gh` the exec token (see [gh guard](gh-guard.md#how-gh-itself-authenticates)). Skipped when the agent already has a token. Also skipped when Copilot's Secret Service login is handed over through the keychain substitute: Copilot then has its token, and no `GH_TOKEN` is set. To put the token in the environment anyway, pass `--pass-env GH_TOKEN`. |
+| `gh_guard.unknown_command` | `block` | What to do with a subcommand of a built-in `gh` command that the guard does not classify: `block` or `allow`. A top-level word that is not a gh built-in (a user alias or an extension) is refused either way; see `gh_guard.allow_extensions`. |
+| `gh_guard.allow_extensions` ⚠️ | `[]` | gh extensions the guard lets run, by the word after `gh`, for example `dash` for `gh dash`. Listed extensions run unchecked with the gh token. Built-in names are refused. Global config only. See [gh guard](gh-guard.md#aliases-and-extensions). |
 | `gh_guard.allow_api_write` ⚠️ | `false` | Allows `gh api` writes (POST, PATCH, PUT and input flags), scope-checked to the current repository. |
 | `git_guard.enabled` | `true` | Intercepts `git push`, `request-pull` and `send-pack`. See [git guard](git-guard.md). |
 | `git_guard.prevent_push` | `true` | Treats those commands as violations; `git_guard.mode` decides what a violation costs. |
@@ -1319,7 +1322,7 @@ Which paths follow `CPLT_CONFIG`:
 - **Follows `CPLT_CONFIG`:** `config.toml` and its directory, which also holds per-repo overrides in `local/`, approvals in `trust/` and the blocklist cache in `subscriptions/`.
 - **Does not follow `CPLT_CONFIG` ([#830](https://github.com/navikt/cplt/issues/830)):** runtime state such as launch fingerprints, update staging and one-off markers. These live in `$XDG_CONFIG_HOME/cplt` or `~/.config/cplt`, depending on the file and on which copy already exists. A scratch `HOME` and `XDG_CONFIG_HOME` cover both.
 
-`cplt config init` writes a commented starter template to `config.toml`. It covers `[proxy]`, `[proxy.subscriptions]`, `[allow]`, `[deny]`, `[sandbox]`, `[gh_guard]`, and `[git_guard]`, with every key documented inline. Two keys are set: `proxy.forced = true` ([#822](https://github.com/navikt/cplt/issues/822)), left commented out on Linux below Landlock ABI 4, where forced mode cannot launch, and `sandbox.strip_otlp_vendor_auth = true` ([#878](https://github.com/navikt/cplt/issues/878)). Every other key is commented out. An existing config is never changed: without the keys both stay off, and `cplt doctor` suggests them. Run it and read the result rather than copying a snippet from here, since the template is generated from `src/config/path.rs` and moves with the code:
+`cplt config init` writes a commented starter template to `config.toml`. It covers `[proxy]`, `[proxy.subscriptions]`, `[allow]`, `[deny]`, `[sandbox]`, `[gh_guard]`, and `[git_guard]`, with every key documented inline. Eight keys are set: `proxy.forced = true` ([#822](https://github.com/navikt/cplt/issues/822)), left commented out on Linux below Landlock ABI 4, where forced mode cannot launch, `proxy.inject_github_token = true`, `sandbox.refuse_unenforced = true`, `sandbox.allow_copilot_host_persistence = false`, `sandbox.mask_missing_deny_paths = true`, `sandbox.brief = true`, `sandbox.strip_otlp_vendor_auth = true` ([#878](https://github.com/navikt/cplt/issues/878)) and `sandbox.allow_git_config_write = false`. Every other key is commented out. An existing config is never changed: without the keys the older defaults stay, and `cplt doctor` suggests them. Run it and read the result rather than copying a snippet from here, since the template is generated from `src/config/path.rs` and moves with the code:
 
 ```bash
 cplt config init
@@ -1374,7 +1377,7 @@ Some local MCP servers need a host login the sandbox does not grant. `nais
 alpha mcp serve`, for one, reads the macOS login keychain. For each such
 server, nav-pilot writes a broker spec to `~/.config/cplt/mcp/` (or
 `$XDG_CONFIG_HOME/cplt/mcp/`): the server's `server.json` plus a
-`_meta["io.github.navikt/broker"]` block. On macOS cplt then runs the server
+`_meta["io.github.navikt/broker"]` block. On macOS, and on Linux under Bubblewrap, cplt then runs the server
 on the host, outside the sandbox, and points your client's entry at
 `cplt mcp-stdio <id>`, which connects to it over a per-session socket.
 
@@ -1804,4 +1807,4 @@ It detects:
 | Gradle registry credentials | `~/.gradle/gradle.properties` mentioning `repository`, `nexus`, or `artifactory` | `allow.read` for that file |
 | npm registry credentials | `~/.npmrc` with a `registry` or `_authToken` line | `allow.read` for that file |
 | Maven repository settings | `~/.m2/settings.xml` with a `<server>`, `<mirror>`, or `<repository>` | `allow.read` for that file |
-| Default agent | `copilot`, `opencode`, `aider`, `antigravity`, `claude` in PATH | `agent = "..."`, but only when exactly one is found and it is not `copilot` |
+| Default agent | `copilot`, `opencode`, `antigravity` (`agy`), `pi`, `claude`, `goose`, `dsh` in PATH | `agent = "..."`, but only when exactly one is found and it is not `copilot` |

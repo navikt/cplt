@@ -34,10 +34,10 @@ use crate::ui;
 #[cfg(target_os = "linux")]
 #[path = "sandbox_bubblewrap.rs"]
 mod bubblewrap;
-pub(crate) use policy::gh_config_dir;
 /// The bounded nested-repository walk, shared with the session-end `.git`
 /// check in `audit` (#576) so both look at the same set.
 pub(crate) use policy::{NESTED_SCAN_LIMIT, WalkExtras, has_dot_git_or_is_bare, repo_walk};
+pub use policy::{gh_config_dir, gh_data_dir};
 #[path = "sandbox_env.rs"]
 mod env;
 
@@ -64,13 +64,15 @@ pub(crate) mod bubblewrap_probe {
         grants: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> Result<(), String> {
         let git_dirs = super::launch_git_dirs(config)?;
-        let plan = super::bwrap_plan(config, &git_dirs, grants, &std::cell::OnceCell::new());
+        let plan = super::bwrap_plan(config, &git_dirs, grants, &std::cell::OnceCell::new(), true);
         super::bubblewrap::build_wrapper(
             &plan.policy,
             super::bubblewrap::Overlays {
                 read_only: &plan.ro_protect,
                 pins: &plan.pins,
+                host_run: &plan.host_run,
                 mask_missing: &super::missing_dir_masks(config, true),
+                rebind_writable: &super::host_persistence_exempt_grants(config),
             },
             &plan.deny_masks,
             false,
@@ -87,7 +89,7 @@ pub(crate) mod bubblewrap_probe {
         grants: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> Vec<std::path::PathBuf> {
         let git_dirs = super::launch_git_dirs(config).unwrap_or_default();
-        let plan = super::bwrap_plan(config, &git_dirs, grants, &std::cell::OnceCell::new());
+        let plan = super::bwrap_plan(config, &git_dirs, grants, &std::cell::OnceCell::new(), true);
         config
             .extra_deny
             .iter()
@@ -143,25 +145,27 @@ pub use policy::{
     AppDir, AppDirKind, BUILD_CREDENTIAL_FILES, CLONE_CACHE_DIRS, CPLT_STATE_DIR, CacheEnv,
     DENIED_DOTFILES, DENIED_FILES, DENIED_HOME_SUBPATHS, DockerAccess, ENV_ALLOWLIST,
     ENV_PREFIX_ALLOWLIST, EXEC_IN_WRITABLE, ExecInWritable, HARDENING_ENV_VARS, HOME_TOOL_DIRS,
-    HOST_EXEC_APP_DIRS, HOST_EXEC_TOOL_PATHS, HOST_TOOL_RO_OVERLAYS, HardeningCategory,
-    HardeningEnvVar, HomeToolDir, HostExec, HostExecPath, LinuxCoverage, OAUTH_CALLBACK_PORT,
-    PLAYWRIGHT_SOCKET_BASE_MAX_BYTES, PLAYWRIGHT_SOCKET_DIR_PREFIX, PLAYWRIGHT_SOCKET_PATH_LIMIT,
-    PLAYWRIGHT_SOCKET_ROOT, PLAYWRIGHT_SOCKET_WORST_CASE_SUFFIX, PROTECTED_IN_GITDIR,
-    PROTECTED_IN_ROOT, PathBinDir, Protected, READONLY_HOST_TOOL_TWINS, ResolvedToolDir,
-    SENSITIVE_KEY_FILE_EXTENSION_PATTERNS, SENSITIVE_PROJECT_PATTERNS, TOOL_PATH_ENV_VARS,
-    TOOL_READ_DIRS, ToolPathEnvVar, ToolPathOverride, ToolRoot, XDG_PINNED_MARKER,
-    active_tool_dirs, app_dirs, app_root_warning, apply_readonly_host_tool_paths,
-    build_credential_grants, copilot_default_pkg_dir, copilot_pkg_dir, copilot_pkg_dirs,
-    copilot_ro_protect_paths, cplt_exe_no_exec_dir, cplt_state_ancestor_grant, cplt_state_dir,
-    cplt_state_dir_grant, cplt_state_file, credential_link_hop, current_uid, cypress_app_data_dir,
-    cypress_app_data_dir_with_env, cypress_runtime_intent, dir_overlaps_credentials,
-    ensure_split_tool_dirs, env_dir_move_fix, env_tool_dir_allowed, env_tool_dir_hint_ok,
-    env_tool_path_protected, env_tool_path_readonly_host, env_tool_temp_roots,
-    exec_write_conflicts, first_party_read_target, gradle_loopback_hint, grant_is_refused,
-    home_config_link_targets, home_tool_dirs, host_tool_ro_overlay_links, host_tool_ro_overlays,
+    HOST_EXEC_APP_DIRS, HOST_EXEC_TOOL_PATHS, HOST_PERSISTENCE_PATHS, HOST_TOOL_RO_OVERLAYS,
+    HardeningCategory, HardeningEnvVar, HomeToolDir, HostExec, HostExecPath, LinuxCoverage,
+    OAUTH_CALLBACK_PORT, PLAYWRIGHT_SOCKET_BASE_MAX_BYTES, PLAYWRIGHT_SOCKET_DIR_PREFIX,
+    PLAYWRIGHT_SOCKET_PATH_LIMIT, PLAYWRIGHT_SOCKET_ROOT, PLAYWRIGHT_SOCKET_WORST_CASE_SUFFIX,
+    PROTECTED_IN_GITDIR, PROTECTED_IN_ROOT, PathBinDir, PersistenceGrant, Protected,
+    READONLY_HOST_TOOL_TWINS, ResolvedToolDir, SENSITIVE_KEY_FILE_EXTENSION_PATTERNS,
+    SENSITIVE_PROJECT_PATTERNS, TOOL_PATH_ENV_VARS, TOOL_READ_DIRS, ToolPathEnvVar,
+    ToolPathOverride, ToolRoot, XDG_PINNED_MARKER, active_tool_dirs, app_dirs, app_root_warning,
+    apply_readonly_host_tool_paths, build_credential_grants, copilot_default_pkg_dir,
+    copilot_pkg_dir, copilot_pkg_dirs, copilot_ro_protect_paths, cplt_exe_no_exec_dir,
+    cplt_state_ancestor_grant, cplt_state_dir, cplt_state_dir_grant, cplt_state_file,
+    credential_link_hop, current_uid, cypress_app_data_dir, cypress_app_data_dir_with_env,
+    cypress_runtime_intent, dir_overlaps_credentials, ensure_split_tool_dirs, env_dir_move_fix,
+    env_tool_dir_allowed, env_tool_dir_hint_ok, env_tool_path_protected,
+    env_tool_path_readonly_host, env_tool_temp_roots, exec_write_conflicts,
+    first_party_read_target, gradle_loopback_hint, grant_is_refused, home_config_link_targets,
+    home_tool_dirs, host_persistence_candidates, host_persistence_grant,
+    host_tool_ro_overlay_links, host_tool_ro_overlays, host_tool_ro_overlays_unenforced_warning,
     linux_docker_socket_paths, linux_rootless_socket_paths, linux_runtime_dirs,
-    mise_ro_protect_paths, missing_wrapper_dist_hint, nested_alternation, no_cache_env,
-    no_exec_temp_dir_over, no_exec_tool_dir_over, passwd_state_dir, path_bin_dirs,
+    mise_ro_protect_paths, missing_split_tool_dirs, missing_wrapper_dist_hint, nested_alternation,
+    no_cache_env, no_exec_temp_dir_over, no_exec_tool_dir_over, passwd_state_dir, path_bin_dirs,
     pin_legacy_state_dir_if_inside, playwright_runtime_intent, process_env,
     readonly_wrapper_lock_files, refused_writable_app_root, relocatable_tool_prefix,
     report_state_pinned, shim_ro_protect_paths, socket_mask_paths, state_pinned_message,
@@ -174,9 +178,10 @@ pub use policy::{
 // so tests run cross-platform even though the output is macOS-specific.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use profile::MCP_CHILD_MACH_SERVICES;
-pub(crate) use profile::allow_outranks_user_deny;
 pub(crate) use profile::mcp_child_profile;
-pub use profile::{ReadDenies, generate_profile, generate_profile_with_playwright_socket_dir};
+pub use profile::{
+    ReadDenies, V2_GRANTS, generate_profile, generate_profile_with_playwright_socket_dir,
+};
 
 // Environment construction — already platform-agnostic.
 pub use env::{
@@ -192,7 +197,7 @@ pub(crate) use exec::which_binary;
 // Landlock policy types — cross-platform for testing.
 pub use landlock_mod::{
     FsAccess, FsRule, LandlockPolicy, NetRule, blocked_syscall_names, describe_policy,
-    generate_policy,
+    ensure_podman_state_dirs, generate_policy, missing_podman_state_dirs,
 };
 // Kernel capability probe — used by integration tests (securityfs is
 // root-only on some hosts, so tests cannot read abi_version from there).
@@ -303,6 +308,14 @@ pub struct SandboxConfig<'a> {
     pub dotnet_root: Option<&'a Path>,
     /// Global git hooks directory from `core.hooksPath`.
     pub git_hooks_path: Option<&'a Path>,
+    /// Hooks directories the repositories of the writable roots configure with
+    /// `core.hooksPath` (`discover::repo_hooks_dirs`). Write-denied like
+    /// `<gitdir>/hooks`: git runs hooks from here instead.
+    pub repo_hooks_dirs: &'a [PathBuf],
+    /// Roots whose `core.hooksPath` could not be read in time. A launch
+    /// refuses ([`refuse_unreadable_hooks_path`]): the directory git would run
+    /// hooks from is unknown, so it cannot be protected.
+    pub repo_hooks_unreadable: &'a [String],
     /// Shared .git directory for git worktrees.
     pub git_common_dir: Option<&'a Path>,
     /// `AGENTS.md` at the repository root when `--project-dir` is a
@@ -380,10 +393,12 @@ pub struct SandboxConfig<'a> {
     /// `open` binary (#251).
     pub allow_browser: bool,
     /// The credential this agent can use *instead of* the login Keychain, if
-    /// any (#242). `Some` drops the Keychain grant from the profile and, for an
-    /// env-var substitute, forwards that variable into the sandbox — those two
-    /// derive from this one field so they cannot disagree. `None` keeps the
-    /// grant and forwards nothing extra. Inert on Linux.
+    /// any (#242). On macOS, `Some` drops the Keychain grant from the profile
+    /// and, for an env-var substitute, forwards that variable into the sandbox;
+    /// those two derive from this one field so they cannot disagree, and `None`
+    /// keeps the grant and forwards nothing extra. On Linux, for Copilot, `Some`
+    /// carries the token read from Secret Service with `secret-tool` and sets
+    /// `COPILOT_GITHUB_TOKEN`; inert for other agents on Linux.
     pub keychain_substitute: Option<crate::agent::KeychainSubstitute>,
     /// Use Bubblewrap for namespace isolation (Linux only).
     /// - `Some(true)`: Always use bwrap (fail if unavailable)
@@ -425,6 +440,12 @@ pub struct PreparedSandbox {
     /// A write grant reaches cplt's state dir (warned, not refused). On Linux
     /// the launcher then quarantines what the session adds to `managed.d`.
     state_exposed: bool,
+    /// Why the OpenCode handover must not read `auth.json` this session
+    /// (#1057), judged against this session's policy.
+    pub(crate) opencode_auth_refused: Option<String>,
+    /// Directories [`PreparedSandbox::create_placeholder_dirs`] creates at
+    /// launch where missing (see [`planned_protected_ancestors`]).
+    placeholder_dirs: Vec<PathBuf>,
     agent: Agent,
     /// Specific localhost ports the user has explicitly opened.
     allow_localhost: Vec<u16>,
@@ -536,6 +557,21 @@ impl PreparedSandbox {
 }
 
 impl PreparedSandbox {
+    /// Create the missing directories above the protected project paths
+    /// (see [`planned_protected_ancestors`]). Only the launcher calls this,
+    /// right before the agent starts; `prepare` writes nothing. They are left
+    /// in place afterwards: a process the session detached could still rely
+    /// on them, and no exit check can rule that out.
+    pub fn create_placeholder_dirs(&self) {
+        // Test-only seam, absent from release builds: suites that launch with
+        // the checkout as the project would otherwise leave these there.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CPLT_TEST_NO_PLACEHOLDERS").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        create_missing_dirs(&self.placeholder_dirs);
+    }
+
     /// On Linux, when a write grant reaches cplt's state dir, the snapshot of
     /// `managed.d` to check once the session is over. macOS denies the dir.
     #[must_use]
@@ -845,7 +881,7 @@ pub(crate) fn opencode_v2_needs_bwrap() -> String {
 /// - A Playwright socket directory is supplied on a non-macOS platform
 /// - The platform does not support sandboxing
 pub fn prepare(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
-    prepare_with_pnpm_shadow(config, None, false)
+    prepare_with_pnpm_shadow(config, None, false, true)
 }
 
 /// Validate and compile a sandbox with a cplt-owned pnpm shadow.
@@ -853,12 +889,25 @@ pub fn prepare(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
 /// `inspect_only` is for callers that print or check the policy and never
 /// launch it (`--print-profile`, `cplt check`): it keeps prepare from writing
 /// to the host, and the profile lists what a launch would create instead.
+///
+/// `create_mask_placeholder` says whether `config.scratch_dir` is a real
+/// session dir the deny-mask placeholder may be created in. Inspect-only runs
+/// pass a would-be path under the agent-writable cache, so only a launch or
+/// `cplt check`'s live probes set it.
 pub fn prepare_with_pnpm_shadow(
     config: &SandboxConfig,
     pnpm_shadow_dir: Option<&Path>,
     inspect_only: bool,
+    create_mask_placeholder: bool,
 ) -> Result<PreparedSandbox, String> {
-    crate::env_read_lock(|| prepare_locked(config, pnpm_shadow_dir, inspect_only))
+    crate::env_read_lock(|| {
+        prepare_locked(
+            config,
+            pnpm_shadow_dir,
+            inspect_only,
+            create_mask_placeholder,
+        )
+    })
 }
 
 /// Prints, once per launch, where the OAuth callback port guard (#1017) cannot
@@ -890,10 +939,29 @@ fn prepare_locked(
     config: &SandboxConfig,
     pnpm_shadow_dir: Option<&Path>,
     inspect_only: bool,
+    create_mask_placeholder: bool,
 ) -> Result<PreparedSandbox, String> {
     validate_playwright_socket_capability(config.playwright_socket_dir)?;
     validate_hard_denied_grants(config)?;
     validate_pnpm_tool_dirs(config)?;
+    // No silent grants: an explicit grant on a login or autostart path wins
+    // over the built-in protection, so say so.
+    for w in host_persistence_explicit_warnings(config) {
+        crate::ui::warn(&w);
+    }
+    if !inspect_only {
+        refuse_unreadable_hooks_path(config)?;
+        #[cfg(target_os = "linux")]
+        if let Some(link) = symlink_on_hooks_path(config) {
+            return Err(format!(
+                "core.hooksPath runs through the symlink {} inside a writable root. Linux \
+                 cannot pin a symlink, so it could be re-pointed at an unprotected \
+                 directory. Replace the link with the directory itself, or point \
+                 core.hooksPath at the real path.",
+                crate::audit::escape_path(&link.to_string_lossy())
+            ));
+        }
+    }
     #[cfg(target_os = "linux")]
     if config.restrict_oauth_bind && !inspect_only {
         warn_oauth_bind_gaps(config, landlock_mod::available_abi_version());
@@ -940,10 +1008,21 @@ fn prepare_locked(
         &git_dirs,
         pnpm_shadow_dir,
         inspect_only,
+        create_mask_placeholder,
         &canonical_grants,
         &base,
     )?;
     prepared.state_exposed = exposed.is_some();
+    if cfg!(target_os = "macos") && !inspect_only {
+        prepared.placeholder_dirs = planned_protected_ancestors(config);
+    }
+    if config.agent == Agent::OpenCode && !inspect_only {
+        let policy = base.get_or_init(|| landlock_mod::generate_policy(config));
+        prepared.opencode_auth_refused =
+            crate::agent::opencode_auth_store_refusal(config.home_dir, |p| {
+                crate::check::writable_tree_on_path(policy, config.home_dir, p).map(|(_, t)| t)
+            });
+    }
     Ok(prepared)
 }
 
@@ -960,6 +1039,120 @@ pub fn launch_grants(
     let mut grants = validate_cache_exec_dirs(config, &base)?;
     grants.extend(prepare_cypress_app_data(config, true, &base)?);
     Ok(grants)
+}
+
+/// The directories strictly between the writable root holding each hooks
+/// directory and that directory, outermost first. A hooks directory outside
+/// every root has none.
+pub(crate) fn repo_hooks_ancestors(hooks_dirs: &[PathBuf], roots: &[&Path]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in hooks_dirs {
+        let Some(root) = roots
+            .iter()
+            .filter(|r| dir.starts_with(r) && dir != *r)
+            .min_by_key(|r| r.components().count())
+        else {
+            continue;
+        };
+        let mut anc: Vec<PathBuf> = dir
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a != root)
+            .map(Path::to_path_buf)
+            .collect();
+        anc.reverse();
+        out.extend(anc);
+    }
+    out
+}
+
+/// Fail closed when a root's `core.hooksPath` could not be read: launching
+/// would leave the hooks directory git uses writable.
+fn refuse_unreadable_hooks_path(config: &SandboxConfig) -> Result<(), String> {
+    match config.repo_hooks_unreadable.first() {
+        None => Ok(()),
+        Some(problem) => Err(format!(
+            "could not read core.hooksPath in {problem}, so the hooks directory that \
+             repository uses cannot be write-protected. Check that its git config is a \
+             regular file (`git config --show-origin --get-all core.hooksPath`), then \
+             launch again."
+        )),
+    }
+}
+
+/// The first symlink on a `core.hooksPath` spelling strictly below the
+/// writable root holding it. macOS pins the link's name; a bind mount cannot,
+/// so Linux refuses such a launch.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn symlink_on_hooks_path(config: &SandboxConfig) -> Option<PathBuf> {
+    let roots: Vec<&Path> = std::iter::once(config.project_dir)
+        .chain(config.named_roots.iter().map(PathBuf::as_path))
+        .chain(config.extra_write.iter().map(PathBuf::as_path))
+        .collect();
+    for dir in config.repo_hooks_dirs {
+        let Some(root) = roots.iter().find(|r| dir.starts_with(r)) else {
+            continue;
+        };
+        if let Some(link) = dir
+            .ancestors()
+            .take_while(|a| a != root)
+            .find(|a| a.symlink_metadata().is_ok_and(|m| m.is_symlink()))
+        {
+            return Some(link.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Create, empty, each missing directory above a protected project path, and
+/// return what was created.
+///
+/// macOS pins these directories against rename and rmdir
+/// (`file-write-unlink`), which only holds once they exist. A missing one can
+/// be created by renaming or cloning a tree built elsewhere onto its name,
+/// carrying `.opencode/plugins/` or `.claude/settings.json` with it, and
+/// Seatbelt has no rule that refuses that rename but allows a plain `mkdir`.
+/// An existing directory cannot be replaced that way. Git does not track empty
+/// directories, so they are left in place. Covers each writable root's
+/// `PROTECTED_IN_ROOT` ancestors and the directories between a root and a
+/// `core.hooksPath` directory inside it. A tree renamed in below a new
+/// subdirectory is not covered (SECURITY.md).
+fn placeholder_roots<'a>(config: &SandboxConfig<'a>) -> Vec<&'a Path> {
+    std::iter::once(config.project_dir)
+        .chain(config.named_roots.iter().map(PathBuf::as_path))
+        .chain(config.extra_write.iter().map(PathBuf::as_path))
+        .filter(|r| r.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        .collect()
+}
+
+fn planned_protected_ancestors(config: &SandboxConfig) -> Vec<PathBuf> {
+    let roots = placeholder_roots(config);
+    let mut wanted: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        for p in policy::PROTECTED_IN_ROOT {
+            wanted.extend(policy::rel_ancestors(p.rel).iter().map(|a| root.join(a)));
+        }
+    }
+    wanted.extend(repo_hooks_ancestors(config.repo_hooks_dirs, &roots));
+    wanted
+}
+
+/// Create each directory of `wanted` that does not exist; return those created.
+fn create_missing_dirs(wanted: &[PathBuf]) -> Vec<PathBuf> {
+    let mut created: Vec<PathBuf> = Vec::new();
+    for dir in wanted {
+        if created.contains(dir) || dir.symlink_metadata().is_ok() {
+            continue;
+        }
+        match std::fs::create_dir(dir) {
+            Ok(()) => created.push(dir.clone()),
+            Err(e) => crate::ui::warn(&format!(
+                "could not create {}: {e}; the paths below it can be moved into place this session",
+                crate::audit::escape_path(&dir.to_string_lossy())
+            )),
+        }
+    }
+    created
 }
 
 /// The gitdirs a launch protects beyond the project's own.
@@ -1449,11 +1642,21 @@ fn validate_hard_denied_grants(config: &SandboxConfig) -> Result<(), String> {
 /// (CLI, user config, `.cplt.toml`) feeds into. String checks upstream miss
 /// spellings such as `/.nofollow/.nofollow` or a symlink to `/`; a deny on
 /// `/` kills the launch and an allow on it is no sandbox at all.
-fn refuse_filesystem_root(key: &str, p: &Path) -> Result<(), String> {
+pub fn refuse_filesystem_root(key: &str, p: &Path) -> Result<(), String> {
     if p == Path::new("/") {
         return Err(format!(
             "{key} {} resolves to the filesystem root, which cplt refuses. \
              Name a specific path instead.",
+            p.display()
+        ));
+    }
+    // The data-volume root has no short spelling to map to, and Seatbelt
+    // matches the canonical `/...` paths, so a rule on it matches nothing (#1156).
+    if cfg!(target_os = "macos") && p == Path::new("/System/Volumes/Data") {
+        return Err(format!(
+            "{key} {} resolves to /System/Volumes/Data, the macOS data-volume firmlink root. \
+             A rule there matches nothing, because macOS matches paths under `/`. \
+             Name the path without the prefix, such as /Users/<you>/<dir>.",
             p.display()
         ));
     }
@@ -1675,6 +1878,15 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
              Name the socket file itself, outside that directory.",
             p.display(),
             dir.display()
+        ));
+    }
+    // zsh caches next to a protected rc file stay denied under any grant;
+    // an explicit grant on one would be accepted and do nothing.
+    if key == "allow.write" && policy::is_zsh_sibling_of_home(home_dir, p) {
+        return Err(format!(
+            "allow.write names {}: these are zsh caches, which cplt keeps read-only. \
+             Grant the rc file or ~/.cache instead.",
+            p.display()
         ));
     }
     if let Some(dir) = policy::cplt_state_dir_grant(home_dir, p) {
@@ -1951,6 +2163,149 @@ fn maintain_cplt_state(config: &SandboxConfig) -> Result<(), String> {
     policy::flush_state_pinned(config.home_dir, config.project_dir)?;
     crate::launch_state::prune(config.home_dir);
     Ok(())
+}
+
+/// The known persistence paths ([`host_persistence_candidates`]) that a
+/// *broader* user `allow.write` grant covers, at their spelled path and, for
+/// a link, at its target. Both backends protect exactly these, so a launch
+/// without such a grant is unchanged.
+///
+/// Left out: an entry with an explicit grant equal to or inside it (the
+/// user's choice, see [`host_persistence_explicit_grants`]), and a path at,
+/// inside or around a project or named root, which are writable by design (a
+/// dotfiles repo opened as the project keeps working).
+pub(crate) fn host_persistence_protect_paths(config: &SandboxConfig) -> Vec<PathBuf> {
+    host_persistence_protected(config)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// [`host_persistence_protect_paths`] with the broader grant that covers each.
+fn host_persistence_protected(config: &SandboxConfig) -> Vec<(PathBuf, PathBuf)> {
+    let roots: Vec<&Path> = std::iter::once(config.project_dir)
+        .chain(config.named_roots.iter().map(PathBuf::as_path))
+        .collect();
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (named, _) in host_persistence_candidates(config.home_dir) {
+        let target = crate::config::canonicalize_deepest(&named);
+        let pair = [named, target];
+        // A grant equal to the entry (either spelling) opts that entry out. A
+        // grant inside it exempts only its own subtree
+        // ([`host_persistence_exempt`]); the rest stays protected.
+        if pair.iter().any(|p| config.extra_write.contains(p)) {
+            continue;
+        }
+        for p in pair {
+            if roots.iter().any(|r| p.starts_with(r) || r.starts_with(&p)) {
+                continue;
+            }
+            if let Some(w) = config
+                .extra_write
+                .iter()
+                .filter(|w| p.starts_with(w))
+                .min_by_key(|w| w.components().count())
+            {
+                out.push((p, w.clone()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Explicit grants strictly inside a protected path, with that path: the
+/// granted subtree stays writable, the rest of the entry does not.
+pub(crate) fn host_persistence_exempt(config: &SandboxConfig) -> Vec<(PathBuf, PathBuf)> {
+    let protected = host_persistence_protect_paths(config);
+    let mut out: Vec<(PathBuf, PathBuf)> = config
+        .extra_write
+        .iter()
+        .filter_map(|w| {
+            protected
+                .iter()
+                .find(|p| w.starts_with(p) && w != *p)
+                .map(|p| (w.clone(), p.clone()))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The grants of [`host_persistence_exempt`], for bubblewrap to bind
+/// writable again on top of the entry's read-only bind.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn host_persistence_exempt_grants(config: &SandboxConfig) -> Vec<PathBuf> {
+    host_persistence_exempt(config)
+        .into_iter()
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// The directories strictly between each protected path and the grant that
+/// covers it. Pinned against rename and unlink, so the agent cannot move
+/// `~/.local` or `~/Library` aside and recreate the entry under a fresh tree.
+pub(crate) fn host_persistence_pin_dirs(config: &SandboxConfig) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = host_persistence_protected(config)
+        .into_iter()
+        .flat_map(|(p, w)| {
+            p.ancestors()
+                .skip(1)
+                .take_while(|a| *a != w.as_path() && a.starts_with(&w))
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The dirs whose zsh rc files are protected: their `.zwc` and
+/// `.zcompdump*` siblings are protected too (zsh loads a newer `.zwc` in
+/// place of the rc file, and sources the completion dump).
+pub(crate) fn host_persistence_zsh_dirs(config: &SandboxConfig) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = host_persistence_protect_paths(config)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| policy::ZSH_RC_FILES.contains(&n))
+        })
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Launch warnings for explicit `allow.write` grants on known persistence
+/// paths: what is exempt from the built-in protection, exactly.
+pub(crate) fn host_persistence_explicit_warnings(config: &SandboxConfig) -> Vec<String> {
+    let exempt = host_persistence_exempt(config);
+    config
+        .extra_write
+        .iter()
+        .filter(|w| host_persistence_grant(config.home_dir, w) == Some(PersistenceGrant::Explicit))
+        .map(|w| match exempt.iter().find(|(g, _)| g == w) {
+            Some((_, entry)) => format!(
+                "allow.write {} is inside the known login or autostart path {}. {} is \
+                 writable as granted, and code the agent puts there runs on the host outside \
+                 the sandbox; the rest of {} stays read-only.",
+                w.display(),
+                entry.display(),
+                w.display(),
+                entry.display()
+            ),
+            None => format!(
+                "allow.write {} is a known login or autostart path. It is writable as \
+                 granted, and code the agent puts there runs on the host outside the sandbox.",
+                w.display()
+            ),
+        })
+        .collect()
 }
 
 /// [`writable_trees`] canonicalized, for matching against the canonical paths
@@ -3100,11 +3455,16 @@ fn copilot_account_check(
 /// 1 s, or there are items for several accounts: cplt cannot tell which one
 /// Copilot uses, so the caller keeps the grant (#1053).
 fn copilot_keychain_acct() -> Result<Option<String>, String> {
+    copilot_keychain_acct_via(Path::new("/usr/bin/security"))
+}
+
+/// [`copilot_keychain_acct`] with the `security` binary named, so a test can
+/// stub it.
+fn copilot_keychain_acct_via(security: &Path) -> Result<Option<String>, String> {
     if !cfg!(target_os = "macos") {
         return Ok(None);
     }
-    #[allow(clippy::disallowed_methods)] // absolute system path
-    let mut cmd = std::process::Command::new("/usr/bin/security");
+    let mut cmd = crate::clean_env::helper_command(security);
     cmd.arg("dump-keychain");
     let out = exec::bounded_stdout(cmd, std::time::Duration::from_secs(1))
         .ok_or("`security dump-keychain` failed or did not answer within 1 s")?;
@@ -3374,7 +3734,7 @@ fn secret_tool_lookup(acct: &str) -> Option<String> {
         return None;
     };
     #[allow(clippy::disallowed_methods)] // resolved into a trusted bin root
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = crate::clean_env::helper_command(bin);
     cmd.args(secret_tool_args(acct));
     let cap = std::time::Duration::from_secs(1);
     let start = std::time::Instant::now();
@@ -3458,6 +3818,7 @@ fn prepare_impl(
     extra_git_dirs: &[PathBuf],
     pnpm_shadow_dir: Option<&Path>,
     _inspect_only: bool,
+    _create_mask_placeholder: bool,
     _canonical_grants: &[(PathBuf, PathBuf)],
     _base: &std::cell::OnceCell<LandlockPolicy>,
 ) -> Result<PreparedSandbox, String> {
@@ -3506,6 +3867,8 @@ fn prepare_impl(
             .any(|e| e == "ms-playwright" || e == "ms-playwright/puppeteer"),
         proxy_port: config.proxy_port,
         state_exposed: false,
+        opencode_auth_refused: None,
+        placeholder_dirs: Vec::new(),
         agent: config.agent,
         allow_localhost: config.localhost_ports.to_vec(),
         allow_localhost_any: config.allow_localhost_any,
@@ -3640,11 +4003,11 @@ fn report_unix_socket_regime(
 /// launch's own wrapper builds and masks every bus endpoint that exists.
 /// Probed with the launch's rules, as `cplt doctor` does.
 #[cfg(target_os = "linux")]
-pub fn mcp_broker_refusal(config: &SandboxConfig) -> Option<String> {
+pub fn mcp_broker_refusal(config: &SandboxConfig, create_mask_placeholder: bool) -> Option<String> {
     if let Some(why) = mcp_flag_conflict(config.allow_gpg_signing, config.allow_rootless_docker) {
         return Some(why);
     }
-    let (wrapper, plan) = mcp_wrapper(config);
+    let (wrapper, plan) = mcp_wrapper(config, create_mask_placeholder);
     mcp_refusal_text(
         wrapper,
         &plan.deny_masks,
@@ -3659,7 +4022,7 @@ pub fn mcp_broker_refusal(config: &SandboxConfig) -> Option<String> {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn mcp_wrapper_error(config: &SandboxConfig) -> Option<String> {
-    mcp_wrapper(config).0.err()
+    mcp_wrapper(config, true).0.err()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3669,7 +4032,10 @@ pub fn mcp_wrapper_error(_: &SandboxConfig) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn mcp_wrapper(config: &SandboxConfig) -> (Result<(), String>, BwrapPlan) {
+fn mcp_wrapper(
+    config: &SandboxConfig,
+    create_mask_placeholder: bool,
+) -> (Result<(), String>, BwrapPlan) {
     // Planned as the launch will be: with a broker socket, so with its masks.
     let probe_socket = Path::new("/tmp/cplt-mcp-probe/m");
     let config = &SandboxConfig {
@@ -3683,7 +4049,7 @@ fn mcp_wrapper(config: &SandboxConfig) -> (Result<(), String>, BwrapPlan) {
     )
     .unwrap_or_default();
     let git_dirs = launch_git_dirs(config).unwrap_or_default();
-    let plan = bwrap_plan(config, &git_dirs, &grants, &base);
+    let plan = bwrap_plan(config, &git_dirs, &grants, &base, create_mask_placeholder);
     let wrapper = if config.use_bubblewrap == Some(false) {
         Err("it is turned off".to_string())
     } else {
@@ -3692,7 +4058,9 @@ fn mcp_wrapper(config: &SandboxConfig) -> (Result<(), String>, BwrapPlan) {
             bubblewrap::Overlays {
                 read_only: &plan.ro_protect,
                 pins: &plan.pins,
+                host_run: &plan.host_run,
                 mask_missing: &missing_dir_masks(config, true),
+                rebind_writable: &host_persistence_exempt_grants(config),
             },
             &plan.deny_masks,
             false,
@@ -3704,7 +4072,7 @@ fn mcp_wrapper(config: &SandboxConfig) -> (Result<(), String>, BwrapPlan) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn mcp_broker_refusal(_: &SandboxConfig) -> Option<String> {
+pub fn mcp_broker_refusal(_: &SandboxConfig, _: bool) -> Option<String> {
     None
 }
 
@@ -4049,6 +4417,11 @@ fn pin_paths(
     // walk-aroundable by `mv .git g2 && mkdir .git`.
     write_roots.extend(nested_repos.iter().map(PathBuf::as_path));
     let mut pins = bubblewrap::rename_pin_paths(&write_roots, &git_dirs);
+    // The dirs between a broad grant and a protected login or autostart path.
+    pins.extend(host_persistence_pin_dirs(config));
+    // The directories between a root and a `core.hooksPath` directory bound
+    // in `ro_protect_paths` (`.husky` above `.husky/_`).
+    pins.extend(repo_hooks_ancestors(config.repo_hooks_dirs, &write_roots));
     // #386: the ancestors of the `config.worktree` binds in `ro_protect_paths`.
     if !config.allow_git_config_write {
         pins.extend(linked_worktree_pin_paths(&write_roots, &git_dirs));
@@ -4141,6 +4514,23 @@ fn ro_protect_paths(
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
 ) -> Vec<PathBuf> {
+    let mut ro_protect = host_run_paths(config, extra_git_dirs, nested_repos);
+    agent_and_tool_ro_paths(config, &mut ro_protect);
+    ro_protect.sort();
+    ro_protect.dedup();
+    ro_protect
+}
+
+/// The part of [`ro_protect_paths`] whose contents git or an agent runs on the
+/// host from a repository: git persistence paths and `.git/config`. A symlink
+/// at or above one of these refuses the launch
+/// (`bubblewrap::symlinked_overlays`).
+#[cfg(target_os = "linux")]
+fn host_run_paths(
+    config: &SandboxConfig,
+    extra_git_dirs: &[PathBuf],
+    nested_repos: &[PathBuf],
+) -> Vec<PathBuf> {
     // Finding 1: Landlock cannot deny subpaths inside the writable project tree,
     // so the project's .git/hooks (and other git-persistence files) stay
     // writable — a persistence-escape vector. When Bubblewrap is active we
@@ -4155,6 +4545,15 @@ fn ro_protect_paths(
     // with an any-depth regex, and bubblewrap needs the paths named.
     write_roots.extend(nested_repos.iter().map(PathBuf::as_path));
     let mut ro_protect = bubblewrap::git_persistence_paths(&write_roots, &git_dirs);
+    // A `core.hooksPath` directory replaces `.git/hooks`, so it is bound
+    // read-only like it. Only one that exists at launch can be bound.
+    ro_protect.extend(
+        config
+            .repo_hooks_dirs
+            .iter()
+            .filter(|d| d.is_dir())
+            .cloned(),
+    );
     // #386: `.git/config` read-only, as on macOS, unless the user opted in.
     // git writes `config.lock` beside it and renames it over; the rename onto
     // a bind fails with EBUSY and git removes the lock itself, so no stale
@@ -4186,7 +4585,12 @@ fn ro_protect_paths(
         ro_protect.sort();
         ro_protect.dedup();
     }
+    ro_protect
+}
 
+/// The agent-config and tool-dir part of [`ro_protect_paths`].
+#[cfg(target_os = "linux")]
+fn agent_and_tool_ro_paths(config: &SandboxConfig, ro_protect: &mut Vec<PathBuf>) {
     // #237: same class, different tree — the agent's own config dir is granted
     // writable, and some files in it auto-execute on the host the next time the
     // agent runs outside cplt (Claude hooks, Pi extensions). macOS
@@ -4288,10 +4692,29 @@ fn ro_protect_paths(
     // and without bwrap nothing does (`prepare_impl` warns at launch).
     ro_protect.extend(home_config_link_targets(config.home_dir));
 
-    ro_protect.sort();
-    ro_protect.dedup();
-    ro_protect
+    // Host login and autostart files: Landlock cannot subtract them from a
+    // user `allow.write` on `~` or `~/.config`, so the bind is the control.
+    // Without bwrap nothing applies. Missing ones too: `build_bwrap_args`
+    // binds what exists when it runs, and the probe launch can create a
+    // masked path's mountpoint first.
+    ro_protect.extend(host_persistence_protect_paths(config));
+    // Their `.zwc` and `.zcompdump*` siblings, those that exist: bwrap takes
+    // no patterns, so one created later is a stated gap (SECURITY.md).
+    for dir in host_persistence_zsh_dirs(config) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        ro_protect.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| is_zsh_sibling(p)),
+        );
+    }
 }
+
+#[cfg(any(target_os = "linux", test))]
+use policy::is_zsh_sibling;
 
 /// Launch warnings for the credential entries a symlink moves into a grant
 /// and no mount mask covers (#551): which entry, where it resolves, which
@@ -4331,20 +4754,6 @@ fn unmasked_credential_warnings(
 #[cfg(target_os = "linux")]
 fn create_missing_home_config(config: &SandboxConfig, inspect_only: bool) -> Vec<PathBuf> {
     let mut made = Vec::new();
-    // #906: an empty `~/.copilot/agents`, so its read-only bind holds on a
-    // fresh install. Not `policy.precreate_dirs`: that runs in `precompute()`,
-    // after the overlay set is built. `permissions-config.json` is not
-    // created (an empty file is not valid JSON), so that deny stays nominal
-    // until Copilot first writes it.
-    let agents = config.home_dir.join(".copilot/agents");
-    if config.agent == crate::agent::Agent::Copilot
-        && !config.allow_copilot_host_persistence
-        && config.home_dir.join(".copilot").is_dir()
-        && std::fs::symlink_metadata(&agents).is_err()
-        && (inspect_only || std::fs::create_dir(&agents).is_ok())
-    {
-        made.push(agents);
-    }
     for planned in plan_missing_home_config_targets(config) {
         let result = planned.and_then(|(dir, file)| {
             if inspect_only {
@@ -4362,9 +4771,8 @@ fn create_missing_home_config(config: &SandboxConfig, inspect_only: bool) -> Vec
             )),
         }
     }
-    let git_made = made.iter().filter(|p| !p.ends_with(".copilot/agents"));
-    if !inspect_only && git_made.clone().next().is_some() {
-        let list: Vec<String> = git_made.map(|p| p.display().to_string()).collect();
+    if !inspect_only && !made.is_empty() {
+        let list: Vec<String> = made.iter().map(|p| p.display().to_string()).collect();
         ui::info(&format!(
             "Created empty {} so Bubblewrap can bind it read-only: git or yarn on the \
              host reads it through your home config symlink, and it sits in a writable \
@@ -4390,6 +4798,7 @@ struct BwrapPlan {
     credential_targets: Vec<PathBuf>,
     ro_protect: Vec<PathBuf>,
     pins: Vec<PathBuf>,
+    host_run: Vec<PathBuf>,
     deny_masks: bubblewrap::DenyMasks,
 }
 
@@ -4399,6 +4808,7 @@ fn bwrap_plan(
     extra_git_dirs: &[PathBuf],
     canonical_grants: &[(PathBuf, PathBuf)],
     base: &std::cell::OnceCell<LandlockPolicy>,
+    create_mask_placeholder: bool,
 ) -> BwrapPlan {
     let mut policy = base
         .get_or_init(|| landlock_mod::generate_policy(config))
@@ -4448,7 +4858,7 @@ fn bwrap_plan(
     let credential_links = landlock_mod::credential_links(config.home_dir, &policy.fs_rules);
     let credential_targets: Vec<PathBuf> =
         credential_links.iter().map(|l| l.target.clone()).collect();
-    let (ro_protect, pins) =
+    let (ro_protect, pins, host_run) =
         overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
 
     // Deny-path masks: Landlock cannot deny subpaths within allowed
@@ -4481,11 +4891,12 @@ fn bwrap_plan(
     })
     .filter(|p| p.exists())
     .collect();
-    let deny_masks = bubblewrap::build_deny_masks(
+    let deny_masks = bubblewrap::plan_deny_masks(
         config.extra_deny,
         &socket_masks,
         &credential_links,
         config.scratch_dir,
+        create_mask_placeholder,
     );
     BwrapPlan {
         policy,
@@ -4495,6 +4906,7 @@ fn bwrap_plan(
         credential_targets,
         ro_protect,
         pins,
+        host_run,
         deny_masks,
     }
 }
@@ -4641,8 +5053,14 @@ fn missing_dir_masks_with(
     nested_repos: &[PathBuf],
     inspect_only: bool,
 ) -> Vec<PathBuf> {
-    if inspect_only || !config.mask_missing_deny_paths {
+    if inspect_only {
         return Vec::new();
+    }
+    // Not behind `mask_missing_deny_paths`: these masks exist only under a
+    // broad `allow.write`, which already changes this launch.
+    let persist = host_persistence_missing_masks(config);
+    if !config.mask_missing_deny_paths {
+        return persist;
     }
     // Resolved, because the writable binds `build_bwrap_args` compares
     // against are canonical: an agent root reached through `XDG_*`,
@@ -4664,7 +5082,70 @@ fn missing_dir_masks_with(
         write_roots.extend(nested_repos.iter().map(PathBuf::as_path));
         masks.extend(missing_worktree_config_masks(&write_roots, &git_dirs));
     }
+    masks.extend(persist);
     masks
+}
+
+/// The missing host login and autostart paths under a broad `allow.write`
+/// that bubblewrap can mask: directories with an empty read-only tmpfs,
+/// [`policy::HOST_PERSISTENCE_MASKABLE_FILES`] with `/dev/null`. bwrap leaves
+/// the empty mountpoint on the host.
+#[cfg(any(target_os = "linux", test))]
+fn host_persistence_missing_masks(config: &SandboxConfig) -> Vec<PathBuf> {
+    let covered = host_persistence_protect_paths(config);
+    host_persistence_candidates(config.home_dir)
+        .into_iter()
+        .filter(|(_, e)| {
+            policy::host_persistence_is_dir(e)
+                || policy::HOST_PERSISTENCE_MASKABLE_FILES.contains(e)
+        })
+        .map(|(p, _)| crate::config::canonicalize_deepest(&p))
+        .filter(|p| p.symlink_metadata().is_err())
+        .filter(|p| covered.contains(p))
+        .collect()
+}
+
+/// What a broad `allow.write` leaves writable among the host login and
+/// autostart paths: all of them without bubblewrap (Landlock cannot subtract
+/// from a grant), and with it the missing ones no mask covers.
+#[cfg(any(target_os = "linux", test))]
+fn host_persistence_unprotected(
+    config: &SandboxConfig,
+    bwrap_args: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let paths = host_persistence_protect_paths(config);
+    let Some(args) = bwrap_args else {
+        return paths;
+    };
+    let missing: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| p.symlink_metadata().is_err())
+        .collect();
+    unmasked_missing_dirs(&missing, args)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn host_persistence_warning(config: &SandboxConfig, unprotected: &[PathBuf]) -> Option<String> {
+    if unprotected.is_empty() {
+        return None;
+    }
+    let grants: Vec<String> = config
+        .extra_write
+        .iter()
+        .filter(|w| unprotected.iter().any(|p| p.starts_with(w)))
+        .map(|w| w.display().to_string())
+        .collect();
+    let paths: Vec<String> = unprotected
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Some(format!(
+        "allow.write {} covers host login and autostart paths that stay writable on this \
+         host: {}. Landlock cannot subtract them from the grant; only Bubblewrap can, and \
+         only for paths that exist or can be masked. Narrow the grant, or install bubblewrap.",
+        grants.join(", "),
+        paths.join(", ")
+    ))
 }
 
 /// The masks [`missing_dir_masks`] asked for that the wrapper did not
@@ -4696,13 +5177,14 @@ fn overlay_paths(
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
     credential_targets: &[PathBuf],
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let ro_protect = ro_protect_paths(config, extra_git_dirs, nested_repos);
+    let host_run = host_run_paths(config, extra_git_dirs, nested_repos);
     let mut pins = pin_paths(config, extra_git_dirs, nested_repos);
     pins.extend(home_config_target_pins(config, credential_targets));
     pins.sort();
     pins.dedup();
-    (ro_protect, pins)
+    (ro_protect, pins, host_run)
 }
 
 /// #705: remove the Claude hook-script grants (`claude_hook_script_grants`,
@@ -4891,6 +5373,7 @@ fn prepare_impl(
     extra_git_dirs: &[PathBuf],
     pnpm_shadow_dir: Option<&Path>,
     inspect_only: bool,
+    create_mask_placeholder: bool,
     canonical_grants: &[(PathBuf, PathBuf)],
     base: &std::cell::OnceCell<LandlockPolicy>,
 ) -> Result<PreparedSandbox, String> {
@@ -4986,12 +5469,19 @@ fn prepare_impl(
         credential_targets,
         mut ro_protect,
         mut pins,
+        mut host_run,
         deny_masks,
     } = {
         if !inspect_only {
             seed_claude_settings(config);
         }
-        bwrap_plan(config, extra_git_dirs, canonical_grants, base)
+        bwrap_plan(
+            config,
+            extra_git_dirs,
+            canonical_grants,
+            base,
+            create_mask_placeholder,
+        )
     };
     // #790: the `/proc/self` rule binds to the first child's `/proc/<pid>`,
     // so every process it starts gets EACCES on its own `/proc/self/*`
@@ -5040,12 +5530,34 @@ fn prepare_impl(
         bubblewrap::Overlays {
             read_only: &ro_protect,
             pins: &pins,
+            host_run: &host_run,
             mask_missing: &mask_missing,
+            rebind_writable: &host_persistence_exempt_grants(config),
         },
         &deny_masks,
     )?;
+    // Stated gap: without Bubblewrap the keyed overlays stay writable (#1184).
+    if bwrap_wrapper.is_none()
+        && let Some(w) = host_tool_ro_overlays_unenforced_warning(&host_tool_ro_overlays(
+            config.home_dir,
+            config.readonly_host_tool_paths,
+        ))
+    {
+        ui::warn(&w);
+    }
+    // No silent grants: say which login and autostart paths stay writable.
+    let unprotected = host_persistence_unprotected(
+        config,
+        bwrap_wrapper.as_ref().map(|w| w.bwrap_args.as_slice()),
+    );
+    if let Some(w) = host_persistence_warning(config, &unprotected) {
+        ui::warn(&w);
+    }
     if let Some(w) = &bwrap_wrapper {
-        for p in unmasked_missing_dirs(&mask_missing, &w.bwrap_args) {
+        for p in unmasked_missing_dirs(&mask_missing, &w.bwrap_args)
+            .into_iter()
+            .filter(|p| !unprotected.contains(p))
+        {
             ui::warn(&format!(
                 "sandbox.mask_missing_deny_paths: {} is missing and could not be masked \
                  (its parent is missing or outside the writable grant), so the agent may \
@@ -5116,12 +5628,14 @@ fn prepare_impl(
             }
             profile_text.push('\n');
         } else if !made.is_empty() {
-            (ro_protect, pins) =
+            (ro_protect, pins, host_run) =
                 overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
             let overlays = bubblewrap::Overlays {
                 read_only: &ro_protect,
                 pins: &pins,
+                host_run: &host_run,
                 mask_missing: &mask_missing,
+                rebind_writable: &host_persistence_exempt_grants(config),
             };
             let rebuilt =
                 bubblewrap::build_wrapper(&policy, overlays, &deny_masks, strict, config.netns)
@@ -5224,6 +5738,8 @@ fn prepare_impl(
     let proc_dropped = proc_grant && policy.fs_rules.pop().is_some();
     if let Some(w) = bwrap_wrapper.as_mut() {
         w.proc_limited_on_fallback = proc_dropped;
+        w.ro_overlays_on_fallback =
+            host_tool_ro_overlays(config.home_dir, config.readonly_host_tool_paths);
     }
     let dropped = drop_claude_hook_grants(config, &mut policy);
     if bwrap_wrapper.is_none() {
@@ -5374,6 +5890,8 @@ fn prepare_impl(
             .any(|e| e == "ms-playwright" || e == "ms-playwright/puppeteer"),
         proxy_port: config.proxy_port,
         state_exposed: false,
+        opencode_auth_refused: None,
+        placeholder_dirs: Vec::new(),
         agent: config.agent,
         allow_localhost: config.localhost_ports.to_vec(),
         allow_localhost_any: config.allow_localhost_any,
@@ -5430,6 +5948,10 @@ fn validate_config_paths(config: &SandboxConfig) -> Result<(), String> {
     // interpolates it into the managed-root rules as well (#574).
     if let Some(root) = config.managed_worktree_root {
         policy::validate_sbpl_path(root).map_err(|e| format!("Managed worktree root: {e}"))?;
+        // The staging deny names the canonical base, a separate spelling.
+        if let Some(base) = root.parent().and_then(|b| std::fs::canonicalize(b).ok()) {
+            policy::validate_sbpl_path(&base).map_err(|e| format!("Managed worktree base: {e}"))?;
+        }
     }
     if let Some(socket) = config.worktree_socket {
         policy::validate_sbpl_path(socket).map_err(|e| format!("Worktree broker socket: {e}"))?;
@@ -5451,6 +5973,9 @@ fn validate_config_paths(config: &SandboxConfig) -> Result<(), String> {
     }
     if let Some(p) = config.git_hooks_path {
         policy::validate_sbpl_path(p).map_err(|e| format!("Git hooks path: {e}"))?;
+    }
+    for p in config.repo_hooks_dirs {
+        policy::validate_sbpl_path(p).map_err(|e| format!("core.hooksPath: {e}"))?;
     }
     if let Some(p) = config.git_common_dir {
         policy::validate_sbpl_path(p).map_err(|e| format!("Git common dir: {e}"))?;
@@ -5600,6 +6125,18 @@ fn validate_created_playwright_socket_dir(path: &Path) -> Result<(), String> {
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_probe_gets_only_the_helper_env() {
+        let before = crate::clean_env::helper_env_calls();
+        // A stub, never the real keychain.
+        assert_eq!(
+            copilot_keychain_acct_via(Path::new("/usr/bin/true")),
+            Ok(None)
+        );
+        assert_eq!(crate::clean_env::helper_env_calls(), before + 1);
+    }
 
     /// #1164: literal and data-only write grants count, not only subpaths.
     #[test]
@@ -6040,6 +6577,256 @@ mod tests {
         });
     }
 
+    #[test]
+    fn host_persistence_paths_protected_only_under_a_write_grant() {
+        let home = Path::new("/h");
+        let mut config = test_config(home, &[]);
+        assert!(host_persistence_protect_paths(&config).is_empty());
+        let profile = generate_profile(&config, &[]);
+        assert!(!profile.contains("Host login and autostart"), "{profile}");
+
+        let grant = [PathBuf::from("/h")];
+        config.extra_write = &grant;
+        let paths = host_persistence_protect_paths(&config);
+        for p in [
+            "/h/.zshrc",
+            "/h/Library/LaunchAgents",
+            "/h/.config/systemd/user",
+        ] {
+            assert!(paths.contains(&PathBuf::from(p)), "{p}: {paths:?}");
+        }
+        let profile = generate_profile(&config, &[]);
+        let deny = "(deny file-write* (subpath \"/h/.zshrc\"))";
+        let allow = "(allow file-write* (subpath \"/h\"))";
+        assert!(
+            profile.find(allow).unwrap() < profile.find(deny).unwrap(),
+            "deny must follow the user allow: {profile}"
+        );
+
+        // A narrower grant protects only what it covers.
+        let grant = [PathBuf::from("/h/.config")];
+        config.extra_write = &grant;
+        let paths = host_persistence_protect_paths(&config);
+        assert!(
+            paths.contains(&PathBuf::from("/h/.config/fish")),
+            "{paths:?}"
+        );
+        assert!(!paths.contains(&PathBuf::from("/h/.zshrc")), "{paths:?}");
+
+        // A project inside a persistence path stays writable.
+        let grant = [PathBuf::from("/h")];
+        config.extra_write = &grant;
+        config.project_dir = Path::new("/h/bin/tool");
+        assert!(!host_persistence_protect_paths(&config).contains(&PathBuf::from("/h/bin")));
+    }
+
+    #[test]
+    fn host_persistence_missing_paths_are_masked_or_warned() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        std::fs::write(h.join(".zshrc"), "").unwrap();
+        let grant = [h.clone()];
+        let mut config = test_config(&h, &[]);
+        config.extra_write = &grant;
+        let masks = host_persistence_missing_masks(&config);
+        assert!(masks.contains(&h.join(".bashrc")), "{masks:?}");
+        assert!(masks.contains(&h.join("bin")), "{masks:?}");
+        assert!(!masks.contains(&h.join(".zshrc")), "exists: {masks:?}");
+        assert!(!masks.contains(&h.join(".bash_profile")), "{masks:?}");
+        assert!(!masks.contains(&h.join(".ssh/rc")), "{masks:?}");
+
+        // Without bubblewrap every covered path is named in the warning.
+        let all = host_persistence_unprotected(&config, None);
+        assert!(all.contains(&h.join(".zshrc")), "{all:?}");
+        let w = host_persistence_warning(&config, &all).unwrap();
+        assert!(
+            w.contains(&h.display().to_string()) && w.contains(".zshrc"),
+            "{w}"
+        );
+
+        // With it, only missing paths no mask covers remain.
+        let args: Vec<String> = ["--ro-bind", "/dev/null"]
+            .iter()
+            .map(std::string::ToString::to_string)
+            .chain([h.join(".bashrc").display().to_string()])
+            .collect();
+        let left = host_persistence_unprotected(&config, Some(&args));
+        assert!(!left.contains(&h.join(".bashrc")), "{left:?}");
+        assert!(!left.contains(&h.join(".zshrc")), "{left:?}");
+        assert!(left.contains(&h.join(".bash_profile")), "{left:?}");
+
+        config.extra_write = &[];
+        assert!(
+            host_persistence_warning(&config, &host_persistence_unprotected(&config, None))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn host_persistence_grant_classifies_broader_and_explicit() {
+        let home = Path::new("/h");
+        let broader = Some(PersistenceGrant::Broader);
+        let explicit = Some(PersistenceGrant::Explicit);
+        for p in ["/", "/h", "/h/Library", "/h/.config", "/h/.local"] {
+            assert_eq!(host_persistence_grant(home, Path::new(p)), broader, "{p}");
+        }
+        for p in [
+            "/h/Library/LaunchAgents",
+            "/h/.config/fish/conf.d",
+            "/h/bin",
+        ] {
+            assert_eq!(host_persistence_grant(home, Path::new(p)), explicit, "{p}");
+        }
+        for p in ["/h/Repos", "/h/.cache", "/opt"] {
+            assert_eq!(host_persistence_grant(home, Path::new(p)), None, "{p}");
+        }
+        // A symlinked spelling of home, and a grant on an entry's link target.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("home");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(host_persistence_grant(&real, &link), broader);
+        let dots = root.join("dotfiles/fish");
+        std::fs::create_dir_all(&dots).unwrap();
+        std::fs::create_dir_all(real.join(".config")).unwrap();
+        std::os::unix::fs::symlink(&dots, real.join(".config/fish")).unwrap();
+        assert_eq!(host_persistence_grant(&real, &dots), explicit);
+    }
+
+    #[test]
+    fn host_persistence_explicit_grant_wins_and_ancestors_are_pinned() {
+        let home = Path::new("/h");
+        let mut config = test_config(home, &[]);
+        let grants = [PathBuf::from("/h"), PathBuf::from("/h/.local/bin")];
+        config.extra_write = &grants;
+        let paths = host_persistence_protect_paths(&config);
+        assert!(
+            !paths.contains(&PathBuf::from("/h/.local/bin")),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&PathBuf::from("/h/.zshrc")), "{paths:?}");
+        let w = host_persistence_explicit_warnings(&config);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("/h/.local/bin is a known"), "{w:?}");
+        let profile = generate_profile(&config, &[]);
+        assert!(
+            !profile.contains("(subpath \"/h/.local/bin\"))\n(deny"),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains("(deny file-write* (subpath \"/h/.local/bin\"))"),
+            "{profile}"
+        );
+
+        let pins = host_persistence_pin_dirs(&config);
+        for d in [
+            "/h/Library",
+            "/h/.config",
+            "/h/.config/systemd",
+            "/h/.local/share/systemd",
+        ] {
+            assert!(pins.contains(&PathBuf::from(d)), "{d}: {pins:?}");
+        }
+        assert!(!pins.contains(&PathBuf::from("/h")), "{pins:?}");
+        assert!(
+            profile.contains("(deny file-write-unlink (literal \"/h/.config/systemd\"))"),
+            "{profile}"
+        );
+        assert!(profile.contains("zcompdump"), "{profile}");
+    }
+
+    #[test]
+    fn host_persistence_inner_grant_exempts_only_its_subtree() {
+        let home = Path::new("/h");
+        let mut config = test_config(home, &[]);
+        let grants = [PathBuf::from("/h"), PathBuf::from("/h/.config/fish/conf.d")];
+        config.extra_write = &grants;
+        assert!(
+            host_persistence_protect_paths(&config).contains(&PathBuf::from("/h/.config/fish"))
+        );
+        assert_eq!(
+            host_persistence_exempt_grants(&config),
+            [PathBuf::from("/h/.config/fish/conf.d")]
+        );
+        let profile = generate_profile(&config, &[]);
+        assert!(
+            profile.contains(
+                "(deny file-write* (require-all (subpath \"/h/.config/fish\") (require-not (subpath \"/h/.config/fish/conf.d\"))))"
+            ),
+            "{profile}"
+        );
+        let w = host_persistence_explicit_warnings(&config);
+        assert!(
+            w[0].contains("the rest of /h/.config/fish stays read-only"),
+            "{w:?}"
+        );
+
+        // An explicit ~/.zshrc keeps the other rc files and the siblings denied.
+        let grants = [PathBuf::from("/h"), PathBuf::from("/h/.zshrc")];
+        config.extra_write = &grants;
+        let paths = host_persistence_protect_paths(&config);
+        assert!(!paths.contains(&PathBuf::from("/h/.zshrc")), "{paths:?}");
+        assert!(paths.contains(&PathBuf::from("/h/.zprofile")), "{paths:?}");
+        assert_eq!(host_persistence_zsh_dirs(&config), [PathBuf::from("/h")]);
+    }
+
+    #[test]
+    fn zsh_siblings_are_recognised() {
+        assert!(is_zsh_sibling(Path::new("/h/.zshrc.zwc")));
+        assert!(is_zsh_sibling(Path::new("/h/.zcompdump-host-5.9")));
+        assert!(!is_zsh_sibling(Path::new("/h/.zshrc")));
+        assert!(!is_zsh_sibling(Path::new("/h/other.zwc")));
+    }
+
+    /// The missing directories above the protected paths and above a
+    /// `core.hooksPath` directory are planned, and creating them leaves an
+    /// existing one alone.
+    #[test]
+    fn protected_ancestors_are_planned_and_created_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        std::fs::create_dir_all(project.join(".github")).unwrap();
+        let hooks = [project.join("tools/hooks/_")];
+        let config = SandboxConfig {
+            project_dir: &project,
+            repo_hooks_dirs: &hooks,
+            ..test_config(tmp.path(), &[])
+        };
+        let created = create_missing_dirs(&planned_protected_ancestors(&config));
+        for d in [
+            ".opencode",
+            ".agents",
+            ".pi",
+            ".claude",
+            "tools",
+            "tools/hooks",
+        ] {
+            assert!(created.contains(&project.join(d)), "{d}: {created:?}");
+            assert!(project.join(d).is_dir());
+        }
+        assert!(!created.contains(&project.join(".github")));
+        assert!(!project.join("tools/hooks/_").exists());
+    }
+
+    /// An unreadable `core.hooksPath` refuses the launch, with what to do.
+    #[test]
+    fn unreadable_hooks_path_refuses_the_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let problem = ["/p: timed out".to_string()];
+        let config = SandboxConfig {
+            repo_hooks_unreadable: &problem,
+            ..test_config(tmp.path(), &[])
+        };
+        let err = refuse_unreadable_hooks_path(&config).unwrap_err();
+        assert!(
+            err.contains("/p: timed out") && err.contains("launch again"),
+            "{err}"
+        );
+        assert!(refuse_unreadable_hooks_path(&test_config(tmp.path(), &[])).is_ok());
+    }
+
     pub(super) fn test_config<'a>(home_dir: &'a Path, grants: &'a [PathBuf]) -> SandboxConfig<'a> {
         SandboxConfig {
             project_dir: Path::new("/project"),
@@ -6073,6 +6860,8 @@ mod tests {
             java_home: None,
             dotnet_root: None,
             git_hooks_path: None,
+            repo_hooks_dirs: &[],
+            repo_hooks_unreadable: &[],
             git_common_dir: None,
             root_agents_md: None,
             allow_gpg_signing: false,
@@ -6157,6 +6946,7 @@ mod tests {
             deny_mask_count: 0,
             socket_mask_count: 0,
             proc_limited_on_fallback: false,
+            ro_overlays_on_fallback: Vec::new(),
             proxy_forced: false,
             plain_file: None,
         });
@@ -6241,6 +7031,7 @@ mod tests {
             deny_mask_count: 0,
             socket_mask_count: 0,
             proc_limited_on_fallback: false,
+            ro_overlays_on_fallback: Vec::new(),
             proxy_forced: false,
             plain_file: None,
         });
@@ -6337,6 +7128,7 @@ mod tests {
                 deny_mask_count: 0,
                 socket_mask_count: 0,
                 proc_limited_on_fallback: false,
+                ro_overlays_on_fallback: Vec::new(),
                 proxy_forced: false,
                 plain_file: Some(1),
             });
@@ -6783,7 +7575,7 @@ mod tests {
         );
         assert!(error.contains("sandbox.refuse_unenforced false"), "{error}");
         // `cplt check` / `--print-profile` refuse exactly when a launch does.
-        let Err(inspected) = prepare_with_pnpm_shadow(&config, None, true) else {
+        let Err(inspected) = prepare_with_pnpm_shadow(&config, None, true, false) else {
             panic!("inspect must refuse like the launch");
         };
         assert_eq!(inspected, error);
@@ -6973,7 +7765,7 @@ mod tests {
         config.use_bubblewrap = Some(false);
         let app_data = policy::cypress_app_data_dir_with_env(&home, &policy::no_cache_env);
 
-        prepare_with_pnpm_shadow(&config, None, true).expect("inspection must validate");
+        prepare_with_pnpm_shadow(&config, None, true, false).expect("inspection must validate");
         assert!(!app_data.exists(), "inspection must not create app state");
 
         prepare(&config).expect("launch must prepare app state");
@@ -7281,6 +8073,15 @@ mod tests {
         config.managed_worktree_root = Some(&root);
         let err = super::validate_config_paths(&config).expect_err("must refuse");
         assert!(err.contains("Managed worktree root"), "{err}");
+
+        // A clean spelling whose base resolves to an unnameable directory.
+        let real = home.join("b\"q");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, home.join("link")).expect("symlink");
+        let root = home.join("link/fp");
+        config.managed_worktree_root = Some(&root);
+        let err = super::validate_config_paths(&config).expect_err("must refuse");
+        assert!(err.contains("Managed worktree base"), "{err}");
     }
 
     /// A gh config dir SBPL cannot name launches without the gh grant instead
@@ -7359,6 +8160,7 @@ mod tests {
             &[],
             bubblewrap::Overlays::default(),
             &bubblewrap::DenyMasks::default(),
+            false,
             false,
         );
         let state = crate::doctor::bubblewrap_state(None, false, &config, &[]);
@@ -8141,6 +8943,22 @@ mod tests {
         assert!(err.contains(NAMED_GIT_DIR_SOURCE), "{err}");
     }
 
+    /// zsh caches cannot be granted: they stay denied, so a grant would be inert.
+    #[test]
+    fn write_grant_on_zsh_cache_is_refused() {
+        let h = Path::new("/h");
+        for f in [".zshrc.zwc", ".zcompdump", ".zcompdump-host-5.9"] {
+            let err = validate_grant_path("allow.write", &h.join(f), h).unwrap_err();
+            assert!(err.contains("zsh caches"), "{err}");
+        }
+        assert!(validate_grant_path("allow.read", &h.join(".zshrc.zwc"), h).is_ok());
+        assert!(validate_grant_path("allow.write", &h.join("x/.zshrc.zwc"), h).is_ok());
+        let mut config = test_config(h, &[]);
+        let grants = [h.join(".zcompdump")];
+        config.extra_write = &grants;
+        assert!(host_persistence_explicit_warnings(&config).is_empty());
+    }
+
     /// #1095: a write grant on cplt's state dir or an ancestor (`~/.config`,
     /// `$HOME`) is refused, at config-set time and for every writable tree at
     /// launch; read grants and unrelated write grants are not.
@@ -8588,7 +9406,7 @@ mod tests {
             config.copilot_cache_env = &env;
             config.use_bubblewrap = Some(false);
 
-            prepare_with_pnpm_shadow(&config, None, true).unwrap();
+            prepare_with_pnpm_shadow(&config, None, true, false).unwrap();
             assert!(!pkg.parent().unwrap().exists(), "{var}: inspect wrote");
 
             prepare(&config).unwrap_or_else(|e| panic!("{var}: {e}"));
@@ -9454,6 +10272,31 @@ mod account_tests {
         let p = std::fs::canonicalize(&real).unwrap().join("new/hosts.yml");
         assert!(hosts_agent_writable(&p, &p, &writable));
         assert_eq!(resolve_unwritable(&p, &writable), Err(()));
+    }
+
+    /// #1156: the macOS data-volume root and spellings of it match nothing,
+    /// so grants and denies on it are refused, not emitted.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn firmlink_root_is_refused_for_grants_and_denies() {
+        let home = std::path::Path::new("/Users/nobody-cplt");
+        for spelled in [
+            "/System/Volumes/Data",
+            "/System/Volumes/Data/.",
+            "/System/Volumes/Data/",
+        ] {
+            let p = crate::config::canonicalize_strict(std::path::Path::new(spelled)).unwrap();
+            for key in ["allow.read", "allow.write"] {
+                let e = super::validate_grant_path(key, &p, home).unwrap_err();
+                assert!(e.contains("firmlink"), "{spelled} {key}: {e}");
+            }
+            let e = super::refuse_filesystem_root("deny path", &p).unwrap_err();
+            assert!(e.contains("firmlink"), "{spelled}: {e}");
+        }
+        assert!(
+            super::refuse_filesystem_root("deny path", std::path::Path::new("/System/Volumes"))
+                .is_ok()
+        );
     }
 
     #[test]

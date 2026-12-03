@@ -586,6 +586,38 @@ pub fn pnpm_config_residuals(rules: &[FsRule], home: &Path) -> Vec<String> {
         .collect()
 }
 
+fn podman_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
+    match policy::DockerAccess::from_flags(config.allow_docker, config.allow_rootless_docker) {
+        policy::DockerAccess::Off => Vec::new(),
+        _ => policy::linux_podman_state_dirs(
+            config.home_dir,
+            policy::current_uid(),
+            policy::xdg_runtime_dir_env().as_deref(),
+        ),
+    }
+}
+
+/// Create the Podman state dirs [`generate_policy`] grants. A rule on a
+/// missing path is skipped and bwrap drops its bind, so a first
+/// `podman --remote` could not create `libpod/` in the read-only runtime dir.
+/// Made the way Podman would (0700, never through a link, never the runtime
+/// dir itself). Launch only, before the policy: inspect writes nothing (#1198).
+pub fn ensure_podman_state_dirs(config: &super::SandboxConfig) {
+    for dir in podman_state_dirs(config) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    }
+}
+
+/// The Podman state dirs [`ensure_podman_state_dirs`] would create. For
+/// `cplt check`, which must not write the host (#1227).
+pub fn missing_podman_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
+    podman_state_dirs(config)
+        .into_iter()
+        .filter(|d| d.symlink_metadata().is_err())
+        .collect()
+}
+
 pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
     let mut fs_rules = Vec::new();
     let home = config.home_dir;
@@ -1212,18 +1244,7 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
         }
         policy::DockerAccess::Off => Vec::new(),
     };
-    let podman_state = match docker {
-        policy::DockerAccess::Off => Vec::new(),
-        _ => policy::linux_podman_state_dirs(home, uid, xdg.as_deref()),
-    };
-    // A rule on a missing path is skipped and bwrap drops its bind, so a
-    // first `podman --remote` could not create `libpod/` in the read-only
-    // runtime dir. Make it here, before the mount plan, the way Podman
-    // would (0700, never through a link, never the runtime dir itself).
-    for dir in &podman_state {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
-    }
+    let podman_state = podman_state_dirs(config);
     for path in docker_sockets.into_iter().chain(podman_state) {
         fs_rules.push(FsRule {
             // A rootless entry lives in a dir the user owns, so a link there
@@ -1633,6 +1654,12 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
             })
             .map(|rule| rule.path.clone()),
     );
+    // Never create under another HOME (the passwd one, when this launch was
+    // given a different HOME): its tool dirs belong to that account (#1273).
+    // A relocated dir outside every HOME (GOPATH=/opt/go) is still created.
+    let other_home = crate::config::account_home().filter(|a| a != home);
+    precreate_dirs
+        .retain(|d| d.starts_with(home) || other_home.as_ref().is_none_or(|a| !d.starts_with(a)));
     precreate_dirs.sort();
     precreate_dirs.dedup();
 
@@ -2506,6 +2533,46 @@ fn build_seccomp_filter(proxy_forced: bool) -> Vec<BpfInstruction> {
         filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_VAL));
     }
 
+    // Step 2a': deny nested user and mount namespaces created through
+    // `clone`/`clone3` (#1191). `unshare`/`setns` are already in the blocklist,
+    // but `clone(CLONE_NEWUSER)` reaches the same place. A nested namespace
+    // created mid-session would not see binds the session adds later, and a
+    // new user namespace hands its creator a full capability set inside it.
+    //
+    // `clone3` passes its flags behind a pointer (`struct clone_args`), which
+    // BPF cannot read, so it is refused with ENOSYS. That is what kernels
+    // before 5.3 return and what Docker's default seccomp profile does, so
+    // glibc, musl, Go and Rust std all fall back to `clone`, where the flags
+    // are a plain integer (arg0 on both x86_64 and aarch64). The kernel takes
+    // clone flags as `unsigned long`, but every CLONE_NEW* bit sits in the low
+    // word, so comparing the low 32 bits is enough.
+    //
+    // A still holds the syscall number. The non-clone path leaves A untouched
+    // for the ioctl block; the allowed-clone path returns ALLOW directly, so A
+    // holding the masked flags never reaches a later compare.
+    {
+        const ENOSYS_VAL: u32 = libc::ENOSYS as u32;
+        const NS_FLAGS: u32 = (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u32;
+        filter.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_clone3 as u32,
+            0,
+            1,
+        ));
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS_VAL));
+        filter.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_clone as u32,
+            0,
+            5,
+        ));
+        filter.push(stmt(BPF_LD | BPF_W | BPF_ABS, ARG0_LO_OFFSET));
+        filter.push(stmt(BPF_ALU | BPF_AND | BPF_K, NS_FLAGS));
+        filter.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_VAL));
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    }
+
     // Step 2b: deny the terminal-injection ioctls (GHSA-q3p2-6x2x-8w8w,
     // CVE-2017-5226). Always applied, in every mode.
     //
@@ -2584,16 +2651,19 @@ fn build_seccomp_filter(proxy_forced: bool) -> Vec<BpfInstruction> {
         // Reload the syscall number into A. The blocklist loop leaves it in A,
         // but the ioctl block above reloads A with arg1 on its benign-ioctl
         // fall-through, so reload here rather than depend on which path we came
-        // from. jf = 10 skips the whole block below and lands on the
+        // from. jf = 11 skips the whole block below and lands on the
         // default-allow return appended after it.
         filter.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
         filter.push(jump(
             BPF_JMP | BPF_JEQ | BPF_K,
             libc::SYS_socket as u32,
             0,
-            10,
+            11,
         ));
         filter.push(stmt(BPF_LD | BPF_W | BPF_ABS, ARG0_LO_OFFSET));
+        // AF_VSOCK reaches the hypervisor host from a VM guest and is not a
+        // path to the proxy, so it is denied outright (jt = 8 lands on the deny).
+        filter.push(jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_VSOCK as u32, 8, 0));
         // AF_INET / AF_INET6 → fall through to the type check; anything else
         // (AF_UNIX, AF_NETLINK, …) → skip the whole block to the allow.
         filter.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0));
@@ -3346,6 +3416,42 @@ mod tests {
         }
     }
 
+    /// Pre-create skips another HOME's dirs, not a relocated dir outside every HOME (#1273).
+    #[test]
+    fn precreate_dirs_stay_under_home() {
+        let home = Path::new("/home/scratch");
+        let dir = crate::sandbox::HOME_TOOL_DIRS
+            .iter()
+            .find(|d| d.write)
+            .unwrap();
+        let tool_dirs = [
+            crate::sandbox::ResolvedToolDir {
+                path: PathBuf::from("/account/.gradle"),
+                target: None,
+                dir,
+            },
+            crate::sandbox::ResolvedToolDir {
+                path: PathBuf::from("/opt/go"),
+                target: None,
+                dir,
+            },
+            crate::sandbox::ResolvedToolDir {
+                path: home.join(".inside"),
+                target: None,
+                dir,
+            },
+        ];
+        let mut config = test_config(Path::new("/project"), home);
+        config.existing_home_tool_dirs = Some(&tool_dirs);
+        let policy = temp_env::with_var("CPLT_TEST_ACCOUNT_HOME", Some("/account"), || {
+            generate_policy(&config)
+        });
+        let got = &policy.precreate_dirs;
+        assert!(got.contains(&home.join(".inside")), "{got:?}");
+        assert!(got.contains(&PathBuf::from("/opt/go")), "{got:?}");
+        assert!(!got.contains(&PathBuf::from("/account/.gradle")), "{got:?}");
+    }
+
     /// Build a minimal SandboxConfig for testing.
     fn test_config<'a>(
         project_dir: &'a Path,
@@ -3382,6 +3488,8 @@ mod tests {
             java_home: None,
             dotnet_root: None,
             git_hooks_path: None,
+            repo_hooks_dirs: &[],
+            repo_hooks_unreadable: &[],
             git_common_dir: None,
             root_agents_md: None,
             allow_gpg_signing: false,
@@ -3412,6 +3520,102 @@ mod tests {
             allow_git_config_write: true,
             keychain_substitute: None,
         }
+    }
+
+    /// #1057 review: the default OpenCode layout, judged by the real
+    /// policy, keeps the v2 GitHub MCP config dir usable despite cplt's own
+    /// `auth.json` file rule there. A user file grant inside still refuses.
+    #[test]
+    fn opencode_config_dir_check_exempts_only_cplts_own_plain_files() {
+        let tmp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        let t = std::fs::canonicalize(tmp.path()).unwrap();
+        let (home, project) = (t.join("home"), t.join("proj"));
+        let oc = home.join(".config/opencode");
+        std::fs::create_dir_all(&oc).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(oc.join("auth.json"), "{}").unwrap();
+        std::fs::write(oc.join("opencode.json"), "{}").unwrap();
+        let vars = [
+            ("XDG_CONFIG_HOME", None::<&str>),
+            ("XDG_DATA_HOME", None),
+            ("XDG_STATE_HOME", None),
+            ("XDG_CACHE_HOME", None),
+            ("OPENCODE_CONFIG_DIR", None),
+        ];
+        temp_env::with_vars(vars, || {
+            // #1282: cplt's own `opencode.json` rule is exempt while it is a
+            // plain file (the proxy it can switch on is fixed and read-only);
+            // a link planted there could redirect the read, so it counts.
+            let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
+            let mut config = test_config(&project, &home);
+            config.agent = crate::agent::Agent::OpenCode;
+            config.agent_dirs = &dirs;
+            let policy = generate_policy(&config);
+            // The fixture must sit outside every tree the policy grants by
+            // itself (a checkout under a temp dir puts `target/` in one).
+            let bare = generate_policy(&test_config(&project, &home));
+            if let Some((_, tree)) = crate::check::writable_tree_on_path(&bare, &home, &oc) {
+                eprintln!(
+                    "skipped: fixture home {} is inside always-writable {}; move the checkout",
+                    home.display(),
+                    tree.display()
+                );
+                return;
+            }
+            assert!(
+                policy
+                    .fs_rules
+                    .iter()
+                    .any(|r| r.access.write && r.path == oc.join("auth.json")),
+                "fixture: cplt's own auth.json rule is present"
+            );
+            assert_eq!(
+                crate::opencode_v2::config_dir_writable(&policy, &home, &oc),
+                None
+            );
+            // The plain helper still sees the rule: the exemption is scoped.
+            assert!(crate::check::writable_on_or_under(&policy, &home, &oc).is_some());
+            // Only for the dir the agent dir names: asked through another
+            // spelling of it, the same rule counts.
+            let alias = t.join("alias");
+            std::os::unix::fs::symlink(&oc, &alias).unwrap();
+            assert_eq!(
+                crate::opencode_v2::config_dir_writable(&policy, &home, &alias),
+                Some(oc.join("auth.json"))
+            );
+            // Planted at the exempt path: a live or dangling symlink, or a
+            // FIFO, is not cplt's plain file and refuses.
+            let auth = oc.join("auth.json");
+            let check = || crate::opencode_v2::config_dir_writable(&policy, &home, &oc);
+            std::fs::remove_file(&auth).unwrap();
+            std::os::unix::fs::symlink(oc.join("opencode.json"), &auth).unwrap();
+            assert_eq!(check(), Some(auth.clone()), "live symlink");
+            std::fs::remove_file(&auth).unwrap();
+            std::os::unix::fs::symlink(oc.join("missing"), &auth).unwrap();
+            assert_eq!(check(), Some(auth.clone()), "dangling symlink");
+            std::fs::remove_file(&auth).unwrap();
+            crate::untrusted::tests::mkfifo(&auth);
+            assert_eq!(check(), Some(auth.clone()), "fifo");
+            std::fs::remove_file(&auth).unwrap();
+            std::fs::write(&auth, "{}").unwrap();
+            let oj = oc.join("opencode.json");
+            std::fs::remove_file(&oj).unwrap();
+            std::os::unix::fs::symlink(oc.join("elsewhere.json"), &oj).unwrap();
+            assert_eq!(check(), Some(oj.clone()), "linked opencode.json");
+            std::fs::remove_file(&oj).unwrap();
+            std::fs::write(&oj, "{}").unwrap();
+
+            let extra = [oc.join("plugins")];
+            let mut config = test_config(&project, &home);
+            config.agent = crate::agent::Agent::OpenCode;
+            config.agent_dirs = &dirs;
+            config.extra_write = &extra;
+            let policy = generate_policy(&config);
+            assert_eq!(
+                crate::opencode_v2::config_dir_writable(&policy, &home, &oc),
+                Some(oc.join("plugins"))
+            );
+        });
     }
 
     #[test]
@@ -4943,6 +5147,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn proxy_forced_seccomp_denies_vsock() {
+        let nr = libc::SYS_socket as u32;
+        let vsock = libc::AF_VSOCK as u64;
+        for ty in [libc::SOCK_STREAM as u64, libc::SOCK_DGRAM as u64] {
+            assert_eq!(
+                run_filter(&build_seccomp_filter(true), nr, ARCH, sock(vsock, ty)),
+                EPERM
+            );
+            assert_eq!(
+                run_filter(&build_seccomp_filter(false), nr, ARCH, sock(vsock, ty)),
+                ALLOW,
+                "only proxy.forced restricts socket families"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn proxy_forced_seccomp_denies_sctp_and_dccp() {
         // The reason the rule is an allow-list. SCTP and DCCP are reached with
         // SOCK_STREAM / SOCK_SEQPACKET, so a deny-list of DGRAM+RAW would let
@@ -5099,6 +5321,56 @@ mod tests {
                 run_filter(&filter, libc::SYS_read as u32, 0x4000_0003, [0; 6]),
                 EPERM,
                 "arch guard must reject the compat ABI (proxy_forced={proxy_forced})"
+            );
+        }
+    }
+
+    /// Filter-semantics test for the nested-namespace clone deny (#1191).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_denies_nested_namespace_clone() {
+        let clone = libc::SYS_clone as u32;
+        let flags = |f: i32| -> [u64; 6] { [f as u64, 0, 0, 0, 0, 0] };
+        let enosys = 0x0005_0000 | libc::ENOSYS as u32;
+        for proxy_forced in [false, true] {
+            let filter = build_seccomp_filter(proxy_forced);
+            for f in [
+                libc::CLONE_NEWUSER,
+                libc::CLONE_NEWNS,
+                libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::SIGCHLD,
+            ] {
+                assert_eq!(run_filter(&filter, clone, ARCH, flags(f)), EPERM, "{f:#x}");
+            }
+            // fork-style and thread-style clones stay allowed.
+            for f in [
+                libc::SIGCHLD,
+                libc::CLONE_VM
+                    | libc::CLONE_FS
+                    | libc::CLONE_FILES
+                    | libc::CLONE_SIGHAND
+                    | libc::CLONE_THREAD
+                    | libc::CLONE_SYSVSEM
+                    | libc::CLONE_SETTLS
+                    | libc::CLONE_PARENT_SETTID
+                    | libc::CLONE_CHILD_CLEARTID,
+            ] {
+                assert_eq!(run_filter(&filter, clone, ARCH, flags(f)), ALLOW, "{f:#x}");
+            }
+            // clone3 hides its flags behind a pointer: ENOSYS so libc falls back.
+            assert_eq!(
+                run_filter(&filter, libc::SYS_clone3 as u32, ARCH, [0; 6]),
+                enosys
+            );
+            // The clone block must not swallow later rules.
+            let tiocsti = u64::from(libc::TIOCSTI as u32);
+            assert_eq!(
+                run_filter(
+                    &filter,
+                    libc::SYS_ioctl as u32,
+                    ARCH,
+                    [0, tiocsti, 0, 0, 0, 0]
+                ),
+                EPERM
             );
         }
     }
@@ -6933,7 +7205,12 @@ mod tests {
     /// A fake HOME with both host service files next to other entries, and
     /// the policy an OpenCode launch from `home/proj` builds.
     fn opencode_v2_policy(home: &Path, project: &Path) -> (LandlockPolicy, Vec<PathBuf>) {
-        for d in [".config/opencode/agent", ".local/state/opencode", "proj"] {
+        for d in [
+            ".config/opencode/agent",
+            ".config/opencode/plugins",
+            ".local/state/opencode",
+            "proj",
+        ] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         for f in [
@@ -6995,10 +7272,15 @@ mod tests {
             assert!(rule_on(&policy, dir).is_none(), "{}", dir.display());
             assert!(rule_on(&policy, &dir.join("service.json")).is_none());
         }
-        for (i, e) in [(0, "agent"), (0, "opencode.json"), (1, "kv.json")] {
+        for (i, e) in [(0, "plugins"), (1, "kv.json")] {
             let r = rule_on(&policy, &dirs[i].join(e)).unwrap_or_else(|| panic!("{e}"));
             assert_eq!(r.access, access[i], "{e}");
             assert!(r.nofollow, "{e}: a swapped-in link must not move the grant");
+        }
+        // #1282: agent/ and opencode.json have their own writable rules.
+        for e in ["agent", "opencode.json"] {
+            let r = rule_on(&policy, &dirs[0].join(e)).unwrap_or_else(|| panic!("{e}"));
+            assert!(r.access.read && r.access.write, "{e} stays writable");
         }
     }
 
@@ -7113,5 +7395,177 @@ mod tests {
             assert!(msg.contains("open-file limit"), "got: {msg}");
             assert!(msg.contains("ulimit -n"), "got: {msg}");
         }
+    }
+
+    /// #1282: Linux policy allows Copilot settings (`config.json`, `settings*`)
+    /// and `agents/` while keeping hooks, plugins, MCP/LSP, extensions, pkg,
+    /// skills, permissions-config.json, and credentials protected.
+    #[test]
+    fn linux_policy_copilot_settings_and_agents_writable_and_protected_paths_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(home.join(".copilot")).unwrap();
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+            ],
+            || {
+                let dirs = crate::agent::Agent::Copilot.config_dirs(&home);
+                let mut config = test_config(&project, &home);
+                config.agent = crate::agent::Agent::Copilot;
+                config.agent_dirs = &dirs;
+                let mut policy = generate_policy(&config);
+                // The temp HOME sits under /tmp or /var/folders, which is granted: not under test.
+                policy
+                    .fs_rules
+                    .retain(|r| !(home.starts_with(&r.path) && r.path != home));
+                let copilot = home.join(".copilot");
+
+                assert!(
+                    policy
+                        .fs_rules
+                        .iter()
+                        .any(|r| r.path == copilot && r.access.write),
+                    "~/.copilot must be writable in Linux policy"
+                );
+                let denied = crate::agent::Agent::Copilot.host_persistence_paths_with(&dirs, false);
+                for writable_sub in ["config.json", "settings.json", "agents"] {
+                    assert!(
+                        !denied.contains(&copilot.join(writable_sub)),
+                        "{writable_sub} must not be in Linux read-only persistence overlay"
+                    );
+                }
+                for protected_sub in [
+                    "hooks",
+                    "mcp-config.json",
+                    "lsp-config.json",
+                    "extensions",
+                    "installed-plugins",
+                    "pkg",
+                    "skills",
+                    "permissions-config.json",
+                ] {
+                    assert!(
+                        denied.contains(&copilot.join(protected_sub)),
+                        "{protected_sub} must remain in Linux read-only persistence overlay"
+                    );
+                }
+                for cred in [".ssh", ".aws", ".netrc"] {
+                    let cred_path = home.join(cred);
+                    assert!(
+                        !policy.fs_rules.iter().any(|r| {
+                            r.access.write
+                                && (r.path == cred_path || cred_path.starts_with(&r.path))
+                        }),
+                        "credential path {cred} must not be writable"
+                    );
+                }
+            },
+        );
+    }
+
+    /// #1282: Linux policy grants write on OpenCode's `opencode.json`,
+    /// `opencode.jsonc`, `cli.json` (when present as a regular file), and
+    /// `agent/`/`agents/`, while keeping the config dir itself (hooks, plugins,
+    /// MCP, commands/scripts, skills) and credentials non-writable.
+    #[test]
+    fn linux_policy_opencode_config_and_agent_dirs_writable_and_rest_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+        let oc = xdg_cfg.join("opencode");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&oc).unwrap();
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || {
+                let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
+                let mut config = test_config(&project, &home);
+                config.agent = crate::agent::Agent::OpenCode;
+                config.agent_dirs = &dirs;
+                let mut policy = generate_policy(&config);
+                // The temp HOME sits under /tmp or /var/folders, which is granted: not under test.
+                policy
+                    .fs_rules
+                    .retain(|r| !(home.starts_with(&r.path) && r.path != home));
+
+                assert!(
+                    policy
+                        .fs_rules
+                        .iter()
+                        .any(|r| r.path == oc && r.access.read && !r.access.write),
+                    "OpenCode config dir itself must stay read-only"
+                );
+                for sub in ["opencode.json", "opencode.jsonc", "agent", "agents"] {
+                    let target = oc.join(sub);
+                    assert!(
+                        policy
+                            .fs_rules
+                            .iter()
+                            .any(|r| r.path == target && r.access.write && !r.access.execute),
+                        "{sub} must be writable and non-executable"
+                    );
+                }
+                assert!(
+                    !policy
+                        .fs_rules
+                        .iter()
+                        .any(|r| r.path == oc.join("cli.json") && r.access.write),
+                    "absent cli.json must not be writable"
+                );
+                for ro_sub in ["hooks", "plugins", "plugin", "commands", "tools", "skills"] {
+                    let p = oc.join(ro_sub);
+                    assert!(
+                        !policy
+                            .fs_rules
+                            .iter()
+                            .any(|r| r.access.write && (r.path == p || p.starts_with(&r.path))),
+                        "{ro_sub} must not be writable"
+                    );
+                }
+                for cred in [".ssh", ".aws", ".netrc"] {
+                    let cred_path = home.join(cred);
+                    assert!(
+                        !policy.fs_rules.iter().any(|r| {
+                            r.access.write
+                                && (r.path == cred_path || cred_path.starts_with(&r.path))
+                        }),
+                        "credential path {cred} must not be writable"
+                    );
+                }
+
+                // Present regular cli.json becomes writable.
+                std::fs::write(oc.join("cli.json"), "{}").unwrap();
+                let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
+                config.agent_dirs = &dirs;
+                let policy_with_cli = generate_policy(&config);
+                assert!(policy_with_cli.fs_rules.iter().any(|r| {
+                    r.path == oc.join("cli.json") && r.access.write && !r.access.execute
+                }));
+            },
+        );
     }
 }

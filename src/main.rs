@@ -111,7 +111,7 @@ EXAMPLES:
 struct Cli {
     /// Which AI coding agent to sandbox. This flag wins over the sandbox.agent
     /// config key, which wins over auto-detection from PATH.
-    /// Supported: copilot, opencode, gemini, antigravity, pi, claude, goose, dsh, shell
+    /// Supported: copilot, opencode, antigravity, pi, claude, goose, dsh, shell
     #[arg(long, value_name = "AGENT")]
     agent: Option<String>,
 
@@ -1087,6 +1087,18 @@ NOTE:
         #[arg(long = "gh-host")]
         gh_host: Vec<String>,
 
+        /// gh extension the guard lets run (`gh_guard.allow_extensions`). Repeatable.
+        #[arg(long = "allow-extension")]
+        allow_extension: Vec<String>,
+        /// gh's config dir as located at launch; every real `gh` the gate runs
+        /// reads its config from here, whatever the agent's environment says.
+        #[arg(long)]
+        gh_config_dir: Option<PathBuf>,
+        /// `XDG_DATA_HOME` that puts gh's data dir where it was at launch;
+        /// pinned the same way.
+        #[arg(long)]
+        gh_xdg_data_home: Option<PathBuf>,
+
         /// Block `gh pr merge` (override for --allow-pr-merge).
         #[arg(long, conflicts_with = "allow_pr_merge")]
         no_allow_pr_merge: bool,
@@ -1569,6 +1581,49 @@ struct RepoRoot {
 /// Every refusal here is a launch-time refusal on purpose. The set decides what
 /// `gh` may target and what `GH_REPO` is pinned to, so a root that is not the
 /// repository the user thinks it is would misdirect writes — the #213 shape.
+/// The first symlink met while resolving `path` hop by hop whose own location
+/// lies in `tree`, following every link's target, so `/a -> <tree>/b -> /c`
+/// is caught too. A chain over 40 links counts as a hit (fail closed).
+fn symlink_hop_inside(path: &Path, tree: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut todo: std::collections::VecDeque<std::ffi::OsString> =
+        path.iter().map(ToOwned::to_owned).collect();
+    let mut cur = PathBuf::new();
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir | Component::Prefix(_)) => cur = PathBuf::from(&part),
+            Some(Component::ParentDir) => {
+                cur.pop();
+            }
+            Some(Component::Normal(_)) => {
+                let next = cur.join(&part);
+                if next
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    hops += 1;
+                    let real_parent = std::fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
+                    if hops > 40 || real_parent.starts_with(tree) {
+                        return Some(next);
+                    }
+                    // A link that vanished or changed since the stat: refuse.
+                    let Ok(target) = std::fs::read_link(&next) else {
+                        return Some(next);
+                    };
+                    for c in target.iter().rev() {
+                        todo.push_front(c.to_owned());
+                    }
+                    continue;
+                }
+                cur = next;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn validate_repo_dirs(
     cli_dirs: &[PathBuf],
     local_dirs: &[String],
@@ -1658,6 +1713,17 @@ fn validate_repo_dirs(
                  repository it names could be changed between sessions. Name the \
                  real path.",
                 dir.display()
+            );
+        }
+
+        // The same holds for a symlinked directory on the way, when it sits
+        // inside the project: the agent can repoint it between sessions.
+        if let Some(link) = symlink_hop_inside(&absolute, project_dir) {
+            bail!(
+                "{named_as} passes through a symlink inside the project directory,\n  {}\n  \
+                 which is agent-writable, so the repository it names could be changed \
+                 between sessions. Name the real path.",
+                link.display()
             );
         }
 
@@ -2372,7 +2438,7 @@ fn warn_exec_tool_dir_shadowing(
         ui::warn(&w);
     }
     // Same launch points, after repo proposals and denies are merged.
-    for w in resolved.allow_deny_overlap_warnings(home_dir) {
+    for w in resolved.allow_deny_overlap_warnings() {
         ui::warn(&w);
     }
 }
@@ -5496,10 +5562,20 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
                 allow_pr_merge,
                 no_allow_pr_merge,
                 gh_host,
+                allow_extension,
+                gh_config_dir,
+                gh_xdg_data_home,
                 args,
             } => {
                 if !gh_host.is_empty() {
                     gh_proxy::set_gh_hosts(&gh_host);
+                }
+                gh_proxy::set_gh_extensions(&allow_extension);
+                if let Some(dir) = &gh_config_dir {
+                    gh_proxy::set_gh_config_dir(dir);
+                }
+                if let Some(dir) = &gh_xdg_data_home {
+                    gh_proxy::set_gh_xdg_data_home(dir);
                 }
                 let policy = gh_proxy::GatePolicy {
                     mode: match mode.as_str() {
@@ -5774,6 +5850,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             pnpm_candidate: None,
             launch_dir: Some(&launch_dir),
             inspect_only: cli.print_profile || mcp_status.is_some(),
+            live_probes: false,
             opencode_v2,
             mcp: mcp_status.is_none().then_some(&mcp_found),
             mcp_probe: mcp_status.is_some(),
@@ -5811,9 +5888,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         } else {
             opencode_v2
         };
-        let writable = |p: &Path| {
-            cplt::check::writable_tree_on_path(&policy, &home_dir, p).map(|(_, tree)| tree)
-        };
+        let writable = |p: &Path| cplt::check::writable_on_or_under(&policy, &home_dir, p);
         // GitHub MCP as a launch would serve it (#909, #1115).
         let (spec, inactive) = if resolved.github_mcp_proxy {
             let reaches = |v: &str| {
@@ -5912,7 +5987,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             cplt::mcp_broker::launch_github(
                 &mcp_found,
                 &home_dir,
-                |p| cplt::check::writable_tree_on_path(&policy, &home_dir, p).map(|(_, tree)| tree),
+                |p| cplt::check::writable_on_or_under(&policy, &home_dir, p),
                 |spec| {
                     cplt::opencode_v2::github_mcp(
                         &mut session,
@@ -5922,6 +5997,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
                         proxy_handle.as_ref().map(|h| h.port),
                         cplt::discover::stored_gh_secret,
                         spec,
+                        |p| cplt::opencode_v2::config_dir_writable(&policy, &home_dir, p),
                     )
                 },
                 ui::warn,
@@ -6332,8 +6408,10 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(cplt::worktree_ns::HELPER_ARG.as_ref()) {
         return cplt::worktree_ns::helper_main();
     }
+    // SAFETY: no thread exists yet.
+    let args = unsafe { cplt::clean_env::launch() };
     cplt::session_summary::mark_process_start();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(args);
     let result = run(cli);
     if result.is_err() {
         cplt::session_summary::setup_failed();
@@ -6475,6 +6553,9 @@ enum GateEffect {
     /// `-u` taken out, whose only effect was a `.git/config` write the sandbox
     /// denies (#402).
     ExecWithout { notice: String, args: Vec<String> },
+    /// Run `args` instead of the invocation, unpinned: a listed extension run
+    /// as `gh extension exec <name>`, so a same-named alias cannot stand in.
+    ExecArgs(Vec<String>),
     /// Serve the cached token from the scratch dir instead of running `gh`.
     ServeCachedToken,
     /// Refuse, printing this refusal and the guard's escape hatch.
@@ -6540,9 +6621,26 @@ fn decide_gh_gate(
             }
             Ok((a, pinned))
         });
+    let extension = gh_proxy::listed_extension_argv(&arg_refs);
     match verdict {
         Ok((approval, _)) if !approval.graphql_targets.is_empty() => {
             GateEffect::VerifyGraphql(approval.graphql_targets)
+        }
+        // Fail closed: a plain exec of `gh <flag> <name>` could run a same-named alias.
+        Ok(_) if matches!(extension, Some(Err(_))) => {
+            let Some(Err(flag)) = extension else {
+                unreachable!()
+            };
+            refusal_effect(policy.mode, gh_proxy::extension_flag_refusal(&flag))
+        }
+        Ok((approval, None)) if matches!(extension, Some(Ok(_))) => {
+            let Some(Ok((args, repo))) = extension else {
+                unreachable!()
+            };
+            match repo.or(approval.repo_scope) {
+                Some(repo) => GateEffect::ExecRewritten { repo, args },
+                None => GateEffect::ExecArgs(args),
+            }
         }
         Ok((approval, pinned)) => match (approval.repo_scope, approval.host_pin, pinned) {
             (Some(repo), _, Some(args)) => GateEffect::ExecRewritten { repo, args },
@@ -6580,6 +6678,8 @@ fn run_gh_gate(
     args: &[String],
     policy: &gh_proxy::GatePolicy,
 ) -> ExitCode {
+    gh_proxy::enter_gate();
+    let mut pinned = None;
     let effect = match decide_gh_gate(args, policy, repo_scope, real_git, &mut |repo, lookup| {
         run_gh_lookup(real_gh, repo, lookup)
     }) {
@@ -6590,7 +6690,10 @@ fn run_gh_gate(
                 &targets,
                 repo_scope,
             ) {
-                Ok(()) => GateEffect::ExecPlain { notice: None },
+                Ok(()) => {
+                    pinned = Some(cplt::gh_graphql::pin_host(args));
+                    GateEffect::ExecPlain { notice: None }
+                }
                 Err(reason) => {
                     refusal_effect(policy.mode, gh_proxy::graphql_target_refusal(&reason))
                 }
@@ -6598,7 +6701,13 @@ fn run_gh_gate(
         }
         effect => effect,
     };
-    perform_gate_effect(real_gh, "gh", args, effect)
+    perform_gate_effect(
+        real_gh,
+        "gh",
+        pinned.as_deref().unwrap_or(args),
+        effect,
+        None,
+    )
 }
 
 /// Run the real `gh` for a read the gate needs, with `GH_REPO` pinned to `repo`
@@ -6607,6 +6716,7 @@ fn run_gh_gate(
 #[allow(clippy::disallowed_methods)] // runs INSIDE the sandbox as cplt gh-gate, against the same real gh it would exec
 fn run_gh_lookup(real_gh: &Path, repo: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new(real_gh);
+    gh_proxy::pin_gh_config(&mut cmd);
     if let Some(token) = exec_gh_token() {
         cmd.env("GH_TOKEN", token);
     }
@@ -6634,6 +6744,7 @@ fn perform_gate_effect(
     name: &str,
     args: &[String],
     effect: GateEffect,
+    ssh_command: Option<&str>,
 ) -> ExitCode {
     match effect {
         GateEffect::ServeCachedToken => serve_cached_gh_token(),
@@ -6644,21 +6755,26 @@ fn perform_gate_effect(
             eprintln!("{refusal}\n{}", escape_hatch(name));
             ExitCode::FAILURE
         }
-        GateEffect::ExecScoped(repo) => exec_real(real_binary, name, args, Some(&repo), None),
-        GateEffect::ExecHost(host) => exec_real(real_binary, name, args, None, Some(&host)),
+        GateEffect::ExecScoped(repo) => {
+            exec_real(real_binary, name, args, Some(&repo), None, ssh_command)
+        }
+        GateEffect::ExecHost(host) => {
+            exec_real(real_binary, name, args, None, Some(&host), ssh_command)
+        }
         GateEffect::ExecRewritten { repo, args } => {
-            exec_real(real_binary, name, &args, Some(&repo), None)
+            exec_real(real_binary, name, &args, Some(&repo), None, ssh_command)
         }
         GateEffect::ExecPlain { notice } => {
             if let Some(notice) = notice {
                 eprintln!("{notice}");
             }
-            exec_real(real_binary, name, args, None, None)
+            exec_real(real_binary, name, args, None, None, ssh_command)
         }
         GateEffect::ExecWithout { notice, args } => {
             eprintln!("{notice}");
-            exec_real(real_binary, name, &args, None, None)
+            exec_real(real_binary, name, &args, None, None, ssh_command)
         }
+        GateEffect::ExecArgs(args) => exec_real(real_binary, name, &args, None, None, ssh_command),
     }
 }
 
@@ -6680,12 +6796,21 @@ fn exec_real(
     args: &[String],
     repo_scope: Option<&str>,
     host_pin: Option<&str>,
+    // The git guard's pinned ssh for an approved push; `None` leaves the env alone.
+    ssh_command: Option<&str>,
 ) -> ExitCode {
     use std::os::unix::process::CommandExt;
 
     let mut command = std::process::Command::new(real_binary);
     command.env_remove("GH_HOST");
     command.env_remove("GH_REPO");
+    if name == "gh" {
+        gh_proxy::pin_gh_config(&mut command);
+    }
+    if let Some(ssh) = ssh_command {
+        command.env("GIT_SSH_COMMAND", ssh);
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut host_pinned = false;
     if let Some(repo) = repo_scope {
         command.env("GH_REPO", repo);
@@ -6701,7 +6826,6 @@ fn exec_real(
         command.env("GH_HOST", host);
         host_pinned = true;
     }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if name == "gh"
         && gh_proxy::is_auth_git_credential_get_request(&arg_refs)
         && !gh_proxy::is_help_request(&arg_refs)
@@ -7282,6 +7406,7 @@ fn run_git_gate(
     allow_push_rules: &[config::ResolvedPushRule],
     repo_facts: &gh_proxy::RepoFacts,
 ) -> ExitCode {
+    gh_proxy::enter_gate();
     let effect = decide_git_gate(
         args,
         mode,
@@ -7311,7 +7436,11 @@ fn run_git_gate(
             );
         }
     }
-    perform_gate_effect(real_git, "git", args, effect)
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let ssh = prevent_push
+        .then(|| gh_proxy::push_ssh_command(&arg_refs, repo_facts, real_git))
+        .flatten();
+    perform_gate_effect(real_git, "git", args, effect, ssh.as_deref())
 }
 
 // ── cplt exec ──────────────────────────────────────────────────────────────
@@ -7729,6 +7858,10 @@ struct HostProbe {
     existing_home_tool_dirs: Vec<cplt::sandbox::ResolvedToolDir>,
     existing_app_dirs: Vec<String>,
     git_hooks_path: Option<PathBuf>,
+    /// See [`sandbox::SandboxConfig::repo_hooks_dirs`].
+    repo_hooks_dirs: Vec<PathBuf>,
+    /// See [`sandbox::SandboxConfig::repo_hooks_unreadable`].
+    repo_hooks_unreadable: Vec<String>,
     git_common_dir: Option<PathBuf>,
     /// Why `git_common_dir` is `None` for a worktree that has one. A launch
     /// warns with it, `cplt doctor` shows it as a finding.
@@ -7819,6 +7952,18 @@ impl HostProbe {
         // Git worktree common directory (shared .git for worktrees).
         let (git_common_dir, git_common_dir_problem) =
             discover::git_common_dir(home_dir, project_dir, &resolved.allow_write);
+        let hook_roots: Vec<PathBuf> = std::iter::once(project_dir.to_path_buf())
+            .chain(repo_dirs.iter().cloned())
+            .chain(resolved.allow_write.iter().cloned())
+            .collect();
+        let (repo_hooks_dirs, repo_hooks_unreadable, hooks_walk_truncated) =
+            discover::repo_hooks_dirs(&hook_roots);
+        if hooks_walk_truncated {
+            ui::warn(
+                "the search for nested repositories stopped at its directory limit; a \
+                 core.hooksPath set by a repository it did not reach is not protected this session",
+            );
+        }
         Self {
             home_dir: home_dir.to_path_buf(),
             project_dir: project_dir.to_path_buf(),
@@ -7826,6 +7971,8 @@ impl HostProbe {
             existing_app_dirs: tool_discovery.existing_app_dirs,
             // Global git hooks path from core.hooksPath.
             git_hooks_path: discover::git_hooks_path(home_dir),
+            repo_hooks_dirs,
+            repo_hooks_unreadable,
             git_common_dir,
             git_common_dir_problem,
             root_agents_md: resolved
@@ -7958,6 +8105,9 @@ struct AssemblyOptions<'a> {
     /// (`--print-profile`, `cplt check`), so preparing it must not write to
     /// the host (#553).
     inspect_only: bool,
+    /// `cplt check`: inspect-only, but its probes run in the sandbox, so it
+    /// still gets a real scratch dir (removed on drop) to run them in.
+    live_probes: bool,
     /// An OpenCode v2 session: the host state dir is not granted (#796).
     opencode_v2: bool,
     /// Brokered MCP servers to serve (#824); `None` off the launch path.
@@ -8133,7 +8283,7 @@ fn assemble_sandbox(
     }
 
     // Create per-session scratch directory if enabled
-    let scratch_guard = if resolved.scratch_dir {
+    let scratch_guard = if resolved.scratch_dir && (!opts.inspect_only || opts.live_probes) {
         // GC stale scratch dirs from previous sessions (best-effort)
         scratch::ScratchDir::gc_stale(home_dir);
 
@@ -8144,7 +8294,17 @@ fn assemble_sandbox(
     } else {
         None
     };
-    let scratch_path = scratch_guard.as_ref().map(cplt::scratch::ScratchDir::path);
+    // Inspect-only runs create nothing (#1198): they plan with the path a
+    // session dir would get, so the printed policy matches a launch's.
+    // The deny-mask placeholder goes only into a real session dir: the
+    // would-be path sits in the agent-writable cache.
+    let create_mask_placeholder = !opts.inspect_only || opts.live_probes;
+    let would_be_scratch = (resolved.scratch_dir && opts.inspect_only)
+        .then(|| scratch::ScratchDir::would_be(home_dir));
+    let scratch_path = scratch_guard
+        .as_ref()
+        .map(cplt::scratch::ScratchDir::path)
+        .or(would_be_scratch.as_deref());
     let pnpm = opts
         .pnpm_candidate
         .map(Path::to_path_buf)
@@ -8248,10 +8408,20 @@ fn assemble_sandbox(
             bad.display(),
         );
     }
+    agent::check_nested_writable_dirs(&agent_dirs, unsafe { libc::getuid() })
+        .map_err(anyhow::Error::msg)?;
+    if active_agent == agent::Agent::Copilot {
+        agent::check_copilot_hooks_dir(home_dir, unsafe { libc::getuid() })
+            .map_err(anyhow::Error::msg)?;
+    }
     // Pre-create agent directories before entering sandbox.
     // Agents like OpenCode crash if their data/config dirs don't exist,
     // and the sandbox may block mkdir on parent paths.
-    for dir in &agent_dirs {
+    // Never a file grant: `~/.claude.json` made as a directory breaks Claude.
+    for dir in agent_dirs
+        .iter()
+        .filter(|d| !opts.inspect_only && !d.is_file)
+    {
         if !dir.path.exists() {
             let _ = std::fs::create_dir_all(&dir.path);
         }
@@ -8304,15 +8474,17 @@ fn assemble_sandbox(
     }) {
         warn_managed_once(&line);
     }
-    write_session_sandbox_brief(
-        resolved,
-        active_agent,
-        scratch_path,
-        home_dir,
-        opts.repos.rows,
-        opts.repos.worktree_root,
-        cli.observe_domains,
-    );
+    if !opts.inspect_only {
+        write_session_sandbox_brief(
+            resolved,
+            active_agent,
+            scratch_path,
+            home_dir,
+            opts.repos.rows,
+            opts.repos.worktree_root,
+            cli.observe_domains,
+        );
+    }
 
     if let Some(line) = sandbox::gradle_loopback_hint(
         &probe.project_dir,
@@ -8389,7 +8561,14 @@ fn assemble_sandbox(
                  would get the real token: {fix}, or {off}."
             )
         };
-        if proxy_handle.is_none() {
+        // #1197: --print-profile never starts the proxy, so judge it from the
+        // config there; a real launch still needs the running proxy.
+        let proxy_off = if opts.inspect_only {
+            !resolved.with_proxy
+        } else {
+            proxy_handle.is_none()
+        };
+        if proxy_off {
             return Err(refuse(
                 "the proxy is off".into(),
                 "drop --no-proxy or set proxy.enabled = true",
@@ -8426,7 +8605,11 @@ fn assemble_sandbox(
                 ));
             }
         }
-        if let Err(e) = cplt::token_inject::setup(scratch) {
+        // Inspect writes no CA into scratch (#1215); the checks above still run.
+        // `cplt check` has a real scratch dir, removed on exit: set up as a launch.
+        if (!opts.inspect_only || opts.live_probes)
+            && let Err(e) = cplt::token_inject::setup(scratch)
+        {
             let fix = if e.starts_with("no system CA bundle") {
                 "install the system CA bundle (ca-certificates)"
             } else if e.starts_with("cannot load the CA file in") {
@@ -8556,16 +8739,60 @@ fn assemble_sandbox(
         keychain_substitute,
     );
 
+    if !opts.inspect_only {
+        sandbox::ensure_podman_state_dirs(&sandbox_config);
+    } else if opts.live_probes {
+        note_dirs_a_launch_creates(&sandbox_config, resolved.readonly_host_tool_paths);
+    }
     let policy = sandbox::generate_policy(&sandbox_config);
+    if resolved.gh_guard.enabled {
+        // A relative value resolves against whatever cwd gh runs in: refuse
+        // rather than skip the check.
+        for var in ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty())
+                && !Path::new(&v).is_absolute()
+            {
+                bail!(
+                    "gh guard: {var}={} is a relative path. Set it to an absolute path, or unset it.",
+                    Path::new(&v).display()
+                );
+            }
+        }
+        let dirs: Vec<PathBuf> = [
+            cplt::sandbox::gh_config_dir(home_dir),
+            cplt::sandbox::gh_data_dir(home_dir),
+        ]
+        .into_iter()
+        .flatten()
+        // The defaults under HOME are exempt only when HOME itself is in a
+        // writable tree (a scratch HOME), where every launch would refuse.
+        .filter(|d| {
+            !((*d == home_dir.join(".config/gh") || *d == home_dir.join(".local/share/gh"))
+                && cplt::check::writable_tree_on_path(&policy, home_dir, home_dir).is_some())
+        })
+        .collect();
+        if let Some((dir, rule)) = cplt::check::gh_dir_writable(&policy, home_dir, &dirs) {
+            bail!(
+                "gh guard: gh's config or data dir {} is writable inside the sandbox (via {}). \
+                 Point GH_CONFIG_DIR, XDG_CONFIG_HOME or XDG_DATA_HOME outside the \
+                 project and other writable paths, or remove the write grant.",
+                dir.display(),
+                rule.display()
+            );
+        }
+    }
     // The broker socket is added after this, so the policy it is judged by
     // is the session's own. Bound for `--print-profile` too.
+    // Inspect-only runs start no broker (#1220): it binds a socket, sweeps
+    // and creates host dirs. They plan with the socket path it would serve.
+    let broker_planned = std::cell::Cell::new(false);
     let mcp_broker = opts.mcp.and_then(|found| {
         let mut found = cplt::mcp_broker::Detected {
             specs: found.specs.clone(),
             ..Default::default()
         };
         cplt::mcp_broker::drop_writable(&mut found, home_dir, |p| {
-            cplt::check::writable_tree_on_path(&policy, home_dir, p).map(|(_, tree)| tree)
+            cplt::check::writable_on_or_under(&policy, home_dir, p)
         });
         for r in &found.rejected {
             ui::warn(&r.line());
@@ -8592,6 +8819,10 @@ fn assemble_sandbox(
                 ui::warn(&opener_writable_warning(&p));
                 return None;
             }
+            if opts.inspect_only {
+                broker_planned.set(true);
+                return None;
+            }
             return cplt::mcp_broker::Broker::start(
                 Vec::new(),
                 home_dir,
@@ -8605,7 +8836,7 @@ fn assemble_sandbox(
             })
             .ok();
         }
-        let mut refused = sandbox::mcp_broker_refusal(&sandbox_config);
+        let mut refused = sandbox::mcp_broker_refusal(&sandbox_config, create_mask_placeholder);
         // A launch, not `--print-profile`: offer the host fix, then judge again.
         if refused.is_some()
             && !opts.inspect_only
@@ -8614,7 +8845,7 @@ fn assemble_sandbox(
             ui::warn(refused.as_deref().unwrap_or_default());
             let fixed = || sandbox::mcp_wrapper_error(&sandbox_config).is_none();
             if cplt::host_fix::offer(p, resolved.yes, false, Some(home_dir), &fixed) {
-                refused = sandbox::mcp_broker_refusal(&sandbox_config);
+                refused = sandbox::mcp_broker_refusal(&sandbox_config, create_mask_placeholder);
             }
         }
         if let Some(why) = refused {
@@ -8627,6 +8858,10 @@ fn assemble_sandbox(
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
+            return None;
+        }
+        if opts.inspect_only {
+            broker_planned.set(true);
             return None;
         }
         let broker = cplt::mcp_broker::Broker::start(
@@ -8663,7 +8898,7 @@ fn assemble_sandbox(
     }
     let mcp_refusal = opts
         .mcp_probe
-        .then(|| sandbox::mcp_broker_refusal(&sandbox_config))
+        .then(|| sandbox::mcp_broker_refusal(&sandbox_config, create_mask_placeholder))
         .flatten();
     let read_denies = sandbox::ReadDenies::from_config_for_current_os(&sandbox_config);
     // Here, not at each caller: the launch, `exec` and `check` all build their
@@ -8682,7 +8917,13 @@ fn assemble_sandbox(
     sandbox_config.worktree_socket = worktree_broker
         .as_ref()
         .map(cplt::worktree_broker::Broker::socket);
-    sandbox_config.mcp_socket = mcp_broker.as_ref().map(cplt::mcp_broker::Broker::socket);
+    let planned_socket = broker_planned
+        .get()
+        .then(cplt::mcp_broker::Broker::planned_socket);
+    sandbox_config.mcp_socket = mcp_broker
+        .as_ref()
+        .map(cplt::mcp_broker::Broker::socket)
+        .or(planned_socket.as_deref());
     sandbox_config.restrict_oauth_bind = mcp_broker
         .as_ref()
         .is_some_and(cplt::mcp_broker::Broker::holds_oauth_port);
@@ -8698,9 +8939,13 @@ fn assemble_sandbox(
     }
     // Path validation (SBPL injection checks on macOS) is handled internally by
     // prepare(), so callers don't need to know about backend-specific risks.
-    let mut prepared =
-        sandbox::prepare_with_pnpm_shadow(&sandbox_config, pnpm_shadow_path, opts.inspect_only)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut prepared = sandbox::prepare_with_pnpm_shadow(
+        &sandbox_config,
+        pnpm_shadow_path,
+        opts.inspect_only,
+        create_mask_placeholder,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     #[cfg(target_os = "linux")]
     if resolved.netns {
         prepared.check_netns().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -8832,6 +9077,8 @@ fn build_sandbox_config<'a>(
         java_home: probe.java_home.as_deref(),
         dotnet_root: probe.dotnet_root.as_deref(),
         git_hooks_path: probe.git_hooks_path.as_deref(),
+        repo_hooks_dirs: &probe.repo_hooks_dirs,
+        repo_hooks_unreadable: &probe.repo_hooks_unreadable,
         git_common_dir: probe.git_common_dir.as_deref(),
         root_agents_md: probe.root_agents_md.as_deref(),
         allow_gpg_signing: resolved.allow_gpg_signing,
@@ -8864,6 +9111,32 @@ fn build_sandbox_config<'a>(
     }
 }
 
+/// `cplt check` writes nothing to the host, so it cannot create the dirs a
+/// launch creates before it grants them. Its probes then run without those
+/// grants: say so instead of reporting a policy no launch builds (#1227).
+fn note_dirs_a_launch_creates(config: &sandbox::SandboxConfig, readonly_host_tool_paths: bool) {
+    let mut missing = sandbox::missing_split_tool_dirs(config.home_dir, readonly_host_tool_paths);
+    missing.extend(sandbox::missing_podman_state_dirs(config));
+    if let Some(msg) = dirs_a_launch_creates_message(&missing) {
+        ui::info(&msg);
+    }
+}
+
+fn dirs_a_launch_creates_message(missing: &[PathBuf]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = missing
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect();
+    Some(format!(
+        "these dirs do not exist yet, so check probes without their grants; \
+         a launch creates and grants them:\n{}",
+        list.join("\n")
+    ))
+}
+
 fn prepare_shell_sandbox(
     cli: &Cli,
     resolved: &mut config::Resolved,
@@ -8872,9 +9145,6 @@ fn prepare_shell_sandbox(
     project_dir: &Path,
     repos: NamedRepos<'_>,
 ) -> anyhow::Result<AssembledSandbox> {
-    if !cli.print_profile {
-        cplt::sandbox::ensure_split_tool_dirs(home_dir, resolved.readonly_host_tool_paths);
-    }
     let mut probe = HostProbe::probe(resolved, home_dir, project_dir, repos.dirs);
     // Like `exec`, `check` never writes the managed block, so it probes
     // without the root AGENTS.md read (#252).
@@ -8894,6 +9164,7 @@ fn prepare_shell_sandbox(
             launch_dir: None,
             // `cplt check` only reports on the policy.
             inspect_only: true,
+            live_probes: true,
             opencode_v2: false,
             mcp: None,
             mcp_probe: false,
@@ -8954,6 +9225,7 @@ fn run_audited_session(
         None
     };
     let mut proxy_handle = proxy_handle;
+    s.prepared.create_placeholder_dirs();
     let managed_guard = s.prepared.guard_managed();
     let audit_mode = audit::AuditMode::for_run(audit_enabled, cli.observe_domains);
     let (exit_code, snapshot, settled) = audit::run(
@@ -9216,6 +9488,7 @@ fn run_exec_command(
                 pnpm_candidate,
                 launch_dir: Some(&launch_dir),
                 inspect_only: cli.print_profile,
+                live_probes: false,
                 opencode_v2: false,
                 // No MCP discovery for `exec`; an empty set still starts the
                 // host opener on macOS (#1091).
@@ -11444,7 +11717,15 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
                     keychain_substitute.as_ref(),
                     opencode_v2,
                 )
-                && cplt::agent::opencode_host_login(&home_dir, "probe").is_some(),
+                && cplt::agent::opencode_host_login(
+                    &home_dir,
+                    "probe",
+                    cplt::agent::opencode_auth_store_refusal(&home_dir, |p| {
+                        cplt::check::writable_tree_on_path(&policy, &home_dir, p).map(|(_, t)| t)
+                    })
+                    .as_deref(),
+                )
+                .is_some(),
         },
         &home_dir,
     );
@@ -11595,6 +11876,16 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
             .as_ref()
             .map(|p| Finding::warning(p.message.clone(), Some(p.fix.clone()))),
     );
+    // The same stated gap the Linux launch warns about (#1184).
+    if cfg!(target_os = "linux") && !bubblewrap.active() {
+        findings.extend(
+            sandbox::host_tool_ro_overlays_unenforced_warning(&sandbox::host_tool_ro_overlays(
+                &home_dir,
+                resolved.readonly_host_tool_paths,
+            ))
+            .map(|w| Finding::warning(w, None)),
+        );
+    }
     findings.extend(doctor::pts_grant_finding(
         &policy,
         bubblewrap.active(),
@@ -12627,6 +12918,22 @@ fn run_config_set_via(
     } else {
         None
     };
+    // A deny on the root or the firmlink root is refused at launch; refuse it
+    // here first (#1156).
+    if key == "deny.paths" && !unset {
+        for val in values {
+            let path = match config::canonicalize_strict(&config::expand_tilde(val)) {
+                Ok(c) => c,
+                // `/.nofollow`: the root in disguise.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => PathBuf::from("/"),
+                Err(_) => continue,
+            };
+            if let Err(e) = sandbox::refuse_filesystem_root(key, &path) {
+                ui::error(&e);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     // A grant no launch can honour is refused here, with the same words the
     // launch would have used (#306). Accepting it at write time and refusing it
     // at read time is the same question answered twice, differently — and the
@@ -12784,16 +13091,22 @@ fn run_config_set_via(
     };
 
     if !unset && !force {
-        for val in &values {
-            if let Some(reason) = config::security_confirmation(op.key_info, val, false) {
-                let scope = if local { "--local " } else { "" };
-                ui::error(&format!(
-                    "{key} = {val} {reason}.\n  \
-                     Add --force to confirm: cplt config set {scope}{key} {} --force",
-                    values.join(" ")
-                ));
-                return ExitCode::FAILURE;
-            }
+        // Every value that needs confirming, each with its own reason.
+        let marks: Vec<String> = values
+            .iter()
+            .filter_map(|val| {
+                config::security_confirmation(op.key_info, val, false)
+                    .map(|reason| format!("{key} = {val} {reason}."))
+            })
+            .collect();
+        if !marks.is_empty() {
+            let scope = if local { "--local " } else { "" };
+            ui::error(&format!(
+                "{}\n  Add --force to confirm: cplt config set {scope}{key} {} --force",
+                marks.join("\n"),
+                values.join(" ")
+            ));
+            return ExitCode::FAILURE;
         }
     }
 
@@ -12925,16 +13238,16 @@ fn run_config_set_via(
     }
     // Warn about an allow/deny overlap as soon as it is written, not only at
     // the next launch. Global layer only; the launch check covers the rest.
-    if !unset && !local && matches!(key, "allow.read" | "allow.write" | "deny.paths") {
-        let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
-        if let Some(r) = config::Config::load_file()
+    if !unset
+        && !local
+        && matches!(key, "allow.read" | "allow.write" | "deny.paths")
+        && let Some(r) = config::Config::load_file()
             .ok()
             .flatten()
             .and_then(|c| c.config.merge(config::CliFlags::default()).ok())
-        {
-            for w in r.allow_deny_overlap_warnings(&home) {
-                ui::warn(&w);
-            }
+    {
+        for w in r.allow_deny_overlap_warnings() {
+            ui::warn(&w);
         }
     }
 
@@ -13041,6 +13354,26 @@ fn run_config_set_repo(
         ui::error(&format!(
             "{key} is dangerous. It requests weakened security for anyone approving this repo config.\n  \
              Add --force to confirm: cplt config set --repo {key} true --force"
+        ));
+        return ExitCode::FAILURE;
+    }
+
+    let marks: Vec<String> = values
+        .iter()
+        .filter_map(|v| {
+            config::home_scope_write_reason(v).map(|r| format!("allow.write = {v} {r}."))
+        })
+        .collect();
+    if key_info.section == "allow"
+        && key_info.key == "write"
+        && !unset
+        && !force
+        && !marks.is_empty()
+    {
+        ui::error(&format!(
+            "{}\n  Add --force to confirm: cplt config set --repo allow.write {} --force",
+            marks.join("\n"),
+            values.join(" ")
         ));
         return ExitCode::FAILURE;
     }
@@ -15966,7 +16299,10 @@ fn start_denial_stream() -> Option<std::process::Child> {
         // Absolute: a bare name is resolved from the parent's PATH at spawn
         // time, and the sandbox grants the agent write+exec on directories that
         // sit on it. /usr/bin/log is the only valid location.
-        match std::process::Command::new("/usr/bin/log")
+        let mut log = std::process::Command::new("/usr/bin/log");
+        // Lives as long as the session: no inherited secret in its env.
+        cplt::clean_env::helper_env(&mut log);
+        match log
             .args([
                 "stream",
                 "--predicate",
@@ -16193,6 +16529,15 @@ mod pnpm_doctor_tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
+    /// #1227: check names the dirs it probed without, and stays quiet otherwise.
+    #[test]
+    fn check_names_dirs_a_launch_creates() {
+        assert_eq!(dirs_a_launch_creates_message(&[]), None);
+        let msg = dirs_a_launch_creates_message(&[PathBuf::from("/h/.m2/repository")]).unwrap();
+        assert!(msg.contains("a launch creates and grants them"), "{msg}");
+        assert!(msg.contains("/h/.m2/repository"), "{msg}");
+    }
+
     /// Review on #846: status must not claim OpenCode when the overlay is skipped.
     #[test]
     fn mcp_status_leaves_opencode_out_when_its_config_var_is_denied() {
@@ -17028,6 +17373,8 @@ mod tests {
             java_home: None,
             dotnet_root: None,
             git_hooks_path: None,
+            repo_hooks_dirs: &[],
+            repo_hooks_unreadable: &[],
             git_common_dir: None,
             root_agents_md: None,
             allow_gpg_signing: false,
@@ -19583,6 +19930,36 @@ mod tests {
         }
         let roots = validate_flags(std::slice::from_ref(&inner), &project).unwrap();
         assert_eq!(dirs_of(&roots), vec![inner]);
+    }
+
+    /// A symlinked directory inside the project, above the named repository,
+    /// is refused like a symlinked leaf. One outside the project is tolerated.
+    #[test]
+    fn repo_dir_refuses_a_symlinked_ancestor_inside_the_project() {
+        let (_guard, project) = canonical_tempdir();
+        let (_other, outside) = canonical_tempdir();
+        let api = outside.join("api");
+        std::fs::create_dir(&api).unwrap();
+        if !init_repo(&project) || !init_repo(&api) {
+            return;
+        }
+        std::os::unix::fs::symlink(&outside, project.join("a")).unwrap();
+        let err = validate_flags(&[project.join("a/api")], &project)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("passes through a symlink"), "{err}");
+
+        let (_g3, elsewhere) = canonical_tempdir();
+        std::os::unix::fs::symlink(&outside, elsewhere.join("b")).unwrap();
+        let roots = validate_flags(&[elsewhere.join("b/api")], &project).unwrap();
+        assert_eq!(dirs_of(&roots), vec![api]);
+
+        // A link outside the project that hops through one inside it.
+        std::os::unix::fs::symlink(project.join("a"), elsewhere.join("c")).unwrap();
+        let err = validate_flags(&[elsewhere.join("c/api")], &project)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("passes through a symlink"), "{err}");
     }
 
     #[test]

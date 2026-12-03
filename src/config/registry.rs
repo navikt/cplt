@@ -243,7 +243,7 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         value_type: ConfigValueType::Str,
         dangerous: false,
         default_display: "",
-        description: "Preferred AI coding agent (copilot, opencode, gemini, antigravity, pi, claude, goose, dsh, shell). Auto-detected from PATH if not set.",
+        description: "Preferred AI coding agent (copilot, opencode, antigravity, pi, claude, goose, dsh, shell). Auto-detected from PATH if not set.",
     },
     ConfigKeyInfo {
         section: "sandbox",
@@ -275,7 +275,7 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         value_type: ConfigValueType::Bool,
         dangerous: false,
         default_display: "true",
-        description: "Run the local MCP servers that have a broker spec in ~/.config/cplt/mcp/ (written by nav-pilot) on the host, behind cplt's tool policy, instead of inside the sandbox. macOS only. Turn one off for a run with --no-mcp-broker <id>.",
+        description: "Run the local MCP servers that have a broker spec in ~/.config/cplt/mcp/ (written by nav-pilot) on the host, behind cplt's tool policy, instead of inside the sandbox. macOS, and Linux under Bubblewrap. Turn one off for a run with --no-mcp-broker <id>.",
     },
     ConfigKeyInfo {
         section: "sandbox",
@@ -571,7 +571,7 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         value_type: ConfigValueType::Bool,
         dangerous: false,
         default_display: "true for Copilot and Claude, false for other agents",
-        description: "Drop the macOS Keychain grant when the agent has a credential it can reach without it. Copilot uses `gh auth token`, Claude uses CLAUDE_CODE_OAUTH_TOKEN; both keep the grant without one.",
+        description: "Drop the macOS Keychain grant when the agent has a credential it can reach without it (Copilot uses `gh auth token`, Claude uses CLAUDE_CODE_OAUTH_TOKEN; both keep the grant without one). On Linux, for Copilot, reads Copilot's Secret Service login with `secret-tool` and passes it as COPILOT_GITHUB_TOKEN.",
     },
     ConfigKeyInfo {
         section: "sandbox",
@@ -579,7 +579,7 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         value_type: ConfigValueType::Bool,
         dangerous: true,
         default_display: "false",
-        description: "\u{26a0}\u{fe0f}  DANGEROUS: Let the agent read ~/.npmrc, ~/.gradle/gradle.properties and ~/.m2/settings.xml (the files only; read-only on macOS, while Linux leaves the Maven and Gradle files read/write either way). Exposes every registry token in them, not only the one the project uses.",
+        description: "\u{26a0}\u{fe0f}  DANGEROUS: Let the agent read ~/.npmrc, ~/.gradle/gradle.properties and ~/.m2/settings.xml (the files only; read-only on macOS; on Linux the Maven and Gradle files are readable either way, not writable). Exposes every registry token in them, not only the one the project uses.",
     },
     ConfigKeyInfo {
         section: "sandbox",
@@ -681,7 +681,7 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         // Same disagreement, same fix.
         dangerous: true,
         default_display: "false",
-        description: "Allow 'gh api' write operations (POST/PATCH/PUT and input flags). Writes are scope-checked to the current repo. GraphQL is always blocked.",
+        description: "Allow 'gh api' write operations (POST/PATCH/PUT and input flags). Writes are scope-checked to the current repo. Does not affect `gh api graphql`.",
     },
     ConfigKeyInfo {
         section: "gh_guard",
@@ -698,6 +698,14 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         dangerous: false,
         default_display: "[\"github.com\"]",
         description: "GitHub hostnames whose remotes the gh guard scopes, e.g. [\"github.com\", \"example.ghe.com\"]. Bare hostnames only. Global config only. The host must also be reachable through the proxy (allowed_domains under strict networking); cplt does not add it.",
+    },
+    ConfigKeyInfo {
+        section: "gh_guard",
+        key: "allow_extensions",
+        value_type: ConfigValueType::StrArray,
+        dangerous: true,
+        default_display: "[]",
+        description: "gh extensions the gh guard lets run, by the word after 'gh' (e.g. [\"dash\"] for gh dash). Any other word that is not a gh built-in is refused, since it may be an alias. A listed extension runs with the gh token. Global config only.",
     },
     // [git_guard]
     ConfigKeyInfo {

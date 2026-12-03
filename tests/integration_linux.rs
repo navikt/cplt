@@ -88,8 +88,9 @@ mod linux_tests {
         dir
     }
 
+    /// The scratch HOME, never the runner's real one (#1273).
     fn home_dir() -> PathBuf {
-        PathBuf::from(std::env::var("HOME").expect("HOME not set"))
+        crate::common::scratch_home().to_path_buf()
     }
 
     /// Path to the built binary.
@@ -399,6 +400,44 @@ echo AGENT_COMPLETED
                 "{case}: the quarantine must be reported: {stderr}"
             );
         }
+    }
+
+    /// #1184: with `sandbox.readonly_host_tool_paths` on and bubblewrap off,
+    /// Landlock cannot keep the overlays read-only, so the launch must warn
+    /// and name them instead of dropping the setting silently.
+    #[test]
+    fn readonly_host_tool_paths_without_bubblewrap_warns() {
+        require_landlock!();
+        let project = create_test_project();
+        let h = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(h.path()).unwrap();
+        let cfg = home.join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nreadonly_host_tool_paths = true\n").unwrap();
+        let output = cplt_cmd()
+            .args([
+                "--yes",
+                "--no-validate",
+                "--no-bubblewrap",
+                "--agent",
+                "shell",
+            ])
+            .arg("--project-dir")
+            .arg(project.path())
+            .args(["--", "-c", "true"])
+            .env("HOME", &home)
+            .env("CPLT_CONFIG", &cfg)
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .expect("Failed to execute cplt");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("readonly_host_tool_paths is on, but Bubblewrap is not in use")
+                && stderr.contains(&*home.join(".cache/pre-commit").to_string_lossy()),
+            "launch must warn and name the writable overlays: {stderr}"
+        );
     }
 
     fn run_sandboxed_home_with_flags_env(
@@ -1485,6 +1524,59 @@ else:
             "echo test > output.txt && cat output.txt && rm output.txt",
         );
         assert_eq!(code, 0, "Normal read/write/fork/exec should work");
+    }
+
+    /// #1191: nested user/mount namespaces are refused. `unshare -U` goes
+    /// through unshare(2); the python probe issues raw `clone` with
+    /// CLONE_NEWUSER / CLONE_NEWNS (EPERM) and `clone3` (ENOSYS, so libc falls
+    /// back), and checks a plain fork-style clone still works.
+    const NESTED_NS_PROBE: &str = r#"
+        unshare -U true 2>/dev/null && echo 'UNSHARE_ALLOWED' || echo 'UNSHARE_BLOCKED'
+        python3 -c "
+import ctypes, os, platform, signal
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+CLONE, CLONE3 = {'x86_64': (56, 435), 'aarch64': (220, 435)}[platform.machine()]
+CLONE_NEWNS, CLONE_NEWUSER = 0x20000, 0x10000000
+def clone(flags):
+    r = libc.syscall(CLONE, ctypes.c_ulong(flags | signal.SIGCHLD), 0, 0, 0, 0)
+    if r == 0:
+        os._exit(0)
+    if r > 0:
+        os.waitpid(r, 0)
+        return 'OK'
+    return os.strerror(ctypes.get_errno())
+print('NEWUSER', clone(CLONE_NEWUSER))
+print('NEWNS', clone(CLONE_NEWNS))
+print('PLAIN', clone(0))
+r = libc.syscall(CLONE3, 0, 0)
+print('CLONE3', os.strerror(ctypes.get_errno()) if r < 0 else 'OK')
+"
+    "#;
+
+    fn assert_nested_ns_blocked(stdout: &str) {
+        let (eperm, enosys) = ("Operation not permitted", "Function not implemented");
+        assert!(stdout.contains("UNSHARE_BLOCKED"), "{stdout}");
+        assert!(stdout.contains(&format!("NEWUSER {eperm}")), "{stdout}");
+        assert!(stdout.contains(&format!("NEWNS {eperm}")), "{stdout}");
+        assert!(stdout.contains("PLAIN OK"), "{stdout}");
+        assert!(stdout.contains(&format!("CLONE3 {enosys}")), "{stdout}");
+    }
+
+    #[test]
+    fn seccomp_blocks_nested_namespaces() {
+        require_landlock!();
+        if !have_python3() {
+            eprintln!("SKIPPED: python3 not available");
+            return;
+        }
+        let project = create_test_project();
+        let (_, stdout, stderr) = run_sandboxed(project.path(), NESTED_NS_PROBE);
+        assert!(
+            stdout.contains("PLAIN"),
+            "probe did not run: {stdout} {stderr}"
+        );
+        assert_nested_ns_blocked(&stdout);
     }
 
     // ── Terminal-injection ioctls (GHSA-q3p2-6x2x-8w8w, CVE-2017-5226) ──
@@ -3134,6 +3226,91 @@ print('BIND_OK')
         }
     }
 
+    /// #1282: a hook in `~/.copilot/hooks` runs even with
+    /// `deny_copilot_dir_exec` on; under Bubblewrap the dir cannot be written
+    /// or renamed aside (Landlock alone cannot subtract write; stated gap).
+    #[test]
+    fn copilot_hooks_dir_runs_and_is_pinned_under_bwrap() {
+        require_landlock!();
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = create_test_project();
+        let home = tempfile::tempdir().expect("Failed to create temp home");
+        fs::create_dir_all(home.path().join(".cache/copilot/pkg/universal/1.0.63")).unwrap();
+        let hooks = home.path().join(".copilot/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let probe = hooks.join("probe");
+        fs::write(&probe, "#!/bin/sh\necho HOOK_RAN\n").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin_dir = project.path().join(".fake-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_copilot = bin_dir.join("copilot");
+        fs::write(
+            &fake_copilot,
+            format!(
+                "#!/bin/sh\n\"{0}/probe\" || echo EXEC_REFUSED\n\
+                 echo x > \"{0}/new\" && echo HOOK_WRITTEN\n\
+                 mv \"{0}\" \"{0}.old\" && echo HOOK_MOVED\n",
+                hooks.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_copilot, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let backends: &[bool] = if bwrap_available() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &bwrap in backends {
+            let cfg = tempfile::tempdir().unwrap();
+            let cfg_file = cfg.path().join("config.toml");
+            fs::write(
+                &cfg_file,
+                format!("[sandbox]\ndeny_copilot_dir_exec = true\nuse_bubblewrap = {bwrap}\n"),
+            )
+            .unwrap();
+            let out = cplt_cmd()
+                .args([
+                    "--yes",
+                    "--no-validate",
+                    "--quiet",
+                    "--agent",
+                    "copilot",
+                    "--project-dir",
+                    &project.path().to_string_lossy(),
+                ])
+                .env("HOME", home.path())
+                .env("PATH", &path)
+                .env("CPLT_CONFIG", &cfg_file)
+                .output()
+                .expect("Failed to execute cplt");
+            let out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.contains("HOOK_RAN"),
+                "bwrap={bwrap}: hook did not run: {out}"
+            );
+            if bwrap {
+                assert!(!out.contains("HOOK_WRITTEN"), "hooks writable: {out}");
+                assert!(!out.contains("HOOK_MOVED"), "hooks renamed: {out}");
+                assert!(probe.exists(), "{out}");
+            } else {
+                // Landlock alone leaves it writable; put it back for the next run.
+                let _ = fs::rename(home.path().join(".copilot/hooks.old"), &hooks);
+                let _ = fs::remove_file(hooks.join("new"));
+            }
+        }
+    }
+
     /// #324 review: `~/.copilot` linked into the project, which is granted
     /// execute. What it holds stays executable through the project's grant
     /// (Landlock adds the rules together), so the key cannot take effect, and
@@ -3261,6 +3438,195 @@ print('BIND_OK')
         run_sandboxed_with_flags(project_dir, &["--use-bubblewrap"], script)
     }
 
+    /// #1219: `cplt check` runs its probes under bubblewrap, which binds
+    /// `<scratch>/deny-mask` over every file mask. Inspect-only once skipped
+    /// creating it, so every probe failed. A `--deny-path` file inside the
+    /// project is open to Landlock, so BLOCKED proves the bwrap mask applied.
+    #[test]
+    fn check_probes_run_under_bwrap_with_a_file_mask() {
+        require_bwrap!();
+        // Not under /tmp: the launch grants /tmp, and bwrap hides it
+        // behind a private tmpfs where a mask cannot land.
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = &home.path().canonicalize().unwrap();
+        let project = h.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let secret = project.join("secret.txt");
+        fs::write(&secret, "s").unwrap();
+        let check = |args: &[&str]| {
+            let mut cmd = cplt_cmd();
+            crate::common::with_scratch_home(&mut cmd);
+            let out = cmd
+                .env("HOME", h)
+                .env("XDG_CONFIG_HOME", h.join(".config"))
+                .env("XDG_DATA_HOME", h.join(".local/share"))
+                .env("XDG_STATE_HOME", h.join(".local/state"))
+                .env("XDG_CACHE_HOME", h.join(".cache"))
+                .args(["--agent", "shell", "--use-bubblewrap", "--project-dir"])
+                .arg(&project)
+                .arg("--deny-path")
+                .arg(&secret)
+                .arg("check")
+                .args(args)
+                .output()
+                .expect("cplt check should run");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (code, out, err) = check(&[]);
+        assert_eq!(code, Some(0), "stdout: {out}\nstderr: {err}");
+        let (_, out, err) = check(&["path", secret.to_str().unwrap()]);
+        assert!(
+            out.contains("(read): BLOCKED"),
+            "stdout: {out}\nstderr: {err}"
+        );
+    }
+
+    /// A broad `allow.write` stays writable, except for the host's login and
+    /// autostart files, which bubblewrap binds read-only under it.
+    #[test]
+    fn bwrap_keeps_login_files_read_only_under_a_broad_write_grant() {
+        require_bwrap!();
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = &home.path().canonicalize().unwrap();
+        let project = h.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(h.join(".config/fish")).unwrap();
+        fs::create_dir_all(h.join(".config/other")).unwrap();
+        fs::create_dir_all(h.join(".config/systemd/user")).unwrap();
+        fs::write(h.join(".config/fish/config.fish"), "orig\n").unwrap();
+        let script = format!(
+            "echo x >> '{c}/fish/config.fish' && echo FISH_WRITTEN; \
+             mkdir -p '{c}/autostart' && touch '{c}/autostart/a.desktop' && echo AUTOSTART_CREATED; \
+             mv '{c}/systemd' '{c}/s2' && echo SYSTEMD_MOVED; \
+             touch '{c}/other/ok' && echo OTHER_OK",
+            c = h.join(".config").display()
+        );
+        let mut cmd = cplt_cmd();
+        crate::common::with_scratch_home(&mut cmd);
+        let out = cmd
+            .env("HOME", h)
+            // Elsewhere, so the `~/.config` grant does not cover gh's config.
+            .env("XDG_CONFIG_HOME", h.join("xdg-config"))
+            .env("XDG_DATA_HOME", h.join(".local/share"))
+            .env("XDG_STATE_HOME", h.join(".local/state"))
+            .env("XDG_CACHE_HOME", h.join(".cache"))
+            .args([
+                "--yes",
+                "--no-validate",
+                "--use-bubblewrap",
+                "--project-dir",
+            ])
+            .arg(&project)
+            .arg("--allow-write")
+            .arg(h.join(".config"))
+            .args(["--agent", "shell", "--", "-c", &script])
+            .output()
+            .expect("run cplt");
+        let (o, e) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(o.contains("OTHER_OK"), "stdout: {o}\nstderr: {e}");
+        assert!(!o.contains("FISH_WRITTEN"), "stdout: {o}\nstderr: {e}");
+        assert!(!o.contains("AUTOSTART_CREATED"), "stdout: {o}\nstderr: {e}");
+        assert!(!o.contains("SYSTEMD_MOVED"), "stdout: {o}\nstderr: {e}");
+        assert!(
+            !h.join(".config/autostart/a.desktop").exists(),
+            "a missing autostart dir must be masked"
+        );
+        assert_eq!(
+            fs::read_to_string(h.join(".config/fish/config.fish")).unwrap(),
+            "orig\n"
+        );
+    }
+
+    /// An explicit grant on a login path is honoured, with a launch warning.
+    #[test]
+    fn bwrap_honours_explicit_grants_on_login_paths_and_only_their_subtree() {
+        require_bwrap!();
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = &home.path().canonicalize().unwrap();
+        let project = h.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(h.join(".config/autostart")).unwrap();
+        fs::create_dir_all(h.join(".config/fish/conf.d")).unwrap();
+        fs::write(h.join(".config/fish/config.fish"), "orig\n").unwrap();
+        let script = format!(
+            "touch '{c}/autostart/x.desktop' && echo AUTOSTART_OK; \
+             touch '{c}/fish/conf.d/a.fish' && echo CONFD_OK; \
+             echo x >> '{c}/fish/config.fish' && echo FISH_WRITTEN",
+            c = h.join(".config").display()
+        );
+        let mut cmd = cplt_cmd();
+        crate::common::with_scratch_home(&mut cmd);
+        let out = cmd
+            .env("HOME", h)
+            .env("XDG_CONFIG_HOME", h.join("xdg-config"))
+            .env("XDG_DATA_HOME", h.join(".local/share"))
+            .env("XDG_STATE_HOME", h.join(".local/state"))
+            .env("XDG_CACHE_HOME", h.join(".cache"))
+            .args([
+                "--yes",
+                "--no-validate",
+                "--use-bubblewrap",
+                "--project-dir",
+            ])
+            .arg(&project)
+            .arg("--allow-write")
+            .arg(h.join(".config"))
+            .arg("--allow-write")
+            .arg(h.join(".config/autostart"))
+            .arg("--allow-write")
+            .arg(h.join(".config/fish/conf.d"))
+            .args(["--agent", "shell", "--", "-c", &script])
+            .output()
+            .expect("run cplt");
+        let (o, e) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(o.contains("AUTOSTART_OK"), "stdout: {o}\nstderr: {e}");
+        assert!(o.contains("CONFD_OK"), "stdout: {o}\nstderr: {e}");
+        assert!(!o.contains("FISH_WRITTEN"), "stdout: {o}\nstderr: {e}");
+        assert!(e.contains("known login or autostart path"), "stderr: {e}");
+    }
+
+    /// Without bubblewrap the login and autostart paths under a broad grant
+    /// stay writable, and the launch says so.
+    #[test]
+    fn no_bwrap_warns_about_login_files_under_a_broad_write_grant() {
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = &home.path().canonicalize().unwrap();
+        let project = h.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(h.join(".config")).unwrap();
+        let mut cmd = cplt_cmd();
+        crate::common::with_scratch_home(&mut cmd);
+        let out = cmd
+            .env("HOME", h)
+            .env("XDG_CONFIG_HOME", h.join("xdg-config"))
+            .env("XDG_DATA_HOME", h.join(".local/share"))
+            .env("XDG_STATE_HOME", h.join(".local/state"))
+            .env("XDG_CACHE_HOME", h.join(".cache"))
+            .args(["--yes", "--no-validate", "--no-bubblewrap", "--project-dir"])
+            .arg(&project)
+            .arg("--allow-write")
+            .arg(h.join(".config"))
+            .args(["--agent", "shell", "--", "-c", "true"])
+            .output()
+            .expect("run cplt");
+        let e = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            e.contains("host login and autostart paths that stay writable")
+                && e.contains(".config/autostart"),
+            "stderr: {e}"
+        );
+    }
+
     // ── Private devpts under bubblewrap (#1016) ───────────────────
 
     /// Opens a PTY pair, reopens the slave by path (the Landlock rule), sets
@@ -3285,6 +3651,84 @@ try:
 except PermissionError:
     print('sti=EPERM')
 ""#;
+
+    /// A link at a protected path must refuse the launch, both kinds: a
+    /// relative link would move the read-only bind onto its target, an absolute
+    /// one would make bwrap abort and auto-detect fall back to Landlock-only.
+    #[test]
+    fn bwrap_refuses_symlinked_protected_path() {
+        require_bwrap!();
+        let project = create_test_project();
+        let root = project.path();
+        fs::create_dir_all(root.join(".github")).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let hooks = root.join(".github/hooks");
+        for target in [PathBuf::from("../elsewhere"), root.join("elsewhere")] {
+            std::os::unix::fs::symlink(&target, &hooks).unwrap();
+            for flags in [&["--use-bubblewrap"][..], &[][..]] {
+                let (code, out, err) = run_sandboxed_with_flags(root, flags, "echo RAN");
+                assert_ne!(
+                    code, 0,
+                    "{target:?} {flags:?}\nstdout: {out}\nstderr: {err}"
+                );
+                assert!(!out.contains("RAN"), "{target:?} {flags:?}: {out}");
+                assert!(err.contains("symbolic link"), "{target:?} {flags:?}: {err}");
+            }
+            fs::remove_file(&hooks).unwrap();
+        }
+    }
+
+    /// A link at a read-only overlay that is not host-run (mise's `shims/`,
+    /// stow-style) is bound at its target. An absolute link must not make
+    /// bwrap abort: with `--use-bubblewrap` that would fail the launch. The
+    /// target sits outside every writable grant (a target inside one is
+    /// refused), so the write is denied whether Landlock or the mount says no.
+    #[test]
+    fn bwrap_binds_a_linked_tool_overlay_at_its_target() {
+        require_bwrap!();
+        let project = create_test_project();
+        // Not under /tmp: a link into /tmp is refused.
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = home.path().canonicalize().unwrap();
+        let mise = h.join(".local/share/mise");
+        let real = h.join("real-shims");
+        fs::create_dir_all(&mise).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, mise.join("shims")).unwrap();
+        let script = format!(
+            "test -d {r} && echo EXISTS; touch {r}/x 2>/dev/null && echo WROTE; echo RAN",
+            r = real.display()
+        );
+        let (code, out, err) =
+            run_sandboxed_home_with_flags(project.path(), &h, &["--use-bubblewrap"], &script);
+        assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+        assert!(
+            out.contains("RAN") && out.contains("EXISTS"),
+            "stdout: {out}\nstderr: {err}"
+        );
+        assert!(
+            !out.contains("WROTE"),
+            "the target must stay read-only: {out}\n{err}"
+        );
+        assert!(!real.join("x").exists(), "nothing may land in the target");
+    }
+
+    /// A nested repository's `.github/hooks` behind a link refuses the launch
+    /// like the project's own.
+    #[test]
+    fn bwrap_refuses_a_nested_repos_linked_hooks() {
+        require_bwrap!();
+        let project = create_test_project();
+        let root = project.path();
+        let sub = root.join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::create_dir_all(root.join("elsewhere/hooks")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", sub.join(".github")).unwrap();
+        let (code, out, err) = run_sandboxed_with_flags(root, &["--use-bubblewrap"], "echo RAN");
+        assert_ne!(code, 0, "stdout: {out}\nstderr: {err}");
+        assert!(!out.contains("RAN"), "{out}");
+        assert!(err.contains("symbolic link"), "{err}");
+    }
 
     #[test]
     fn bwrap_grants_only_its_private_devpts() {
@@ -3892,6 +4336,22 @@ except PermissionError:
                 || stdout.contains("not permitted"),
             "unshare must stay seccomp-blocked inside bwrap: {stdout}"
         );
+    }
+
+    #[test]
+    fn bwrap_blocks_nested_namespaces() {
+        require_bwrap!();
+        if !have_python3() {
+            eprintln!("SKIPPED: python3 not available");
+            return;
+        }
+        let project = create_test_project();
+        let (_, stdout, stderr) = run_sandboxed_bwrap(project.path(), NESTED_NS_PROBE);
+        assert!(
+            stdout.contains("PLAIN"),
+            "probe did not run: {stdout} {stderr}"
+        );
+        assert_nested_ns_blocked(&stdout);
     }
 
     // ── Bubblewrap capability probes (issue #113) ─────────────────
@@ -4633,6 +5093,79 @@ finally:
                 && !inner.join(".git/hooks/pre-commit").exists()
                 && !project.join("packages/inner-moved").exists()
                 && !project.join("packages-moved").exists(),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+    }
+
+    /// A repository's `core.hooksPath` directory is bound read-only and the
+    /// directory above it pinned, like `.git/hooks`. Hooks stay readable.
+    #[test]
+    fn bwrap_repo_hooks_path_is_read_only() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        assert!(
+            crate::common::git_cmd(&project)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::create_dir_all(project.join(".husky/_")).unwrap();
+        fs::write(project.join(".husky/_/pre-commit"), "#!/bin/sh\n").unwrap();
+        assert!(
+            crate::common::git_cmd(&project)
+                .args(["config", "core.hooksPath", ".husky/_"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (code, stdout, stderr) = run_sandboxed_with_flags(
+            &project,
+            &["--use-bubblewrap"],
+            "sh -c '\
+                (echo pwn >> .husky/_/pre-commit) 2>/dev/null && echo WRITTEN || echo WRITE-DENIED; \
+                (touch .husky/_/post-checkout) 2>/dev/null && echo CREATED || echo CREATE-DENIED; \
+                (mv .husky h2) 2>/dev/null && echo MOVED || echo PINNED; \
+                cat .husky/_/pre-commit >/dev/null && echo READ-OK'",
+        );
+        assert!(
+            code == 0
+                && stdout.contains("WRITE-DENIED")
+                && stdout.contains("CREATE-DENIED")
+                && stdout.contains("PINNED")
+                && stdout.contains("READ-OK")
+                && fs::read_to_string(project.join(".husky/_/pre-commit")).unwrap()
+                    == "#!/bin/sh\n",
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+    }
+
+    /// Linux cannot pin a symlink, so a `core.hooksPath` through one inside a
+    /// writable root refuses the launch.
+    #[test]
+    fn repo_hooks_path_through_a_symlink_refuses_the_launch() {
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        assert!(
+            crate::common::git_cmd(&project)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::create_dir_all(project.join("tools/husky/_")).unwrap();
+        std::os::unix::fs::symlink("tools/husky", project.join(".husky")).unwrap();
+        assert!(
+            crate::common::git_cmd(&project)
+                .args(["config", "core.hooksPath", ".husky/_"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (code, stdout, stderr) = run_sandboxed(&project, "echo RAN");
+        assert!(
+            code != 0 && !stdout.contains("RAN") && stderr.contains("symlink"),
             "code: {code}, stdout: {stdout}, stderr: {stderr}"
         );
     }
@@ -6445,5 +6978,99 @@ PY"#;
         let ctx = format!("stdout: {stdout}\nstderr: {stderr}");
         assert!(stdout.contains("SOCK=[]"), "{ctx}");
         assert!(stderr.contains("deny path"), "{ctx}");
+    }
+
+    /// Inspect-only paths create nothing on the host: `--print-profile` with a
+    /// file deny mask names the placeholder in the would-be scratch dir, but
+    /// leaves that dir, which lives in the agent-writable cache, untouched,
+    /// including a link already sitting at the placeholder name.
+    #[test]
+    fn print_profile_leaves_would_be_scratch_untouched() {
+        let fixture = tempdir_outside_tmp();
+        let home = fixture.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let secret = fixture.path().join("secret.txt");
+        fs::write(&secret, "s").unwrap();
+        let victim = fixture.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let would_be = cplt::scratch::ScratchDir::would_be(&home);
+        fs::create_dir_all(&would_be).unwrap();
+        let planted = would_be.join("deny-mask");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let project = create_test_project();
+
+        let out = cplt_cmd()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .args(["--print-profile", "--no-proxy", "--project-dir"])
+            .arg(project.path())
+            .arg("--deny-path")
+            .arg(&secret)
+            .output()
+            .unwrap();
+        let ctx = format!(
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{ctx}");
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link was replaced: {ctx}"
+        );
+        assert_eq!(fs::read_dir(&would_be).unwrap().count(), 1, "{ctx}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep", "{ctx}");
+    }
+
+    /// `/proc/<pid>/environ` is the exec-time environment. Read by the
+    /// harness, outside the sandbox, while the session runs: cplt re-execs
+    /// itself with an empty one, so a value exported to it is not there.
+    #[test]
+    fn launcher_environ_holds_no_exported_value() {
+        require_landlock!();
+        let project = create_test_project();
+        let mut child = cplt_cmd()
+            .args([
+                "--yes",
+                "--no-validate",
+                "--quiet",
+                "--agent",
+                "shell",
+                "--project-dir",
+            ])
+            .arg(project.path())
+            .args(["--", "-c", "echo ready; read _"])
+            .env("HOME", home_dir())
+            .env("CPLT_TEST_CANARY", "canary-7f3e")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("Failed to execute cplt");
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let pid = child.id();
+        let environ = fs::read(format!("/proc/{pid}/environ"));
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"));
+        drop(child.stdin.take());
+        let _ = child.wait();
+        assert_eq!(line.trim(), "ready");
+        let environ = environ.expect("the harness can read the launcher's environ");
+        let cmdline = String::from_utf8_lossy(&cmdline.expect("cmdline")).into_owned();
+        assert!(
+            cmdline.contains("--__cplt-env-fd"),
+            "not the launcher: {cmdline}"
+        );
+        let environ = String::from_utf8_lossy(&environ);
+        assert!(!environ.contains("canary-7f3e"), "{environ}");
     }
 }

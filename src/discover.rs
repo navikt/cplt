@@ -180,12 +180,14 @@ fn stored_gh_credential() -> Option<&'static crate::agent::SecretToken> {
                     return None;
                 }
             };
-            gh_auth_token_in(
-                &crate::git::trusted_binary("gh")?,
-                PROBE_TIMEOUT,
-                Some(&dir),
-            )
-            .map(crate::agent::SecretToken::new)
+            let gh = crate::git::trusted_binary("gh")?;
+            match gh_auth_token_in(&gh, PROBE_TIMEOUT, Some(&dir)) {
+                Ok(token) => token.map(crate::agent::SecretToken::new),
+                Err(why) => {
+                    crate::ui::warn(&gh_lookup_failed_message(&why));
+                    None
+                }
+            }
         })
         .as_ref()
 }
@@ -239,7 +241,55 @@ pub fn gh_token_cache_eligibility(
 /// ambient credential or a GHES login for gh's stored github.com credential.
 #[cfg(test)]
 pub(crate) fn gh_auth_token(gh: &Path, timeout: Duration) -> Option<String> {
-    gh_auth_token_in(gh, timeout, None)
+    gh_auth_token_in(gh, timeout, None).ok().flatten()
+}
+
+/// What a failed lookup tells the user (#1227): the session goes on without
+/// gh's token, which they would otherwise only notice when gh fails inside.
+pub(crate) fn gh_lookup_failed_message(why: &str) -> String {
+    format!(
+        "gh's stored token was not read: {why}. The session has no gh token. \
+         Check that `gh auth token --hostname github.com` works outside cplt; \
+         if gh is a wrapper (a mise shim, say), make the real gh binary first on PATH."
+    )
+}
+
+/// gh's stderr is untrusted: one line, printable ASCII, capped. A line that
+/// looks like it holds a token is withheld.
+fn sanitized_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    // Filter first, so a dropped char cannot split a prefix past the check;
+    // check the uncapped line, so a token cut by the cap is caught too.
+    let filtered: String = line
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let longest_run = |f: fn(&char) -> bool| {
+        filtered
+            .split(|c: char| !f(&c))
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
+    };
+    if ["gho_", "ghp_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+        .iter()
+        .any(|p| filtered.contains(p))
+        || longest_run(char::is_ascii_hexdigit) >= 40
+        || longest_run(char::is_ascii_alphanumeric) >= 30
+    {
+        return "(output withheld)".into();
+    }
+    let clean: String = filtered.chars().take(160).collect();
+    if clean.is_empty() {
+        "(no output)".into()
+    } else {
+        clean
+    }
 }
 
 /// The session's agent-writable trees, set by the launch (and doctor) before
@@ -285,9 +335,30 @@ pub(crate) fn gh_lookup_config_dir(home: &Path, writable: &[PathBuf]) -> Result<
 
 /// `config_dir` pins gh to the dir that was checked, so the lookup reads it.
 #[allow(clippy::disallowed_methods)] // resolved trusted path, or a fixture in tests
-fn gh_auth_token_in(gh: &Path, timeout: Duration, config_dir: Option<&Path>) -> Option<String> {
+///
+/// `Ok(None)`: gh has no github.com login. `Err`: the lookup failed, and why.
+fn gh_auth_token_in(
+    gh: &Path,
+    timeout: Duration,
+    config_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
+    // gh writes `$XDG_STATE_HOME/gh/device-id` on any run. A lookup is not a
+    // reason to write the host (`--print-profile` writes nothing, #1220), so
+    // gh gets a private state dir that is removed after the lookup.
+    gh_auth_token_with_state(gh, timeout, config_dir, tempfile::tempdir())
+}
+
+#[allow(clippy::disallowed_methods)] // resolved trusted path, or a fixture in tests
+fn gh_auth_token_with_state(
+    gh: &Path,
+    timeout: Duration,
+    config_dir: Option<&Path>,
+    state: std::io::Result<tempfile::TempDir>,
+) -> Result<Option<String>, String> {
+    let state =
+        state.map_err(|e| format!("cannot create a private state dir for gh ({})", e.kind()))?;
     let probe = |no_refresh: bool| {
-        let mut cmd = std::process::Command::new(gh);
+        let mut cmd = crate::clean_env::helper_command(gh);
         cmd.args(["auth", "token", "--hostname", "github.com"]);
         // gh v2.103.0 added both token auto-refresh and `--no-refresh`. A
         // refresh rewrites the keyring with a single-use refresh token, so a
@@ -298,6 +369,7 @@ fn gh_auth_token_in(gh: &Path, timeout: Duration, config_dir: Option<&Path>) -> 
         if let Some(dir) = config_dir {
             cmd.env("GH_CONFIG_DIR", dir);
         }
+        cmd.env("XDG_STATE_HOME", state.path());
         for var in AUTH_ENV_VARS {
             cmd.env_remove(var);
         }
@@ -306,19 +378,32 @@ fn gh_auth_token_in(gh: &Path, timeout: Duration, config_dir: Option<&Path>) -> 
     // Retry without the flag only on gh's own unknown-flag error: that gh is
     // older than v2.103.0 and cannot refresh. Any other failure (a denied
     // Keychain read also exits 1) or a timeout hands over nothing.
-    let (ok, mut buf, stderr) = probe(true)?;
+    let no_answer = || {
+        format!(
+            "gh did not run, or did not answer within {}s",
+            timeout.as_secs_f32()
+        )
+    };
+    let failed = |stderr: &[u8]| -> Result<Option<String>, String> {
+        // Not logged in is no failure: there is no token to miss.
+        if String::from_utf8_lossy(stderr).contains("no oauth token") {
+            return Ok(None);
+        }
+        Err(format!("gh failed: {}", sanitized_stderr(stderr)))
+    };
+    let (ok, mut buf, stderr) = probe(true).ok_or_else(no_answer)?;
     if !ok {
         if !rejects_no_refresh_flag(&stderr) {
-            return None;
+            return failed(&stderr);
         }
-        let (ok, retry, _) = probe(false)?;
+        let (ok, retry, stderr) = probe(false).ok_or_else(no_answer)?;
         if !ok {
-            return None;
+            return failed(&stderr);
         }
         buf = retry;
     }
     let token = String::from_utf8_lossy(&buf).trim().to_string();
-    (!token.is_empty()).then_some(token)
+    Ok((!token.is_empty()).then_some(token))
 }
 
 /// gh (cobra) prints exactly this as the first stderr line, then usage.
@@ -503,7 +588,7 @@ const COPILOT_CACHE_VARS: &[&str] = &[
 /// agent gets the same treatment: a version string needs none of them.
 #[allow(clippy::disallowed_methods)] // runs an already-resolved discovered path; trusting it is #248, not resolution
 fn probe_command(path: &Path, args: &[&str]) -> std::process::Command {
-    let mut cmd = std::process::Command::new(path);
+    let mut cmd = crate::clean_env::helper_command(path);
     cmd.args(args);
     for var in COPILOT_CACHE_VARS {
         cmd.env_remove(var);
@@ -1499,6 +1584,109 @@ pub fn git_hooks_path(home_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The hooks directory each root's repository configures with `core.hooksPath`
+/// (husky's `.husky/_`, a committed `.githooks`), resolved to an absolute path.
+///
+/// Git runs hooks from that directory instead of `<gitdir>/hooks`, so the
+/// `.git/hooks` write deny protects nothing while it is set: the directory
+/// gets the same deny. Every non-command scope counts (system, global, local,
+/// worktree, and their includes); the last one wins, as in git. The `-c
+/// core.hooksPath=/dev/null` the hardened invoker adds is the `command` scope
+/// and is skipped. A relative value is relative to the worktree top level.
+///
+/// The flag says the nested-repository walk stopped at its directory cap, so
+/// a repository below it may not have been probed; the caller warns.
+/// The second list names each root whose config could not be read in time;
+/// the caller warns with it rather than launching unannounced.
+pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
+    let mut dirs = Vec::new();
+    let mut problems = Vec::new();
+    let top: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    // Submodules and repositories below a root carry their own config.
+    let (nested, truncated) =
+        crate::sandbox::repo_walk(&top, 3, crate::sandbox::has_dot_git_or_is_bare, None);
+    let mut all: Vec<PathBuf> = roots.to_vec();
+    all.extend(nested.into_iter().filter(|n| !roots.contains(n)));
+    for root in all.iter().filter(|r| r.is_dir()) {
+        let shown = crate::audit::escape_path(&root.to_string_lossy());
+        let args = [
+            "config",
+            "-z",
+            "--show-scope",
+            "--includes",
+            "--path",
+            "--get-all",
+            "core.hooksPath",
+        ];
+        let out = match crate::git::try_output(root, &args) {
+            Ok(out) => out,
+            Err(crate::git::GitOutputError::Io(e)) => {
+                problems.push(format!("{shown}: {e}"));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        // `-z`: scope NUL value NUL, repeated. Not trimmed: the value is used
+        // exactly as git will use it, or refused.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let fields: Vec<&str> = text.split('\0').collect();
+        let Some(raw) = fields
+            .chunks_exact(2)
+            .filter(|kv| kv[0] != "command")
+            .map(|kv| kv[1])
+            .next_back()
+        else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.trim() != raw || raw.chars().any(char::is_control) {
+            problems.push(format!(
+                "{shown}: the value has surrounding whitespace or control characters"
+            ));
+            continue;
+        }
+        let raw = Path::new(raw);
+        let dir = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else if root.join(".git").symlink_metadata().is_ok() {
+            root.join(raw)
+        } else {
+            match crate::git::project_root(root) {
+                Ok(top) => top.join(raw),
+                Err(_) => root.join(raw),
+            }
+        };
+        // Both spellings: the configured path, so a symlink on it cannot be
+        // swapped, and the directory it resolves to.
+        let lexical = lexical_normalize(&dir);
+        let resolved = crate::config::canonicalize_deepest(&lexical);
+        for d in [lexical, resolved] {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    (dirs, problems, truncated)
+}
+
+/// `a/./b/../c` to `a/c` without touching the filesystem.
+fn lexical_normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Resolve the shared `.git` directory that governs `dir`, if any.
 ///
 /// This is the directory that actually holds `hooks/` and `config` — the two
@@ -2125,6 +2313,87 @@ fn find_native_modules(home_dir: &Path, module_name: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
+    fn gh_fixture(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let gh = dir.join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        gh
+    }
+
+    const T: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// #1227: no private state dir means no lookup, and the user is told.
+    #[test]
+    fn gh_lookup_warns_when_the_state_dir_cannot_be_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(tmp.path(), "echo gho_x");
+        let err = super::gh_auth_token_with_state(
+            &gh,
+            T,
+            None,
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .unwrap_err();
+        assert!(err.contains("private state dir"), "{err}");
+        let msg = super::gh_lookup_failed_message(&err);
+        assert!(msg.contains("gh's stored token was not read"), "{msg}");
+    }
+
+    /// #1227: a wrapper that fails under the private XDG_STATE_HOME (a mise
+    /// shim) is reported with gh's sanitized reason.
+    #[test]
+    fn gh_lookup_warns_when_a_shim_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(
+            tmp.path(),
+            "printf 'mise ERROR No version is set for shim: gh\\033[0m\\nmore\\n' >&2; exit 1",
+        );
+        let err = super::gh_auth_token_in(&gh, T, None).unwrap_err();
+        assert_eq!(
+            err,
+            "gh failed: mise ERROR No version is set for shim: gh[0m"
+        );
+        assert!(super::gh_lookup_failed_message(&err).contains("mise shim"));
+    }
+
+    #[test]
+    fn gh_lookup_withholds_stderr_that_holds_a_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(tmp.path(), "echo 'bad gho_secret123' >&2; exit 1");
+        let err = super::gh_auth_token_in(&gh, T, None).unwrap_err();
+        assert!(!err.contains("gho_"), "{err}");
+    }
+
+    #[test]
+    fn sanitizer_checks_prefixes_after_dropping_control_chars() {
+        assert_eq!(
+            super::sanitized_stderr(b"bad gh\x07o_abc"),
+            "(output withheld)"
+        );
+    }
+
+    #[test]
+    fn sanitizer_withholds_long_hex_and_base62_runs() {
+        let hex = format!("err {}", "a1".repeat(20));
+        assert_eq!(super::sanitized_stderr(hex.as_bytes()), "(output withheld)");
+        let b62 = format!("err {}", "Ab9".repeat(10));
+        assert_eq!(super::sanitized_stderr(b62.as_bytes()), "(output withheld)");
+        let short = format!("err {}", "Ab9".repeat(9));
+        assert_eq!(super::sanitized_stderr(short.as_bytes()), short);
+    }
+
+    /// Not logged in is not a failure: nothing to warn about.
+    #[test]
+    fn gh_lookup_without_a_login_is_quiet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(
+            tmp.path(),
+            "echo 'no oauth token found for github.com' >&2; exit 1",
+        );
+        assert_eq!(super::gh_auth_token_in(&gh, T, None), Ok(None));
+    }
+
     #[test]
     fn gh_lookup_refuses_relative_writable_and_non_regular_config() {
         use crate::untrusted::tests::mkfifo;
@@ -3109,9 +3378,11 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/Visual Studio Code.app/Contents/Frameworks
     #[test]
     fn version_probe_drops_the_copilot_cache_variables() {
         let cmd = probe_command(Path::new("/usr/bin/copilot"), &["--version"]);
-        let removed: Vec<_> = cmd
+        // The env is cleared to the helper list, then these are removed: a
+        // removal after a clear leaves no entry, so absent or None both pass.
+        let passed: Vec<_> = cmd
             .get_envs()
-            .filter(|(_, v)| v.is_none())
+            .filter(|(_, v)| v.is_some())
             .map(|(k, _)| k.to_owned())
             .collect();
         for var in [
@@ -3120,7 +3391,7 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/Visual Studio Code.app/Contents/Frameworks
             "COPILOT_HOME",
             "XDG_CACHE_HOME",
         ] {
-            assert!(removed.iter().any(|k| k == var), "{var} reaches the probe");
+            assert!(!passed.iter().any(|k| k == var), "{var} reaches the probe");
         }
     }
 

@@ -55,8 +55,6 @@ cplt --gh-guard          # enable gh guard
 cplt --no-gh-guard       # disable gh guard
 cplt --git-guard         # enable git push prevention
 cplt --no-git-guard      # disable git push prevention
-cplt --allow-api-write   # allow gh api write operations to current repo (overrides config)
-cplt --no-allow-api-write # deny gh api write operations (overrides config)
 ```
 </details>
 
@@ -76,6 +74,7 @@ unknown_command = "block"   # block|allow unrecognized gh commands
 allow_api_write = false     # allow gh api write (POST/PUT/PATCH) to current repo (opt-in)
 allow_pr_merge = false      # allow gh pr merge into a ruleset-protected branch (opt-in)
 hosts = ["github.com"]      # GitHub hosts whose remotes are scoped; global config only
+allow_extensions = []       # gh extensions allowed to run, e.g. ["dash"]; global config only
 
 [git_guard]
 enabled = true              # intercept git push, request-pull, send-pack
@@ -123,6 +122,33 @@ The guard does not open the network. The host must also be reachable through
 the proxy: under strict networking, add it to `allowed_domains`. cplt does
 not add it for you.
 
+### Aliases and extensions
+
+gh's built-in aliases are resolved before the policy lookup, so `gh pr new` is
+decided as `gh pr create` and `gh cs delete` as `gh codespace delete`.
+
+Any other word after `gh` is refused, whatever `unknown_command` says. It is
+either a user alias, defined in gh config that the agent can write, so the
+guard cannot know what it runs, or an extension. `gh co` is gh's default alias
+for `gh pr checkout` and is refused too: run `gh pr checkout`.
+
+To let an extension run, name it in your global config:
+
+```bash
+cplt config set --force gh_guard.allow_extensions dash   # for gh dash (gh-dash)
+```
+
+Only the exact names in the list run, and they run unchecked with the gh
+token. Built-in command names are refused at `config set`. The guard runs a
+listed name as `gh extension exec <name>`, so a user alias with the same name
+never runs in its place; with no such extension installed, gh fails with
+`extension "<name>" not found`. A `-R`/`--repo` before the name is passed on
+as `GH_REPO` and may name any repository, since the guard does not check what
+a listed extension does; any other flag before the name is refused.
+
+gh finds extensions under `$XDG_DATA_HOME/gh/extensions` (default
+`~/.local/share/gh/extensions`). At launch cplt records gh's config directory and this data directory, refuses to start if either is relative or writable inside the sandbox, and pins `GH_CONFIG_DIR` and `XDG_DATA_HOME` on every `gh` the guard runs. The agent cannot redirect them or plant a `gh-<name>` for a listed name.
+
 ### Backward compatibility
 
 The old flat config still works:
@@ -138,7 +164,7 @@ cplt bakes the policy flags, the absolute paths to the real `gh` and trusted
 `git` binaries, and the verified repository scope into the wrapper script when
 the sandbox starts. The `gh-gate` subcommand receives `--repo-scope`,
 `--real-git`, `--scope-check`, `--block-auth-token`, `--unknown-command=block`,
-and `--allow-api-write`/`--no-allow-api-write` as CLI flags. Runtime working
+and `--allow-api-write`/`--no-allow-api-write` as CLI flags (these exist on `gh-gate` only, not on the top-level `cplt` command). Runtime working
 directories, nested repositories, Git configuration, and `PATH` cannot redefine
 the approved scope; the cwd is only checked as evidence for an implicit target.
 
@@ -171,7 +197,7 @@ A flag before the subcommand, other than `-R`/`--repo`, `--hostname`/`-h` or `--
 | **Allow** | Read-only; repo-scoped reads resolve against the scope set, and an unverifiable cwd is pinned to the only member rather than refused (pinned to nothing when the set has several) | `pr list`, `issue view`, `run list`, `search` |
 | **ScopeCheck** | Permitted only for a repository in the scope set: the startup repo plus every `--repo-dir` root with a GitHub origin. Implicit targets must resolve to one of them from cwd | `pr create`, `issue comment`, `pr close` |
 | **Block** | Never permitted | `repo delete`, `pr merge`, `release create`, `workflow run` |
-| **Unknown** | Not in the policy table, blocked by default | anything GitHub adds to `gh` after the table was last updated |
+| **Unknown** | A subcommand of a built-in command that is not in the policy table, blocked by default | a subcommand GitHub adds to a known group after the table was last updated, such as `gh pr newthing` |
 
 Merging, deleting, and releasing need human judgment, which is why they sit in
 the Block tier rather than being scope-checked. `gh api` is the one command with
@@ -354,6 +380,9 @@ session-only token rather than plaintext storage. See [Linux keyring access](kno
 the device-code URL fails too. Sign in on the host with `gh auth login`, then
 run `cplt config set gh_guard.inject_token true --force`. The token is then
 visible to every process in the sandbox.
+If Copilot's Secret Service login is handed over through the keychain
+substitute, Copilot already has a token and `inject_token` sets no `GH_TOKEN`.
+To put the token in the environment anyway, pass `--pass-env GH_TOKEN`.
 
 cplt prints this fix once at launch when `gh_guard` is on, the scratch dir is
 on, `quiet` is off, `sandbox.keychain_substitute` is not `false`, and no token
@@ -372,14 +401,14 @@ On macOS `inject_token` has no effect. `gh` gets its token from the exec token,
 and Copilot signs in through the Keychain substitute, which needs
 `sandbox.keychain_substitute = true` (the default for Copilot). cplt still
 accepts the key and never refuses a launch over it; while it is `true`, cplt
-prints one line at launch and `cplt check` lists it. Remove it. On Linux the substitute does nothing, so keep the key set to `true` for the case above, or anywhere you still want the token in the environment.
+prints one line at launch and `cplt check` lists it. Remove it. On Linux, for Copilot, the substitute reads Copilot's Secret Service login with `secret-tool` and passes it as `COPILOT_GITHUB_TOKEN`. Keep `inject_token = true` on Linux only when that lookup does not run or finds nothing, or where you still want the gh token in the environment.
 `cplt config set` refuses it without `--force`, and `cplt config show` marks it
 `⚠ DANGEROUS`, because the token is then inherited by every process in the
 sandbox — and readable from any of them, through `/proc/<pid>/environ` on Linux
 or `ps -E` on macOS:
 ```toml
 [gh_guard]
-inject_token = true   # injects GH_TOKEN env var (visible to all subprocesses)
+inject_token = true   # injects GH_TOKEN (visible to all subprocesses), unless the agent already has a token
 ```
 
 A token in the environment, exported or injected, is readable: `block_auth_token`
@@ -388,9 +417,9 @@ blocks `gh auth token` and `--show-token`, not `echo $GH_TOKEN`. See the
 
 ### How `gh` itself authenticates
 
-Inside the sandbox `gh` usually cannot read its token: it is in the Keychain, which most agents do not get, and token variables are stripped for every agent except Copilot. So with the gh guard on and `gh` logged in on the host, cplt writes the token at launch to `$TMPDIR/.gh-exec-token` (mode `0600`), the exec token. Copilot on macOS is skipped when it has the Keychain or the substitute's `GH_TOKEN`. When the wrapper runs an approved command, it sets `GH_TOKEN` from that file on the real `gh` process only. The agent's environment never gets it, but whatever the real `gh` starts inherits it: `GH_PAGER`, `BROWSER` and `EDITOR` programs, extensions under `unknown_command = "allow"`, and git from `gh pr checkout`. That is the same trust level as the readable file.
+Inside the sandbox `gh` usually cannot read its token: it is in the Keychain, which most agents do not get, and token variables are stripped for every agent except Copilot. So with the gh guard on and `gh` logged in on the host, cplt writes the token at launch to `$TMPDIR/.gh-exec-token` (mode `0600`), the exec token. Copilot on macOS is skipped when it has the Keychain or the substitute's `GH_TOKEN`. When the wrapper runs an approved command, it sets `GH_TOKEN` from that file on the real `gh` process only. The agent's environment never gets it, but whatever the real `gh` starts inherits it: `GH_PAGER`, `BROWSER` and `EDITOR` programs, extensions listed in `allow_extensions`, and git from `gh pr checkout`. That is the same trust level as the readable file.
 
-HTTPS `git push` goes through the wrapper too. `gh auth setup-git` writes the credential helper with an absolute path (for example `!/opt/homebrew/bin/gh auth git-credential`), which makes git run the real `gh` directly. So when the wrapper is installed, cplt appends `credential.https://github.com.helper = !gh auth git-credential` for the sandbox through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`. Git runs the helper through `sh`, so it resolves to the wrapper on `PATH`. Git tries helpers in order: your own (osxkeychain, Git Credential Manager, `store`, the absolute-path `gh`) run first, and when none returns a credential, for example because the absolute-path `gh` cannot reach the Keychain, git falls through to the wrapper. Existing `GIT_CONFIG_*` entries are kept and the new one appended. Helpers for other hosts are unchanged. No file is written; your git config is untouched.
+HTTPS `git push` goes through the wrapper too. `gh auth setup-git` writes the credential helper with an absolute path (for example `!/opt/homebrew/bin/gh auth git-credential`), which makes git run the real `gh` directly. So when the wrapper is installed, cplt appends `credential.https://<host>.helper = !gh auth git-credential` for every host in `gh_guard.hosts` (`github.com` by default) for the sandbox through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`. Git runs the helper through `sh`, so it resolves to the wrapper on `PATH`. Git tries helpers in order: your own (osxkeychain, Git Credential Manager, `store`, the absolute-path `gh`) run first, and when none returns a credential, for example because the absolute-path `gh` cannot reach the Keychain, git falls through to the wrapper. Existing `GIT_CONFIG_*` entries are kept and the new entries appended. Helpers for hosts outside `gh_guard.hosts` are unchanged. No file is written; your git config is untouched.
 
 An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins, and `deny.env` naming `GH_TOKEN` turns the file off. The file is not deleted, since every `gh` call reads it. Like `.gh-token`, it is not a boundary: the agent runs as the same user and can read it.
 
@@ -409,6 +438,7 @@ subcommand.
 | `-X DELETE` | Block | Block | Destructive, always blocked |
 | `-f`, `-F` without `-X GET`, or `--input` | Block | ScopeCheck | Implies POST or sends a request body; opt-in required (in-scope only) |
 | `graphql` endpoint | See [below](#gh-api-graphql) | See [below](#gh-api-graphql) | Read-only queries of allowlisted pull request and review-thread fields on a repository in scope, and three review-thread mutations with verified targets. Everything else is blocked |
+| `-H` with `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` (`_` counts as `-`) | Block | ScopeCheck, Block for `DELETE` or a repeated header | The header overrides `-X`, except `-X DELETE`. An empty value, `GET` and `HEAD` count as `POST` |
 | Write to `repos/{o}/{r}/pulls/{n}/merge` or `repos/{o}/{r}/merges` | Block | Block | A merge must go through `gh pr merge` and its `allow_pr_merge` check |
 
 Note that `allow_api_write = true` scope-checks writes rather than freeing them.
@@ -434,9 +464,9 @@ enabled = true
 allow_api_write = true
 ```
 
-**Or for a single run:**
+**Or from the command line:**
 ```bash
-cplt --allow-api-write -- -p "post review comment replies"
+cplt config set --force gh_guard.allow_api_write true
 ```
 
 > **Note:** `allow_api_write` has no effect on `gh api graphql`. What GraphQL allows is
@@ -462,7 +492,7 @@ REST `GET` requests (including `-X GET` with `-f`/`-F` query parameters, without
 - `/users/{user}` and `/users/{user}/repos`
 - `/rate_limit`
 
-Relative paths without a leading resource prefix (such as `pulls/67/comments`) still resolve against the startup scope and require a matching invocation cwd. Everything else under `/repos/{owner}/{repo}/...` remains restricted to repositories in the startup scope — including sensitive endpoints such as `secret-scanning`, `hooks`, `security-advisories`, `actions/secrets`, `actions/variables`, `dependabot/*`, `codespaces/*`, `keys`, `collaborators`, `invitations`, `environments/*/secrets`, `environments/*/variables`, `traffic`, and `vulnerability-alerts`. Non-allowlisted org and user endpoints remain blocked:
+gh sends a path without `repos/{owner}/{repo}` to the API root, not to the current repository, so such paths (`pulls/67/comments`, `organizations/{id}/...`, `repositories/{id}/...`, `teams/...`, `gists`) are refused. The exceptions are service metadata that names no owner or repository (`rate_limit`, `meta`, `zen`, `octocat`, `emojis`, `versions`), allowed from a checkout in the startup scope. Everything else under `/repos/{owner}/{repo}/...` remains restricted to repositories in the startup scope — including sensitive endpoints such as `secret-scanning`, `hooks`, `security-advisories`, `actions/secrets`, `actions/variables`, `dependabot/*`, `codespaces/*`, `keys`, `collaborators`, `invitations`, `environments/*/secrets`, `environments/*/variables`, `traffic`, and `vulnerability-alerts`. Non-allowlisted org and user endpoints remain blocked:
 
 - `/orgs/.../audit-log`, org audit logs, which contain employee PII
 - `/orgs/.../members`, org membership enumeration
@@ -580,8 +610,10 @@ Where it stops:
   scalar or leads only to another allowlisted type. If GitHub changed one of
   these fields to return something else, the guard would not notice.
 - **The lookup runs in the sandbox, as the agent.** The gate calls the real
-  `gh` with the agent's environment, minus `GH_HOST` and `GH_REPO`, just as it
-  runs the approved command. That keeps both on the same host, but it stops a
+  `gh` with the agent's environment, minus `GH_HOST` and `GH_REPO`, plus the
+  launch-pinned `GH_CONFIG_DIR` and `XDG_DATA_HOME`, just as it runs the
+  approved command. The gate pins the host to `github.com` for lookups, mutations
+  and queries. That keeps both on the same host, but it stops a
   cooperative or confused agent, not a hostile one. A hostile agent can already
   call the real `gh` directly (see
   [What it does NOT protect against](#what-it-does-not-protect-against)).
@@ -614,8 +646,8 @@ opening lines:
 
 ```
 ⚠️ BLOCKED by sandbox: 'gh repo delete' is not allowed in this environment.
-⚠️ BLOCKED by sandbox: 'gh pr create' targets 'other/repo' which is outside the current repo 'navikt/cplt'.
-⚠️ BLOCKED by sandbox: 'gh newthing' is not recognized by the policy table.
+⚠️ BLOCKED by sandbox: 'gh pr create' targets 'other/repo' which is outside the startup repo 'navikt/cplt'.
+⚠️ BLOCKED by sandbox: 'gh pr newthing' is not recognized by the policy table.
 ⚠️ BLOCKED by sandbox: 'gh pr create' cannot verify target repository scope.
 ⚠️ BLOCKED by sandbox: 'gh api' targets an endpoint outside 'https://api.github.com'.
 ⚠️ BLOCKED by sandbox: 'gh issue list' targets GitHub host 'ghe.example.com', outside the approved host 'github.com'.
@@ -675,7 +707,7 @@ What the gh/git guard stops, and what it does not.
 | Agent triggers CI workflows | `gh workflow run` blocked |
 | Agent pushes directly to main/master | `git push` blocked (or only default branch blocked with `protect_default_branch_only`) |
 | Agent force-pushes and rewrites history | `--force`/`--force-with-lease` detection on push |
-| Agent exfiltrates `gh auth token` value | `gh auth token` blocked; token served via one-time-read file (deleted after first use). Env var injection only with `inject_token=true`, or for Copilot on macOS through the Keychain substitute (`sandbox.keychain_substitute`, on by default for Copilot), which trades the Keychain grant for the token in `GH_TOKEN`, so `block_auth_token` no longer keeps it out of the environment. Best-effort, not a same-UID boundary ([SECURITY.md](../SECURITY.md#honest-gaps)): `gh auth git-credential get` is allowed so HTTPS push works, and it prints `password=<token>` wherever the agent still has a token source |
+| Agent exfiltrates `gh auth token` value | `gh auth token` blocked; token served via one-time-read file (deleted after first use). Env var handover happens with `inject_token=true`, for Copilot through `sandbox.keychain_substitute` (on by default: on macOS it trades the Keychain grant for `GH_TOKEN`, on Linux it passes Copilot's Secret Service token in `COPILOT_GITHUB_TOKEN`), and for OpenCode v1 in `OPENCODE_AUTH_CONTENT`. `block_auth_token` does not keep those channels out of the environment. Best-effort, not a same-UID boundary ([SECURITY.md](../SECURITY.md#honest-gaps)): `gh auth git-credential get` is allowed so HTTPS push works, and it prints `password=<token>` wherever the agent still has a token source |
 | Agent modifies secrets/variables | `gh secret set/delete`, `gh variable set/delete` blocked |
 | Agent installs malicious gh extensions | `gh extension install/remove` blocked |
 | Agent operates on other repositories | `-R other/repo` checked via ScopeCheck |
@@ -688,7 +720,7 @@ What the gh/git guard stops, and what it does not.
 | Gap | Explanation | Mitigation |
 |-----|-------------|------------|
 | **Data exfiltration via cross-repo `gh api` GET** | On allowlisted endpoints (such as `/repos/{owner}/{repo}/contents/...`), the agent can read files and project data from any accessible repo and exfiltrate via network | Use network proxy domain filtering (`--blocked-domains`) |
-| **Direct `curl` with `GH_TOKEN`** | Agent can `curl -H "Authorization: token $GH_TOKEN" https://api.github.com/...` bypassing the gh wrapper entirely | `GH_TOKEN` is only injected for Copilot; other agents get it only on the real `gh` process, or by reading the exec token at `$TMPDIR/.gh-exec-token`; network proxy logs all outbound connections |
+| **Direct `curl` with `GH_TOKEN`** | Agent can `curl -H "Authorization: token $GH_TOKEN" https://api.github.com/...` bypassing the gh wrapper entirely | `GH_TOKEN` is only injected for Copilot. OpenCode v1 also receives the gh token in `OPENCODE_AUTH_CONTENT` in its environment (inherited by child processes) when `auth.json` has no `github-copilot` entry. Other agents get the token only on the real `gh` process, or by reading the exec token at `$TMPDIR/.gh-exec-token`. Network proxy logs all outbound connections |
 | **Wrapper bypass via real binary path** | Agent can `cat $(which gh)` to discover the real `gh` path in the wrapper script and call it directly | The wrapper uses `exec` so the real path is in the script; Seatbelt blocks writes to the scratch bin dir, but the path stays readable |
 | **Agent edits `.github/workflows/`** | Agent can write CI configs that run on push, so destructive actions happen in CI, not locally | Code review (git diff). Under `standard` a feature-branch push is allowed and can trigger `on: push` workflows; only `strict`, which blocks every push, keeps them from running |
 | **Agent creates commits on main locally** | `git commit` on the main branch is allowed, being a local operation | The push guard prevents pushing those commits to the default branch |

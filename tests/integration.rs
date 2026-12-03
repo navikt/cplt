@@ -210,6 +210,8 @@ mod macos_tests {
                 .arg("-c")
                 .arg(python_inline_command(&source))
                 .env("PATH", "/usr/bin:/bin")
+                // The xcrun stub caches under $HOME/Library/Caches (#1273).
+                .env("HOME", crate::common::scratch_home())
                 .output()
                 .expect("run generated Python source");
 
@@ -492,6 +494,8 @@ mod macos_tests {
             java_home: None,
             dotnet_root: None,
             git_hooks_path: None,
+            repo_hooks_dirs: &[],
+            repo_hooks_unreadable: &[],
             git_common_dir: None,
             root_agents_md: None,
             allow_gpg_signing: false,
@@ -1666,7 +1670,11 @@ int main(int argc, char **argv) {
             );
             match try_chrome_probe(
                 "direct Chrome for Testing control (Chromium sandbox enabled, no cplt Seatbelt)",
-                Command::new(&chrome).args(chrome_probe_args(control_data_dir.path())),
+                // CoreFoundation resolves the home from the passwd entry, not
+                // HOME; this keeps Chrome's prefs and Crashpad out of it (#1273).
+                Command::new(&chrome)
+                    .env("CFFIXED_USER_HOME", control_data_dir.path())
+                    .args(chrome_probe_args(control_data_dir.path())),
                 control_data_dir.path(),
                 &control_url,
                 &control_token,
@@ -1703,6 +1711,7 @@ int main(int argc, char **argv) {
         run_chrome_probe(
             "sandboxed Chrome for Testing launch",
             Command::new("sandbox-exec")
+                .env("CFFIXED_USER_HOME", sandbox_data_dir.path())
                 .arg("-f")
                 .arg(profile.as_os_str())
                 .arg(&chrome)
@@ -2737,6 +2746,107 @@ int main(int argc, char **argv) {
         );
     }
 
+    /// A whole-home `allow.write` is honoured, except for the host's login and
+    /// autostart files, which stay read-only under it.
+    #[test]
+    fn real_profile_home_write_grant_keeps_login_files_read_only() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(home.join("Library/LaunchAgents")).unwrap();
+        fs::create_dir_all(home.join(".config/fish")).unwrap();
+        fs::write(home.join(".zshrc"), "orig\n").unwrap();
+        let writes = [home.clone()];
+        let mut opts = default_opts(&project, &home);
+        opts.extra_write = &writes;
+        let profile = write_real_profile(&opts);
+        let h = home.display();
+        let script = format!(
+            "echo x >> '{h}/.zshrc' && echo RC_WRITTEN; \
+             touch '{h}/Library/LaunchAgents/a.plist' && echo AGENT_WRITTEN; \
+             touch '{h}/.config/fish/config.fish' && echo FISH_WRITTEN; \
+             touch '{h}/.bash_profile' && echo PROFILE_WRITTEN; \
+             touch '{h}/.zshrc.zwc' && echo ZWC_WRITTEN; \
+             mv '{h}/Library' '{h}/Lib2' && echo LIBRARY_MOVED; \
+             mv '{h}/.config' '{h}/cfg2' && echo CONFIG_MOVED; \
+             touch '{h}/notes.txt' && echo OTHER_OK"
+        );
+        let (output, _) = run_sandboxed(&profile, &script);
+        fs::remove_file(profile).unwrap();
+        assert!(output.contains("OTHER_OK"), "{output}");
+        for leak in [
+            "RC_WRITTEN",
+            "AGENT_WRITTEN",
+            "FISH_WRITTEN",
+            "PROFILE_WRITTEN",
+            "ZWC_WRITTEN",
+            "LIBRARY_MOVED",
+            "CONFIG_MOVED",
+        ] {
+            assert!(!output.contains(leak), "{leak}: {output}");
+        }
+        assert_eq!(fs::read_to_string(home.join(".zshrc")).unwrap(), "orig\n");
+    }
+
+    /// An explicit grant on a login path is the user's choice: it is
+    /// honoured, while a broader grant alone leaves the path read-only.
+    #[test]
+    fn real_profile_explicit_grant_on_login_path_is_honoured() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let writes = [home.clone(), home.join(".local/bin")];
+        let mut opts = default_opts(&project, &home);
+        opts.extra_write = &writes;
+        let profile = write_real_profile(&opts);
+        let h = home.display();
+        let script = format!(
+            "touch '{h}/.local/bin/tool' && echo BIN_OK; touch '{h}/.zshrc' && echo RC_WRITTEN"
+        );
+        let (output, _) = run_sandboxed(&profile, &script);
+        fs::remove_file(profile).unwrap();
+        assert!(output.contains("BIN_OK"), "{output}");
+        assert!(!output.contains("RC_WRITTEN"), "{output}");
+    }
+
+    /// A grant inside an entry exempts only its subtree; an explicit rc file
+    /// grant leaves the other rc files and the zsh siblings denied.
+    #[test]
+    fn real_profile_inner_grant_exempts_only_its_subtree() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(home.join(".config/fish/conf.d")).unwrap();
+        let writes = [
+            home.clone(),
+            home.join(".config/fish/conf.d"),
+            home.join(".zshrc"),
+        ];
+        let mut opts = default_opts(&project, &home);
+        opts.extra_write = &writes;
+        let profile = write_real_profile(&opts);
+        let h = home.display();
+        let script = format!(
+            "touch '{h}/.config/fish/conf.d/a.fish' && echo CONFD_OK; \
+             touch '{h}/.config/fish/config.fish' && echo FISH_WRITTEN; \
+             touch '{h}/.zshrc' && echo ZSHRC_OK; \
+             touch '{h}/.zprofile' && echo ZPROFILE_WRITTEN; \
+             touch '{h}/.zshrc.zwc' && echo ZWC_WRITTEN"
+        );
+        let (output, _) = run_sandboxed(&profile, &script);
+        fs::remove_file(profile).unwrap();
+        for ok in ["CONFD_OK", "ZSHRC_OK"] {
+            assert!(output.contains(ok), "{ok}: {output}");
+        }
+        for leak in ["FISH_WRITTEN", "ZPROFILE_WRITTEN", "ZWC_WRITTEN"] {
+            assert!(!output.contains(leak), "{leak}: {output}");
+        }
+    }
+
     /// A directory clone must not carry a read-denied file out with it, while
     /// an ordinary file clone (APFS copy-on-write, used by build tools) works.
     #[test]
@@ -3029,6 +3139,132 @@ int main(int argc, char **argv) {
             output.contains("Operation not permitted") || output.contains("EXIT:1"),
             "writing to .github/hooks should be blocked, got: {output}"
         );
+    }
+
+    /// A repository-local `core.hooksPath` directory is write-protected like
+    /// `.git/hooks`: no write inside, no rename of the directory above it,
+    /// and the hooks stay readable so they still run.
+    #[test]
+    fn real_profile_blocks_repo_hooks_dir_write() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".repo-hooks-{}", std::process::id()));
+        fs::create_dir_all(tmp.join(".husky/_")).unwrap();
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        fs::write(tmp.join(".husky/_/pre-commit"), "#!/bin/sh\n").unwrap();
+        let home = home_dir();
+        let hooks = [tmp.join(".husky/_")];
+        let opts = SandboxConfig {
+            repo_hooks_dirs: &hooks,
+            ..default_opts(&tmp, &home)
+        };
+        let profile = write_real_profile(&opts);
+        let (output, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "cd '{}'; echo x >> .husky/_/pre-commit 2>/dev/null && echo WRITE_OK; \
+                 touch .husky/_/post-checkout 2>/dev/null && echo CREATE_OK; \
+                 mv .husky h2 2>/dev/null && echo MOVE_OK; \
+                 cat .husky/_/pre-commit >/dev/null && echo READ_OK",
+                tmp.display()
+            ),
+        );
+        fs::remove_dir_all(&tmp).ok();
+        fs::remove_file(&profile).ok();
+        assert!(!output.contains("WRITE_OK"), "{output}");
+        assert!(!output.contains("CREATE_OK"), "{output}");
+        assert!(!output.contains("MOVE_OK"), "{output}");
+        assert!(output.contains("READ_OK"), "{output}");
+    }
+
+    /// A `core.hooksPath` that runs through a symlink (`.husky -> tools/husky`)
+    /// is protected under both spellings: the link cannot be replaced or
+    /// moved, and the real directory cannot be written.
+    #[test]
+    fn real_profile_pins_a_symlinked_repo_hooks_path() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".repo-hooks-link-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("tools/husky/_")).unwrap();
+        fs::create_dir_all(tmp.join("other/_")).unwrap();
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        std::os::unix::fs::symlink("tools/husky", tmp.join(".husky")).unwrap();
+        let home = home_dir();
+        let hooks = [tmp.join(".husky/_"), tmp.join("tools/husky/_")];
+        let opts = SandboxConfig {
+            repo_hooks_dirs: &hooks,
+            ..default_opts(&tmp, &home)
+        };
+        let profile = write_real_profile(&opts);
+        let (output, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "cd '{}'; rm .husky 2>/dev/null && echo UNLINK_OK; \
+                 mv .husky h2 2>/dev/null && echo MOVE_OK; \
+                 ln -sfn other .husky 2>/dev/null && echo RELINK_OK; \
+                 touch tools/husky/_/pre-commit 2>/dev/null && echo WRITE_OK; \
+                 mv tools t2 2>/dev/null && echo TOOLS_MOVE_OK",
+                tmp.display()
+            ),
+        );
+        let link = fs::read_link(tmp.join(".husky")).ok();
+        fs::remove_dir_all(&tmp).ok();
+        fs::remove_file(&profile).ok();
+        for bad in [
+            "UNLINK_OK",
+            "MOVE_OK",
+            "RELINK_OK",
+            "WRITE_OK",
+            "TOOLS_MOVE_OK",
+        ] {
+            assert!(!output.contains(bad), "{bad}: {output}");
+        }
+        assert_eq!(link.as_deref(), Some(Path::new("tools/husky")));
+    }
+
+    /// In-process `prepare` only plans the placeholder directories; the
+    /// launcher creates them.
+    #[test]
+    fn prepare_creates_no_placeholders() {
+        require_sandbox!();
+        let fixture = crate::common::home_temp_dir("prepare-placeholders");
+        let project = fs::canonicalize(fixture.path()).unwrap();
+        // prepare creates the Copilot cache dir under this HOME (#1273).
+        let home = fs::canonicalize(crate::common::scratch_home()).unwrap();
+        let opts = default_opts(&project, &home);
+        cplt::sandbox::prepare(&opts).expect("prepare");
+        assert!(
+            !project.join(".opencode").exists(),
+            "prepare must not create placeholders"
+        );
+    }
+
+    /// A protected project path cannot be renamed into place once the
+    /// directory above it exists: the launch creates `.opencode` empty for
+    /// exactly this. Without it the same rename succeeds.
+    #[test]
+    fn real_profile_blocks_rename_over_existing_protected_ancestor() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".protected-anc-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("stage/plugins")).unwrap();
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        fs::write(tmp.join("stage/plugins/p.js"), "x").unwrap();
+        fs::create_dir(tmp.join(".opencode")).unwrap();
+        let home = home_dir();
+        let opts = default_opts(&tmp, &home);
+        let profile = write_real_profile(&opts);
+        let (output, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "cd '{}'; perl -e 'rename(q(stage), q(.opencode)) or exit 1' && echo RENAME_OK",
+                tmp.display()
+            ),
+        );
+        let planted = tmp.join(".opencode/plugins/p.js").exists();
+        fs::remove_dir_all(&tmp).ok();
+        fs::remove_file(&profile).ok();
+        assert!(!output.contains("RENAME_OK") && !planted, "{output}");
     }
 
     /// H-11: `.claude/settings.json` carries Claude Code hooks (`SessionStart`
@@ -4018,12 +4254,14 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// `~/.copilot/skills/` and `agents/` are unwritable, and so is
-    /// `permissions-config.json` even through a rename, which is how Copilot
-    /// replaces its JSON files (navikt/copilot#858, #906). With
-    /// `allow_copilot_host_persistence` on, `agents/` is writable again.
+    /// `~/.copilot/skills/` is unwritable, and so is `permissions-config.json`
+    /// even through a rename, which is how Copilot replaces its JSON files
+    /// (navikt/copilot#858, #906). `agents/` and `settings.json` are writable
+    /// by owner decision (#1282), with or without
+    /// `allow_copilot_host_persistence`; `mcp-config.json`, `hooks/`,
+    /// `installed-plugins/` and nav-pilot's state stay unwritable.
     #[test]
-    fn real_profile_blocks_copilot_skills_and_agents_write() {
+    fn real_profile_copilot_agents_writable_skills_and_persistence_denied() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
         let temp_home = tempfile::tempdir().unwrap();
@@ -4068,6 +4306,24 @@ int main(int argc, char **argv) {
         let (rename_output, _) = run_sandboxed(&profile, &rename);
         let tmp_written = tmp.exists();
         let (kept_output, kept_success) = run_sandboxed(&kept_profile, &author);
+        let write = |p: PathBuf| {
+            let cmd = format!("echo '{{}}' > '{}' 2>&1; echo EXIT:$?", p.display());
+            (p.clone(), run_sandboxed(&profile, &cmd).0)
+        };
+        fs::create_dir_all(home.join(".copilot/hooks")).unwrap();
+        fs::create_dir_all(home.join(".copilot/installed-plugins")).unwrap();
+        fs::create_dir_all(home.join(".copilot/nav-pilot-session/1")).unwrap();
+        let (settings, settings_output) = write(home.join(".copilot/settings.json"));
+        let denied: Vec<_> = [
+            "mcp-config.json",
+            "hooks/x.json",
+            "installed-plugins/x.js",
+            ".nav-pilot-state.json",
+            "nav-pilot-session/1/x.md",
+        ]
+        .iter()
+        .map(|r| write(home.join(".copilot").join(r)))
+        .collect();
 
         fs::remove_file(&profile).ok();
         fs::remove_file(&kept_profile).ok();
@@ -4080,8 +4336,8 @@ int main(int argc, char **argv) {
             "a new file must not be plantable in a skill directory: {plant_output}"
         );
         assert!(
-            !agent_output.contains("EXIT:0"),
-            "a custom agent's mcp-servers command runs on the host: {agent_output}"
+            agent_output.contains("EXIT:0"),
+            "Copilot custom agents/ is writable by default (#1282): {agent_output}"
         );
         assert!(
             tmp_written,
@@ -4094,6 +4350,134 @@ int main(int argc, char **argv) {
         assert!(
             kept_success && kept_output.contains("EXIT:0"),
             "the opt-in keeps agents/ writable: {kept_output}"
+        );
+        assert!(
+            settings_output.contains("EXIT:0") && settings.exists(),
+            "settings.json is writable (#1282): {settings_output}"
+        );
+        for (p, out) in denied {
+            assert!(
+                !out.contains("EXIT:0") && !p.exists(),
+                "{} must stay unwritable: {out}",
+                p.display()
+            );
+        }
+    }
+
+    /// #1282: a script in `~/.copilot/hooks` runs, but the dir cannot be
+    /// written, renamed aside or replaced from inside a session.
+    #[test]
+    fn real_profile_runs_copilot_hooks_from_a_pinned_write_denied_dir() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        // Exec is denied under the temp dirs by design: keep HOME out of them.
+        let temp_home = tempfile::Builder::new()
+            .prefix(".cplt-hooks-home-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+        let hooks = home.join(".copilot/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let script = hooks.join("h.sh");
+        fs::write(&script, "#!/bin/sh\necho HOOKRAN\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let agent_dirs = cplt::agent::Agent::Copilot.config_dirs(&home);
+        let mut opts = default_opts(&project, &home);
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+        let run = |cmd: String| run_sandboxed(&profile, &cmd).0;
+        let exec = run(format!("'{}'; echo EXIT:$?", script.display()));
+        let write = run(format!(
+            "echo x >> '{}' 2>&1; echo EXIT:$?",
+            script.display()
+        ));
+        let plant = run(format!(
+            "echo x > '{}/new.sh' 2>&1; echo EXIT:$?",
+            hooks.display()
+        ));
+        let aside = home.join(".copilot/hooks.old");
+        let rename = run(format!(
+            "mv '{}' '{}' 2>&1; echo EXIT:$?",
+            hooks.display(),
+            aside.display()
+        ));
+        let replace = run(format!(
+            "rm -rf '{}' 2>&1; mkdir '{}' 2>&1; echo EXIT:$?",
+            hooks.display(),
+            hooks.display()
+        ));
+        let home_aside = run(format!(
+            "mv '{}' '{}/c' 2>&1; echo EXIT:$?",
+            home.join(".copilot").display(),
+            home.display()
+        ));
+        fs::remove_file(&profile).ok();
+        assert!(exec.contains("HOOKRAN"), "{exec}");
+        assert!(!write.contains("EXIT:0"), "{write}");
+        assert!(
+            !plant.contains("EXIT:0") && !hooks.join("new.sh").exists(),
+            "{plant}"
+        );
+        assert!(!rename.contains("EXIT:0") && !aside.exists(), "{rename}");
+        assert!(script.exists(), "replace: {replace}");
+        assert!(!home_aside.contains("EXIT:0"), "{home_aside}");
+    }
+
+    /// #1282: under a scratch HOME, Copilot inside macOS Seatbelt can write
+    /// `~/.copilot/agents/x.md`, while writing a credential file fails.
+    #[test]
+    fn real_profile_allows_copilot_agents_write_and_blocks_credentials() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+
+        let agents = home.join(".copilot/agents");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&ssh).unwrap();
+        let cred = ssh.join("id_ed25519");
+        fs::write(&cred, "ORIGINAL_KEY\n").unwrap();
+
+        let agent_dirs = cplt::agent::Agent::Copilot.config_dirs(&home);
+        let mut opts = default_opts(&project, &home);
+        opts.agent = cplt::agent::Agent::Copilot;
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+
+        let agent_file = agents.join("x.md");
+        let write_agent = format!(
+            "printf 'custom agent\\n' > '{}' 2>&1; echo EXIT:$?",
+            agent_file.display()
+        );
+        let (agent_out, _) = run_sandboxed(&profile, &write_agent);
+
+        let write_cred = format!(
+            "printf 'pwned\\n' > '{}' 2>&1; echo EXIT:$?",
+            cred.display()
+        );
+        let (cred_out, _) = run_sandboxed(&profile, &write_cred);
+
+        fs::remove_file(&profile).ok();
+
+        assert!(
+            agent_out.contains("EXIT:0"),
+            "writing ~/.copilot/agents/x.md must succeed: {agent_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&agent_file).unwrap(),
+            "custom agent\n",
+            "written agent file content must persist"
+        );
+        assert!(
+            !cred_out.contains("EXIT:0")
+                && (cred_out.contains("Operation not permitted") || cred_out.contains("EXIT:1")),
+            "writing a credential file must be denied: {cred_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&cred).unwrap(),
+            "ORIGINAL_KEY\n",
+            "credential file must remain untouched"
         );
     }
 
@@ -4288,7 +4672,7 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// #703: a script named by the user `opencode.json` (MCP command) runs,
+    /// #703: a script named by the user `config.json` (MCP command) runs,
     /// but cannot be written; its argument and siblings stay unreadable, and
     /// the config file itself stays write-denied.
     #[test]
@@ -4312,7 +4696,7 @@ int main(int argc, char **argv) {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(ext.join("arg.txt"), "SECRET").unwrap();
         fs::write(
-            cfg.join("opencode.json"),
+            cfg.join("config.json"),
             format!(
                 r#"{{"mcp":{{"s":{{"type":"local","command":["{}","{}/arg.txt"]}}}}}}"#,
                 script.display(),
@@ -4331,12 +4715,42 @@ int main(int argc, char **argv) {
         let exec = run(format!("'{}'; echo EXIT:$?", script.display()));
         let write = run(format!("echo x >> '{}'; echo EXIT:$?", script.display()));
         let arg = run(format!("cat '{}/arg.txt' 2>&1", ext.display()));
+        // #1282: the same entry in agent-writable `opencode.json` earns no
+        // grant for a second script.
+        let other = ext.join("other.sh");
+        fs::write(&other, "#!/bin/sh\necho OTHER\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&profile).ok();
+        fs::write(
+            cfg.join("opencode.json"),
+            format!(
+                r#"{{"mcp":{{"o":{{"type":"local","command":["{}"]}}}}}}"#,
+                other.display()
+            ),
+        )
+        .unwrap();
+        let agent_dirs = temp_env::with_var_unset("XDG_CONFIG_HOME", || {
+            cplt::agent::Agent::OpenCode.config_dirs(&home)
+        });
+        opts.agent_dirs = &agent_dirs;
+        let profile = write_real_profile(&opts);
+        let run = |cmd: String| run_sandboxed(&profile, &cmd).0;
+        let other_exec = run(format!("'{}'; echo EXIT:$?", other.display()));
+        let other_write = run(format!("echo x >> '{}'; echo EXIT:$?", other.display()));
         let cfg_write = run(format!(
             "echo x >> '{}'; echo EXIT:$?",
-            cfg.join("opencode.json").display()
+            cfg.join("config.json").display()
         ));
         fs::remove_file(&profile).ok();
         assert!(exec.contains("RAN") && exec.contains("EXIT:0"), "{exec}");
+        assert!(
+            !other_exec.contains("OTHER"),
+            "an entry in writable opencode.json must not be granted: {other_exec}"
+        );
+        assert!(
+            !other_write.contains("EXIT:0"),
+            "its target must not become writable: {other_write}"
+        );
         assert!(
             !write.contains("EXIT:0"),
             "script must not be writable: {write}"
@@ -4376,7 +4790,7 @@ int main(int argc, char **argv) {
         fs::write(plug.join("package.json"), r#"{"main":"../server.sh"}"#).unwrap();
         let config = |cfg: &Path, json: String| {
             fs::create_dir_all(cfg).unwrap();
-            fs::write(cfg.join("opencode.json"), json).unwrap();
+            fs::write(cfg.join("config.json"), json).unwrap();
         };
         let mcp = format!(
             r#"{{"mcp":{{"s":{{"type":"local","command":["{}"]}}}}}}"#,
@@ -4424,7 +4838,7 @@ int main(int argc, char **argv) {
         fs::write(project.join("oc.json"), &mcp).unwrap();
         std::os::unix::fs::symlink(
             project.join("oc.json"),
-            home.join("xdg3/opencode/opencode.json"),
+            home.join("xdg3/opencode/config.json"),
         )
         .unwrap();
         let out = check(&home.join("xdg3"));
@@ -5498,6 +5912,74 @@ int main(int argc, char **argv) {
             "~/.npmrc -> ~/.ssh/id_ed25519 must not expose the key"
         );
         assert!(other, "the other files are still granted");
+    }
+
+    /// A grant inside a credential directory, or of a registry file, that a
+    /// `deny.paths` entry also covers stays unreadable: the deny wins (#1222).
+    #[test]
+    fn real_profile_deny_path_beats_credential_dir_and_registry_grants() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let home = build_creds_home("cred-deny");
+        let aws = home.join(".aws/config");
+        fs::create_dir_all(aws.parent().unwrap()).unwrap();
+        fs::write(&aws, "SENTINEL_AWS_1222").unwrap();
+        let npmrc = home.join(".npmrc");
+        let grants = vec![aws.clone(), npmrc.clone()];
+
+        let mut opts = default_opts(&project, &home);
+        opts.extra_read = &grants;
+        let open = write_real_profile(&opts);
+        opts.extra_deny = &grants;
+        let denied = write_real_profile(&opts);
+
+        let read = |p: &PathBuf, f: &Path, s: &str| probe_build_cred(p, f, s).0;
+        let results = [
+            read(&open, &aws, "SENTINEL_AWS_1222"),
+            read(&open, &npmrc, "SENTINEL_NPM_TOKEN_463"),
+            read(&denied, &aws, "SENTINEL_AWS_1222"),
+            read(&denied, &npmrc, "SENTINEL_NPM_TOKEN_463"),
+        ];
+        fs::remove_dir_all(&home).ok();
+        fs::remove_file(&open).ok();
+        fs::remove_file(&denied).ok();
+        assert_eq!(
+            results,
+            [true, true, false, false],
+            "aws, npmrc: open then denied"
+        );
+    }
+
+    /// A `deny.paths` entry strictly inside a credential-dir grant closes only
+    /// itself: the granted sibling stays readable, as on Linux (#1222).
+    #[test]
+    fn real_profile_deny_path_inside_credential_dir_grant_closes_only_the_child() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let home = build_creds_home("cred-child");
+        let cache = home.join(".kube/cache");
+        fs::create_dir_all(cache.join("secret")).unwrap();
+        fs::write(cache.join("sibling"), "SENTINEL_SIBLING_1222").unwrap();
+        fs::write(cache.join("secret/token"), "SENTINEL_CHILD_1222").unwrap();
+        let grants = vec![cache.clone()];
+        let deny = vec![cache.join("secret")];
+
+        let mut opts = default_opts(&project, &home);
+        opts.extra_write = &grants;
+        opts.extra_deny = &deny;
+        let profile = write_real_profile(&opts);
+        let read = |f: &Path, s: &str| {
+            run_sandboxed(&profile, &format!("cat '{}' 2>&1", f.display()))
+                .0
+                .contains(s)
+        };
+        let results = [
+            read(&cache.join("sibling"), "SENTINEL_SIBLING_1222"),
+            read(&cache.join("secret/token"), "SENTINEL_CHILD_1222"),
+        ];
+        fs::remove_dir_all(&home).ok();
+        fs::remove_file(&profile).ok();
+        assert_eq!(results, [true, false], "sibling, denied child");
     }
 
     #[test]
@@ -7643,8 +8125,15 @@ except Exception as e:
         let (_tmp, home, project, _) = firmlink_fixture();
         std::os::unix::fs::symlink("/", project.join("rootlink")).unwrap();
         let link = project.join("rootlink").to_string_lossy().into_owned();
-        for key in ["allow.read", "allow.write"] {
-            for val in [link.as_str(), "/.nofollow", "/.nofollow/.nofollow"] {
+        // deny.paths too, and the firmlink root in two spellings (#1156).
+        for key in ["allow.read", "allow.write", "deny.paths"] {
+            for (val, want) in [
+                (link.as_str(), "filesystem root"),
+                ("/.nofollow", "filesystem root"),
+                ("/.nofollow/.nofollow", "filesystem root"),
+                ("/System/Volumes/Data", "firmlink"),
+                ("/System/Volumes/Data/.", "firmlink"),
+            ] {
                 let out = firmlink_cmd(&home)
                     .current_dir(&project)
                     .args(["config", "set", key, val])
@@ -7652,10 +8141,25 @@ except Exception as e:
                     .expect("cplt config set");
                 let err = String::from_utf8_lossy(&out.stderr);
                 assert!(
-                    !out.status.success() && err.contains("filesystem root"),
+                    !out.status.success() && err.contains(want),
                     "{key} {val}: {err}"
                 );
             }
+        }
+    }
+
+    /// `--allow-read`, `--allow-write` and `--deny-path` refuse the firmlink
+    /// root at launch instead of emitting a rule that matches nothing (#1156).
+    #[test]
+    fn binary_cli_refuses_firmlink_root() {
+        let (_tmp, home, project, _) = firmlink_fixture();
+        for flag in ["--allow-read", "--allow-write", "--deny-path"] {
+            let (out, err) =
+                firmlink_profile(&home, &project, None, &[flag, "/System/Volumes/Data"]);
+            assert!(
+                !out.contains("\"/System/Volumes/Data\"") && err.contains("firmlink"),
+                "{flag}:\n{err}\n{out}"
+            );
         }
     }
 
@@ -8163,5 +8667,85 @@ except Exception as e:
             "{all}"
         );
         assert!(!out.status.success(), "{all}");
+    }
+
+    /// #1283: OpenCode v2 saves `/settings` (such as Markdown "Rendered") by
+    /// writing `cli.json.tmp` in `OPENCODE_CONFIG_DIR` and renaming it over
+    /// `cli.json`. Under the real v2 profile that save succeeds in the session
+    /// copy, reaches the host `cli.json` at exit, and a credential stays
+    /// unwritable. The scratch HOME is kept out of `/private/tmp`, whose
+    /// handling differs from a real home.
+    #[test]
+    fn real_profile_opencode_v2_cli_json_save_persists() {
+        require_sandbox!();
+        let base = Path::new("/Users/Shared");
+        if !base.is_dir() {
+            return;
+        }
+        let temp_home = tempfile::Builder::new()
+            .prefix("cplt-1283-scratch")
+            .tempdir_in(base)
+            .unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+        let project = home.join("project");
+        let scratch = home.join("scratch");
+        let host_oc = home.join(".config/opencode");
+        let ssh = home.join(".ssh");
+        for d in [&project, &scratch, &host_oc, &ssh] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(host_oc.join("cli.json"), "{}\n").unwrap();
+        fs::write(ssh.join("id_ed25519"), "KEY\n").unwrap();
+
+        let vars = [
+            ("HOME", Some(home.as_os_str())),
+            ("XDG_CONFIG_HOME", None),
+            ("XDG_STATE_HOME", None),
+            ("XDG_DATA_HOME", None),
+            ("XDG_CACHE_HOME", None),
+            ("OPENCODE_CONFIG_DIR", None),
+        ];
+        let (session, agent_dirs) = temp_env::with_vars(vars, || {
+            (
+                cplt::opencode_v2::prepare(&scratch, &home, &project).unwrap(),
+                cplt::agent::Agent::OpenCode.config_dirs(&home),
+            )
+        });
+        let mut opts = default_opts(&project, &home);
+        opts.agent = cplt::agent::Agent::OpenCode;
+        opts.agent_dirs = &agent_dirs;
+        opts.scratch_dir = Some(&scratch);
+        let mut text = generate_profile(&opts, &[]);
+        let at = text.find(cplt::sandbox::V2_GRANTS).unwrap();
+        text.insert_str(at, &session.sbpl_before_denies);
+        text.push_str(&session.sbpl);
+        let profile = unique_profile_path();
+        fs::write(&profile, &text).unwrap();
+
+        let oc = scratch.join("opencode-v2/config/opencode");
+        let (save, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "printf '{{\"session\":{{\"markdown\":\"rendered\"}}}}' > '{t}' && mv '{t}' '{c}' 2>&1; echo EXIT:$?",
+                t = oc.join("cli.json.tmp").display(),
+                c = oc.join("cli.json").display()
+            ),
+        );
+        let (cred, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "printf x > '{}' 2>&1; echo EXIT:$?",
+                ssh.join("id_ed25519").display()
+            ),
+        );
+        fs::remove_file(&profile).ok();
+        assert!(save.contains("EXIT:0"), "{save}");
+        assert!(!cred.contains("EXIT:0"), "{cred}");
+        assert_eq!(fs::read_to_string(ssh.join("id_ed25519")).unwrap(), "KEY\n");
+
+        cplt::opencode_v2::save_tui(&session.tui);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(host_oc.join("cli.json")).unwrap()).unwrap();
+        assert_eq!(saved["session"]["markdown"], "rendered");
     }
 }

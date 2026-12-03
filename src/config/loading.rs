@@ -600,6 +600,15 @@ impl Config {
                 }
                 None => vec![crate::gh_proxy::DEFAULT_GH_HOST.to_string()],
             },
+            allow_extensions: match &self.gh_guard.allow_extensions {
+                Some(names) => {
+                    names
+                        .iter()
+                        .try_for_each(|n| super::validation::validate_gh_extension(n))?;
+                    names.clone()
+                }
+                None => Vec::new(),
+            },
         };
 
         // An `allow_push` rule that names neither a remote nor any branch
@@ -1173,10 +1182,10 @@ impl Resolved {
 
     /// One warning per `allow.read`/`allow.write` entry that overlaps a
     /// `deny.paths` entry (same path, ancestor or descendant), naming both and
-    /// which one wins on this platform. Both lines are honoured as far as the
+    /// what wins, the same on every platform since #1222. Both lines are honoured as far as the
     /// backend allows; the warning exists so neither is believed in full.
     #[must_use]
-    pub fn allow_deny_overlap_warnings(&self, home: &Path) -> Vec<String> {
+    pub fn allow_deny_overlap_warnings(&self) -> Vec<String> {
         let deny: Vec<String> = self
             .deny_paths
             .iter()
@@ -1189,19 +1198,20 @@ impl Resolved {
         ] {
             for (allow, denies) in grants_overlapping(list, &deny) {
                 for d in denies {
-                    let winner = if cfg!(target_os = "macos")
-                        && crate::sandbox::allow_outranks_user_deny(
-                            home,
-                            &allow,
-                            self.protect_pnpm_config,
-                        ) {
-                        "on macOS the allow wins where they overlap, while on Linux with \
-                         bubblewrap the deny wins"
-                    } else if cfg!(target_os = "linux") {
-                        "the deny wins where they overlap (deny.paths needs bubblewrap on Linux)"
+                    // A deny strictly inside the grant closes only itself; one
+                    // at or above it closes the whole grant (#1222).
+                    let mut winner = if Path::new(&d) != allow && Path::new(&d).starts_with(&allow)
+                    {
+                        format!(
+                            "{d} is denied and the rest of {} stays granted",
+                            allow.display()
+                        )
                     } else {
-                        "the deny wins where they overlap"
+                        format!("the deny wins and {} is not granted", allow.display())
                     };
+                    if cfg!(target_os = "linux") {
+                        winner.push_str(" (deny.paths needs bubblewrap on Linux)");
+                    }
                     out.push(format!(
                         "{key} {} overlaps deny.paths {d}: {winner}. \
                          Remove one of the two entries to make the intent explicit.",
@@ -1452,6 +1462,19 @@ impl Resolved {
         }
         if agent.needs_copilot_dir() {
             out!("{blue}[cplt]{nc}    Copilot dir:   {green}allowed{nc}     {dim}~/.copilot{nc}");
+        }
+        match agent {
+            crate::agent::Agent::Copilot => {
+                out!(
+                    "{blue}[cplt]{nc}    Client cfg:    {yellow}writable{nc}    {dim}~/.copilot/{{config.json,settings*,agents/}}{nc}"
+                );
+            }
+            crate::agent::Agent::OpenCode => {
+                out!(
+                    "{blue}[cplt]{nc}    Client cfg:    {yellow}writable{nc}    {dim}opencode.json(c), cli.json (if present), agent(s)/ in the default OpenCode config dir{nc}"
+                );
+            }
+            _ => {}
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(source) = keychain {
@@ -1864,6 +1887,9 @@ impl Resolved {
     ) {
         for path_str in &repo_config.deny.paths {
             let path = resolve_repo_path(path_str, config_dir);
+            if let Some(m) = repo_deny_root_source(path_str, &path, config_dir) {
+                ui::error(&m);
+            }
             if !self.deny_paths.contains(&path) {
                 self.deny_paths.push(path);
             }
@@ -2091,6 +2117,21 @@ impl Resolved {
 ///
 /// Deny paths deliberately get no such check — `[deny]` needs no approval and
 /// can only tighten, so a repointed deny symlink cannot escalate.
+/// Name `.cplt.toml` as the source when a repo `[deny] paths` entry resolves
+/// to a path the launch refuses (a committed symlink to `/`): the launch
+/// refusal alone cannot say where the path came from (#1156). The entry is
+/// still kept, so the launch refuses rather than dropping a deny.
+fn repo_deny_root_source(path_str: &str, path: &Path, config_dir: &Path) -> Option<String> {
+    crate::sandbox::refuse_filesystem_root("deny path", path)
+        .err()
+        .map(|e| {
+            format!(
+                "{} [deny] paths entry {path_str:?}: {e}",
+                config_dir.join(".cplt.toml").display()
+            )
+        })
+}
+
 fn resolve_repo_allow_path(path_str: &str, config_dir: &Path, key: &str) -> Option<PathBuf> {
     repo_allow_path(path_str, config_dir, key)
         .map_err(|e| ui::warn(&e))
@@ -3156,7 +3197,6 @@ validate = false
     /// about, naming both; a sibling sharing a string prefix is not.
     #[test]
     fn allow_deny_overlap_is_warned_in_every_direction() {
-        let home = PathBuf::from("/nonexistent-home-overlap");
         let warn = |read: &[&str], write: &[&str], deny: &[&str]| {
             let mut r = Config::default()
                 .merge(CliFlags::default())
@@ -3164,7 +3204,7 @@ validate = false
             r.allow_read = read.iter().map(PathBuf::from).collect();
             r.allow_write = write.iter().map(PathBuf::from).collect();
             r.deny_paths = deny.iter().map(PathBuf::from).collect();
-            r.allow_deny_overlap_warnings(&home)
+            r.allow_deny_overlap_warnings()
         };
         // exact path
         let w = warn(&["/w/a"], &[], &["/w/a"]);
@@ -3180,29 +3220,36 @@ validate = false
             w[0].contains("allow.write /w overlaps deny.paths /w/secret"),
             "{w:?}"
         );
+        assert!(
+            w[0].contains("/w/secret is denied and the rest of /w stays granted"),
+            "{w:?}"
+        );
         // child allow under parent deny
         let w = warn(&["/w/a/b"], &[], &["/w/a"]);
         assert!(
             w[0].contains("allow.read /w/a/b overlaps deny.paths /w/a"),
             "{w:?}"
         );
+        assert!(
+            w[0].contains("the deny wins and /w/a/b is not granted"),
+            "{w:?}"
+        );
         // no overlap: sibling with a shared string prefix
         assert!(warn(&["/w/ab"], &["/x"], &["/w/a"]).is_empty());
     }
 
-    /// On macOS a grant inside a credential directory is re-emitted after the
-    /// user denies and wins there; the warning must say so, not claim the deny.
-    #[cfg(target_os = "macos")]
+    /// A grant inside a credential directory loses to an overlapping deny on
+    /// every platform (#1222); the warning must not claim the allow wins.
     #[test]
-    fn allow_deny_overlap_names_the_allow_as_winner_for_credential_dir_reallows() {
+    fn allow_deny_overlap_names_the_deny_as_winner_for_credential_dir_grants() {
         let home = PathBuf::from("/nonexistent-home-overlap");
         let mut r = Config::default()
             .merge(CliFlags::default())
             .expect("default config merges");
         r.allow_read = vec![home.join(".aws/config")];
         r.deny_paths = vec![home.join(".aws/config")];
-        let w = r.allow_deny_overlap_warnings(&home);
-        assert!(w[0].contains("on macOS the allow wins"), "{w:?}");
+        let w = r.allow_deny_overlap_warnings();
+        assert!(w[0].contains("the deny wins"), "{w:?}");
     }
 
     /// `sandbox.deny_copilot_dir_exec` (#324): an `allow.write` over `~/.copilot`
@@ -3897,12 +3944,29 @@ validate = false
         assert!(resolved.allow_ports.contains(&5432));
     }
 
+    /// #1156: a repo deny that resolves to `/` names `.cplt.toml` as its source.
+    #[test]
+    fn repo_deny_root_names_cplt_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/", tmp.path().join("root")).unwrap();
+        let path = resolve_repo_path("root", tmp.path());
+        let msg = repo_deny_root_source("root", &path, tmp.path()).expect("refused");
+        assert!(
+            msg.contains(".cplt.toml") && msg.contains("filesystem root"),
+            "{msg}"
+        );
+        assert_eq!(
+            repo_deny_root_source("x", &tmp.path().join("x"), tmp.path()),
+            None
+        );
+    }
+
     /// #1102: an IP-alias entry would do nothing, so it is dropped (with a
     /// warning) rather than kept as an apparent grant.
     #[test]
     fn allow_private_domains_drops_ip_aliases_at_load() {
         let config = Config::parse(
-            "[proxy]\nallow_private_domains = [\"intern.nav.no\", \"10.1\", \"0x0a.1.2.3\"]\n",
+            "[proxy]\nallow_private_domains = [\"intern.nav.no\", \"10.1\", \"0x0a.1.2.3\", \"fd00::1\", \"[::1]\", \"fe80::1%lo0\"]\n",
         )
         .expect("config parses");
         let resolved = config.merge(CliFlags::default()).unwrap();

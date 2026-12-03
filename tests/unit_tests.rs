@@ -881,6 +881,8 @@ fn landlock_policy_device_files_have_ioctl() {
         java_home: None,
         dotnet_root: None,
         git_hooks_path: None,
+        repo_hooks_dirs: &[],
+        repo_hooks_unreadable: &[],
         git_common_dir: None,
         root_agents_md: None,
         allow_gpg_signing: false,
@@ -2104,9 +2106,7 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         .rfind("(allow file-write* (subpath \"/Users/test/.copilot\"))")
         .expect("user allow.write must be emitted");
     for sub in [
-        "agents",
         "permissions-config.json",
-        "settings.json",
         "hooks",
         "mcp-config.json",
         "lsp-config.json",
@@ -2125,11 +2125,14 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         );
     }
 
-    // The dirs Copilot rewrites every session keep the dir-wide write grant.
+    // The dirs Copilot rewrites every session, plus settings and custom agents (#1282),
+    // keep the dir-wide write grant.
     assert!(
         !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/session-store.db\"))")
-            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/config.json\"))"),
-        "the CLI's own mutable state must not be caught by the persistence denies"
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/config.json\"))")
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/settings.json\"))")
+            && !p.contains("(deny file-write* (subpath \"/Users/test/.copilot/agents\"))"),
+        "the CLI's own mutable state, settings, and agents must not be caught by the persistence denies"
     );
 
     // instructions/ is prompt content and stays writable.
@@ -2138,7 +2141,7 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         "instructions/ is authored in-session and must stay writable"
     );
 
-    // #906: the opt-in keeps agents/ and permissions-config.json writable.
+    // #906 / #1282: the opt-in keeps permissions-config.json writable.
     let kept = generate_profile(
         &SandboxConfig {
             agent_dirs: &agent_dirs,
@@ -2148,14 +2151,12 @@ fn copilot_execution_bearing_paths_are_write_denied_and_survive_a_user_allow() {
         },
         &[],
     );
-    for sub in ["agents", "permissions-config.json"] {
-        assert!(
-            !kept.contains(&format!(
-                "(deny file-write* (subpath \"/Users/test/.copilot/{sub}\"))"
-            )),
-            "{sub} stays writable with allow_copilot_host_persistence"
-        );
-    }
+    assert!(
+        !kept.contains(
+            "(deny file-write* (subpath \"/Users/test/.copilot/permissions-config.json\"))"
+        ),
+        "permissions-config.json stays writable with allow_copilot_host_persistence"
+    );
     assert!(kept.contains("(deny file-write* (subpath \"/Users/test/.copilot/skills\"))"));
 }
 
@@ -2851,6 +2852,8 @@ fn base_profile_options() -> SandboxConfig<'static> {
         java_home: None,
         dotnet_root: None,
         git_hooks_path: None,
+        repo_hooks_dirs: &[],
+        repo_hooks_unreadable: &[],
         git_common_dir: None,
         root_agents_md: None,
         allow_gpg_signing: false,
@@ -4548,6 +4551,8 @@ fn allow_localhost_any_affects_both_backends() {
         java_home: None,
         dotnet_root: None,
         git_hooks_path: None,
+        repo_hooks_dirs: &[],
+        repo_hooks_unreadable: &[],
         git_common_dir: None,
         root_agents_md: None,
         allow_gpg_signing: false,
@@ -4630,6 +4635,8 @@ fn config_options_parity_across_backends() {
         java_home: None,
         dotnet_root: None,
         git_hooks_path: None,
+        repo_hooks_dirs: &[],
+        repo_hooks_unreadable: &[],
         git_common_dir: None,
         root_agents_md: None,
         allow_gpg_signing: true,
@@ -7276,6 +7283,137 @@ fn profile_allows_git_hooks_path() {
         p.contains("Global git hooks"),
         "Profile must have git hooks section comment"
     );
+}
+
+/// A repository's own `core.hooksPath` (husky's `.husky/_`) is write-denied
+/// like `.git/hooks`, and the directory above it is pinned against rename.
+#[test]
+fn profile_denies_repo_hooks_dir_and_pins_its_ancestors() {
+    let hooks = [std::path::PathBuf::from("/projects/app/.husky/_")];
+    let p = generate_profile(
+        &SandboxConfig {
+            repo_hooks_dirs: &hooks,
+            ..base_profile_options()
+        },
+        &[],
+    );
+    assert!(
+        p.contains("(deny file-write* (subpath \"/projects/app/.husky/_\"))"),
+        "{p}"
+    );
+    assert!(
+        p.contains("(deny file-write-unlink (literal \"/projects/app/.husky\"))"),
+        "{p}"
+    );
+    let deny = p.find("Repository hooks directories").unwrap();
+    let last_allow = p.rfind("(allow file-write*").unwrap();
+    assert!(deny > last_allow, "the deny must follow every write allow");
+}
+
+/// `discover::repo_hooks_dirs` reads the repository's value, resolves it
+/// against the worktree, and ignores the `-c core.hooksPath=/dev/null` the
+/// hardened invoker adds.
+#[test]
+fn repo_hooks_dirs_reads_local_core_hookspath() {
+    let repo = common::temp_repo("navikt/cplt-hooks-test");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    std::fs::create_dir_all(root.join(".husky/_")).unwrap();
+    assert!(
+        git_cmd(&root)
+            .args(["config", "core.hooksPath", ".husky/_"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(dirs, vec![root.join(".husky/_")]);
+}
+
+/// A repository config git cannot read in time (a FIFO) is reported, so the
+/// launch can refuse instead of running with the hooks directory unknown.
+#[test]
+fn repo_hooks_dirs_reports_a_config_read_timeout() {
+    let repo = common::temp_repo("navikt/cplt-hooks-fifo");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    let config = root.join(".git/config");
+    std::fs::remove_file(&config).unwrap();
+    let c = std::ffi::CString::new(config.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(dirs.is_empty());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+fn set_hooks_path(dir: &std::path::Path, value: &str) {
+    assert!(
+        git_cmd(dir)
+            .args(["config", "core.hooksPath", value])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// A symlinked hooks path yields both spellings, so the link is protected too.
+#[test]
+fn repo_hooks_dirs_returns_the_configured_and_resolved_spelling() {
+    let repo = common::temp_repo("navikt/cplt-hooks-link");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    std::fs::create_dir_all(root.join("tools/husky/_")).unwrap();
+    std::os::unix::fs::symlink("tools/husky", root.join(".husky")).unwrap();
+    set_hooks_path(&root, ".husky/_");
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        dirs,
+        vec![root.join(".husky/_"), root.join("tools/husky/_")]
+    );
+}
+
+/// A value git would use with surrounding whitespace is refused, not trimmed.
+#[test]
+fn repo_hooks_dirs_refuses_whitespace_in_the_value() {
+    let repo = common::temp_repo("navikt/cplt-hooks-ws");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    set_hooks_path(&root, " .husky/_");
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(dirs.is_empty(), "{dirs:?}");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+/// A repository below a root (a submodule, a vendored checkout) is probed for
+/// its own value.
+#[test]
+fn repo_hooks_dirs_probes_nested_repositories() {
+    let repo = common::temp_repo("navikt/cplt-hooks-nested");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    let inner = root.join("packages/inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    assert!(
+        git_cmd(&inner)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    set_hooks_path(&inner, ".githooks");
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(dirs.contains(&inner.join(".githooks")), "{dirs:?}");
+}
+
+/// A tree too large for the nested walk is reported, so the launch warns
+/// that a repository below the cap may not have been probed.
+#[test]
+fn repo_hooks_dirs_reports_a_truncated_walk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    for i in 0..20_001 {
+        std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
+    }
+    let (_, _, truncated) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(truncated);
 }
 
 #[test]
@@ -10476,6 +10614,7 @@ unknown_command = "warn"
 allow_api_write = false
 allow_pr_merge = false
 hosts = ["github.com"]
+allow_extensions = []
 
 [git_guard]
 enabled = false
@@ -10933,6 +11072,8 @@ fn landlock_relocated_cargo_bin_is_exec_only_and_registry_is_precreated() {
         java_home: None,
         dotnet_root: None,
         git_hooks_path: None,
+        repo_hooks_dirs: &[],
+        repo_hooks_unreadable: &[],
         git_common_dir: None,
         root_agents_md: None,
         allow_gpg_signing: false,
@@ -12656,6 +12797,7 @@ fn every_hinted_config_command_pastes_and_works() {
         "cplt config set <KEY> <VALUE>",
         "cplt config set allow.{kind} {}",
         "cplt config set gh_guard.hosts <HOST>",
+        "cplt config set --force gh_guard.allow_extensions <NAME>",
         "cplt config set shell.skip {name}",
         "cplt config set shell.skip <agent>",
         "cplt config set",
@@ -12742,4 +12884,88 @@ fn every_hinted_config_command_pastes_and_works() {
         "templates no hint prints any more: {stale:?}"
     );
     assert!(checked >= 20, "only {checked} hinted commands checked");
+}
+
+/// An `allow.read`/`allow.write` inside a credential directory, or of a
+/// registry file, is re-allowed after the deny rules unless a `deny.paths`
+/// entry covers it: then the deny wins, as on Linux (#1222).
+#[test]
+fn a_deny_path_beats_credential_dir_and_registry_file_grants() {
+    let read = vec![
+        PathBuf::from("/Users/test/.aws/config"),
+        PathBuf::from("/Users/test/.npmrc"),
+    ];
+    let write = vec![PathBuf::from("/Users/test/.kube/cache")];
+    let aws = r#"(allow file-read* (subpath "/Users/test/.aws/config"))"#;
+    let npmrc = r#"(allow file-read* (literal "/Users/test/.npmrc"))"#;
+    let kube = r#"(allow file-write* (subpath "/Users/test/.kube/cache"))"#;
+    let gen_with = |deny: &[PathBuf]| {
+        generate_profile(
+            &SandboxConfig {
+                extra_read: &read,
+                extra_write: &write,
+                extra_deny: deny,
+                ..base_profile_options()
+            },
+            &[],
+        )
+    };
+
+    // `emit_user_allows` emits the plain grant before the denies too; the
+    // re-allow after them is the extra occurrence that must go.
+    let n = |p: &str, rule: &str| p.matches(rule).count();
+    let open = gen_with(&[]);
+    // Exact path, ancestor and an unrelated deny.
+    let deny = vec![
+        PathBuf::from("/Users/test/.aws/config"),
+        PathBuf::from("/Users/test/.kube"),
+        PathBuf::from("/Users/test/elsewhere"),
+    ];
+    let denied = gen_with(&deny);
+    for rule in [aws, kube] {
+        assert_eq!(n(&open, rule), 2, "{rule}\n{open}");
+        assert_eq!(n(&denied, rule), 1, "{rule} beats the deny\n{denied}");
+    }
+    assert_eq!(n(&open, npmrc), 1, "{open}");
+    assert_eq!(n(&denied, npmrc), 1, "an unrelated deny withholds nothing");
+    let denied = gen_with(&[PathBuf::from("/Users/test/.npmrc")]);
+    assert_eq!(n(&denied, npmrc), 0, "~/.npmrc beats the deny\n{denied}");
+}
+
+/// A `deny.paths` entry strictly inside a credential-dir grant keeps the grant
+/// and is repeated after its re-allow, so the child stays closed while the rest
+/// of the grant works, as bubblewrap's mask does on Linux (#1222).
+#[test]
+fn a_deny_path_inside_a_credential_dir_grant_keeps_the_grant_and_closes_the_child() {
+    let write = vec![PathBuf::from("/Users/test/.kube/cache")];
+    let deny = vec![PathBuf::from("/Users/test/.kube/cache/secret")];
+    let profile = generate_profile(
+        &SandboxConfig {
+            extra_write: &write,
+            extra_deny: &deny,
+            ..base_profile_options()
+        },
+        &[],
+    );
+    let allow = r#"(allow file-write* (subpath "/Users/test/.kube/cache"))"#;
+    let child = r#"(deny file-read* (subpath "/Users/test/.kube/cache/secret"))"#;
+    let last_allow = profile.rfind(allow).expect("re-allow kept");
+    let last_deny = profile.rfind(child).expect("child deny emitted");
+    assert_eq!(profile.matches(allow).count(), 2, "{profile}");
+    assert!(
+        last_deny > last_allow,
+        "child deny must follow the re-allow\n{profile}"
+    );
+}
+
+/// Canary for `hack/home-guard.sh`: writes to the real HOME so the guard must
+/// fail. Off unless `CPLT_HOME_GUARD_CANARY=1`; remove the canary afterwards.
+#[test]
+fn home_guard_canary_writes_real_home() {
+    if std::env::var_os("CPLT_HOME_GUARD_CANARY").is_none() {
+        return;
+    }
+    let dir = common::real_home().join(".config/cplt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("guard-canary"), b"").unwrap();
 }

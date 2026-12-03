@@ -315,6 +315,131 @@ fn gh_gate_blocks_repo_delete() {
     assert_refused(&stderr, ok, "deletes entire repository");
 }
 
+/// #1099: a built-in alias gets the canonical command's decision, and a word
+/// that is not a gh built-in (user alias, extension) is refused, also with
+/// `--unknown-command=allow`.
+#[test]
+fn gh_gate_resolves_aliases_under_unknown_allow() {
+    let allow = ["--unknown-command=allow"];
+    let (_, stderr, ok) = gh_gate_with_opts(&["cs", "delete"], &allow);
+    assert_refused(&stderr, ok, "out of scope");
+    let (_, stderr, ok) = gh_gate_with_opts(&["repo", "new", "x"], &allow);
+    assert!(!ok, "repo new must get repo create's decision: {stderr}");
+    let (_, stderr, ok) = gh_gate_with_opts(&["my-alias"], &allow);
+    assert_refused(&stderr, ok, "not a gh built-in command");
+    let (_, stderr, ok) = gh_gate_with_opts(&["pr", "ls"], &allow);
+    assert!(ok, "pr ls is pr list: {stderr}");
+}
+
+/// #1099: a listed name runs as `gh extension exec`, so a user alias of the
+/// same name (gh config the agent can write) never runs in its place. Needs a
+/// real gh; skipped without one.
+#[test]
+fn gh_gate_listed_extension_never_runs_same_named_alias() {
+    let Some(gh) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("gh"))
+        .find(|p| p.is_file() && !p.to_string_lossy().contains("shims"))
+        .or_else(|| {
+            ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
+                .map(std::path::PathBuf::from)
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+    else {
+        eprintln!("skipping: no gh binary");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("gh-config");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("config.yml"),
+        "aliases:\n    dash: '!echo ALIAS-RAN'\n",
+    )
+    .unwrap();
+    let run = |gh_args: &[&str]| {
+        let repo = temp_repo("navikt/cplt");
+        let out = cplt_cmd()
+            .args(["gh-gate", "--real-gh"])
+            .arg(&gh)
+            .arg("--real-git")
+            .arg(binary_in_path("git"))
+            .args([
+                "--repo-scope",
+                "navikt/cplt",
+                "--allow-extension",
+                "dash",
+                "--",
+            ])
+            .args(gh_args)
+            .env("HOME", tmp.path())
+            .env("GH_CONFIG_DIR", &cfg)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env("XDG_STATE_HOME", tmp.path())
+            .env("XDG_CACHE_HOME", tmp.path())
+            .env("GH_TOKEN", "dummy")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+            out.status.success(),
+        )
+    };
+    let (out, ok) = run(&["dash"]);
+    assert!(
+        !ok && !out.contains("ALIAS-RAN"),
+        "alias must not run: {out}"
+    );
+    assert!(out.contains("not found"), "{out}");
+    for args in [&["--help", "dash"][..], &["-h", "x", "dash"]] {
+        let (out, ok) = run(args);
+        assert!(!ok && !out.contains("RAN"), "{args:?} must refuse: {out}");
+    }
+
+    let ext = data.join("gh/extensions/gh-dash");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::write(
+        ext.join("gh-dash"),
+        "#!/bin/sh\necho EXT-RAN repo=$GH_REPO\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(ext.join("gh-dash"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (out, ok) = run(&["dash"]);
+    assert!(
+        ok && out.contains("EXT-RAN") && !out.contains("ALIAS-RAN"),
+        "{out}"
+    );
+    // `-R` before the name is carried over as the GH_REPO pin.
+    let (out, ok) = run(&["-R", "o/r", "dash"]);
+    assert!(ok && out.contains("EXT-RAN repo=o/r"), "{out}");
+    let (out, ok) = run(&["-Rfoo", "dash"]);
+    assert!(ok && out.contains("EXT-RAN repo=foo"), "{out}");
+    let (out, ok) = run(&["--hostname", "x", "dash"]);
+    assert!(!ok && !out.contains("RAN"), "{out}");
+}
+
+/// #1099: only extensions named in `gh_guard.allow_extensions` run, by exact
+/// name; `stack` is an extension in gh 2.105, not a built-in.
+#[test]
+fn gh_gate_runs_only_listed_extensions() {
+    for opts in [&["--unknown-command=allow"][..], &[]] {
+        let listed = [opts, &["--allow-extension", "dash"]].concat();
+        let (_, stderr, ok) = gh_gate_with_opts(&["dash"], &listed);
+        assert!(ok, "listed extension must run: {stderr}");
+        for args in [&["dashboard"][..], &["stack", "list"], &["co", "1"]] {
+            let (_, stderr, ok) = gh_gate_with_opts(args, &listed);
+            assert_refused(&stderr, ok, "gh_guard.allow_extensions");
+        }
+    }
+}
+
 #[test]
 fn gh_gate_blocks_repo_edit() {
     let (_, stderr, ok) = gh_gate(&["repo", "edit", "--visibility", "private"]);
@@ -420,13 +545,14 @@ fn gh_gate_auth_token_allowed_when_disabled() {
 
 #[test]
 fn gh_gate_blocks_unknown_command() {
-    let (_, stderr, ok) = gh_gate(&["totally-new-command", "arg1"]);
+    let (_, stderr, ok) = gh_gate(&["pr", "totally-new-command", "arg1"]);
     assert_refused(&stderr, ok, "not recognized by the policy table");
 }
 
 #[test]
 fn gh_gate_allows_unknown_when_policy_allows() {
-    let (_, _, ok) = gh_gate_with_opts(&["totally-new-command"], &["--unknown-command=allow"]);
+    let (_, _, ok) =
+        gh_gate_with_opts(&["pr", "totally-new-command"], &["--unknown-command=allow"]);
     assert!(ok, "unknown commands should pass when policy is 'allow'");
 }
 
@@ -1157,16 +1283,6 @@ fn gh_gate_allows_explicit_api_repo_from_unverifiable_cwd() {
 }
 
 #[test]
-fn gh_gate_allows_relative_api_endpoint() {
-    // Relative paths (no leading /repos/) are resolved by gh to current repo
-    let (_, _, ok) = gh_gate(&["api", "pulls/67/comments"]);
-    assert!(
-        ok,
-        "relative API paths should be allowed (resolved to current repo)"
-    );
-}
-
-#[test]
 fn gh_gate_allows_global_command_from_unverifiable_cwd() {
     let temp = tempfile::tempdir().unwrap();
     let output = cplt_cmd()
@@ -1273,6 +1389,20 @@ fn gh_gate_allow_api_write_permits_post_in_scope() {
     assert!(
         ok,
         "gh api POST to current repo's PR comment replies should be allowed with allow_api_write: {stderr}"
+    );
+}
+
+#[test]
+fn gh_gate_blocks_method_override_header_with_underscores() {
+    let (_, stderr, ok) = gh_gate(&[
+        "api",
+        "repos/navikt/cplt/issues/1",
+        "-H",
+        "X_HTTP_Method_Override: DELETE",
+    ]);
+    assert!(
+        !ok,
+        "an underscore override header must be refused.\nstderr: {stderr}"
     );
 }
 
@@ -1704,6 +1834,36 @@ fn gh_gate_refuses_resolve_thread_in_other_repo() {
 }
 
 #[test]
+fn gh_gate_pins_graphql_lookup_and_mutation_to_github_com() {
+    // The stand-in answers the lookup and accepts the mutation only when both
+    // carry `--hostname github.com`, so an unpinned call fails the test.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-gh.sh");
+    let body = r#"{"data":{"node":{"__typename":"PullRequestReviewThread","repository":{"url":"https://github.com/navikt/cplt"}}}}"#;
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'--hostname github.com'*) ;; *) exit 1 ;; esac\n\
+             case \"$*\" in *'node(id: $id)'*) printf '%s' '{body}' ;; esac\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (stderr, ok) = gh_gate_with_fake_gh(
+        &script,
+        &["api", "graphql", "-f", RESOLVE, "-f", "id=PRRT_1"],
+    );
+    assert!(
+        ok,
+        "pinned lookup and mutation must succeed.\nstderr: {stderr}"
+    );
+}
+
+#[test]
 fn gh_gate_refuses_resolve_thread_it_cannot_verify() {
     // /usr/bin/true answers the lookup with nothing: unverifiable, refused.
     let (stderr, ok) = gh_gate_with_fake_gh(
@@ -2073,18 +2233,6 @@ fn git_gate_allows_exactly_spelled_push_options() {
         &["push", "--set-upstream", "origin", "feature/my-work"][..],
         &["push", "--no-verify", "origin", "feature/my-work"][..],
         &["push", "--atomic", "--signed", "origin", "feature/my-work"][..],
-        &[
-            "push",
-            "--exec=/usr/bin/git-receive-pack",
-            "origin",
-            "feature/my-work",
-        ][..],
-        &[
-            "push",
-            "--receive-pack=/usr/bin/git-receive-pack",
-            "origin",
-            "feature/my-work",
-        ][..],
         &["push", "origin", "--", "feature/my-work"][..],
     ] {
         let (_, stderr, ok) = git_gate_protect_default(args);
@@ -2801,6 +2949,42 @@ fn git_gate_refuses_a_push_redirected_by_git_dir_in_the_environment() {
 }
 
 #[test]
+fn git_gate_refuses_a_push_when_a_transport_env_var_changed_since_launch() {
+    let launch = temp_repo_live("navikt/cplt", "main", &["feature/x"]);
+    let plain = launch_facts(launch.path());
+    let push = ["push", "origin", "feature/x"];
+    let x = std::path::Path::new("/x/ssh");
+    let y = std::path::Path::new("/y/ssh");
+    for name in [
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_SSH_VARIANT",
+        "GIT_PROXY_COMMAND",
+        "GIT_EXEC_PATH",
+    ] {
+        // Set at launch: the same value pushes, another value is refused.
+        let mut facts: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        facts["transport_env"] = serde_json::json!({ name: "/x/ssh" });
+        let facts = facts.to_string();
+        let (_, stderr, ok) =
+            git_gate_protect_default_with_env(launch.path(), &facts, &[(name, x)], &push);
+        assert!(ok, "{name} unchanged must push.\n{stderr}");
+        let (_, stderr, ok) =
+            git_gate_protect_default_with_env(launch.path(), &facts, &[(name, y)], &push);
+        assert_refused(&stderr, ok, name);
+        let (_, stderr, ok) = git_gate_protect_default_with_env(launch.path(), &facts, &[], &push);
+        assert_refused(&stderr, ok, name);
+        // Unset at launch: setting it refuses the push, nothing else.
+        let (_, stderr, ok) =
+            git_gate_protect_default_with_env(launch.path(), &plain, &[(name, x)], &push);
+        assert_refused(&stderr, ok, name);
+        let (_, stderr, ok) =
+            git_gate_protect_default_with_env(launch.path(), &plain, &[(name, x)], &["status"]);
+        assert!(ok, "{name} must not refuse a non-push.\n{stderr}");
+    }
+}
+
+#[test]
 fn git_gate_allows_a_push_from_a_worktree_of_the_launch_repository() {
     // A linked worktree has its own git dir (`.git/worktrees/<name>`) but shares
     // the launch repository's COMMON dir — which is why the check compares
@@ -2833,6 +3017,807 @@ fn git_gate_allows_a_push_from_a_worktree_of_the_launch_repository() {
     assert!(
         !stderr.contains("does not run in the repository this session was launched in"),
         "a worktree of the launch repository is the launch repository.\nstderr: {stderr}"
+    );
+}
+
+// ============================================================
+// Push destination resolution, against a real bare remote
+// ============================================================
+//
+// These run the real git for the push itself, so an allowed push lands in the
+// bare origin. Each test asserts the refusal AND that the protected ref did
+// not move.
+
+/// A work repo with a pushed `main`, `origin` a local bare repo whose default
+/// branch is `default`, checked out on a new branch `feat` one commit ahead.
+fn pushed_repo(default: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (tmp, work, origin) = common::bare_origin_repo(&std::env::temp_dir());
+    for args in [
+        &["branch", "-M", default][..],
+        &["push", "-q", "origin", default],
+        &["remote", "set-head", "origin", default],
+        &["checkout", "-q", "-b", "feat"],
+        &["commit", "-q", "--allow-empty", "-m", "feat"],
+    ] {
+        assert!(git_ok(&work, args), "git {args:?}");
+    }
+    (tmp, work, origin)
+}
+
+fn remote_ref(origin: &std::path::Path, name: &str) -> Option<String> {
+    let out = common::git_cmd(origin)
+        .args(["rev-parse", "--verify", "-q", name])
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `git-gate` with the real git and the given push policy, in `dir`.
+fn real_push_gate(
+    dir: &std::path::Path,
+    facts: &str,
+    policy: [bool; 3],
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> (String, bool) {
+    let [prevent_push, prevent_force_push, protect] = policy;
+    let mut cmd = cplt_cmd();
+    cmd.arg("git-gate")
+        .arg("--real-git")
+        .arg(binary_in_path("git"))
+        .arg(format!("--repo-facts={facts}"))
+        .arg("--mode=block")
+        .arg(format!("--prevent-push={prevent_push}"))
+        .arg(format!("--prevent-force-push={prevent_force_push}"))
+        .arg(format!("--protect-default-branch-only={protect}"))
+        .arg("--")
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(envs.iter().copied())
+        .current_dir(dir);
+    let out = cmd.output().expect("cplt git-gate should run");
+    (
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.success(),
+    )
+}
+
+const PROTECT: [bool; 3] = [true, true, true];
+const FORCE_ONLY: [bool; 3] = [false, true, false];
+
+/// A fake `ssh` in `dir` that touches `marker` and completes the push into
+/// `origin`, so a run is visible.
+fn fake_ssh(dir: &std::path::Path, marker: &std::path::Path, origin: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let ssh = dir.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexec git-receive-pack '{}'\n",
+            marker.display(),
+            origin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// An approved ssh push runs the ssh recorded at launch, not one the agent
+/// put first on PATH; with none recorded it is refused.
+#[test]
+fn real_push_runs_the_launch_ssh_not_one_planted_on_path() {
+    let (t, work, origin) = pushed_repo("main");
+    assert!(git_ok(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://cplt-test.invalid/x.git"
+        ]
+    ));
+    let planted_marker = t.path().join("planted-ran");
+    let trusted_marker = t.path().join("trusted-ran");
+    fake_ssh(&t.path().join("planted"), &planted_marker, &origin);
+    fake_ssh(&t.path().join("trusted"), &trusted_marker, &origin);
+    let path = format!(
+        "{}:{}",
+        t.path().join("planted").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let plain = launch_facts(&work);
+    let push = ["push", "-q", "origin", "feat"];
+
+    let (stderr, ok) = real_push_gate(&work, &plain, PROTECT, &[("PATH", path.as_str())], &push);
+    assert_refused(&stderr, ok, "No trusted ssh");
+    assert!(!planted_marker.exists());
+
+    let mut facts: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    facts["trusted_ssh"] = serde_json::json!(t.path().join("trusted/ssh"));
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts.to_string(),
+        PROTECT,
+        &[("PATH", path.as_str())],
+        &push,
+    );
+    assert!(ok, "{stderr}");
+    assert!(!planted_marker.exists(), "the planted ssh ran");
+    assert!(trusted_marker.exists(), "the launch ssh did not run");
+    assert!(remote_ref(&origin, "refs/heads/feat").is_some());
+
+    // A nested push (a pre-push hook's) inherits the pin and is not refused.
+    let pin = format!("'{}'", t.path().join("trusted/ssh").display());
+    assert!(git_ok(
+        &work,
+        &["commit", "-q", "--allow-empty", "-m", "more"]
+    ));
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts.to_string(),
+        PROTECT,
+        &[("PATH", path.as_str()), ("GIT_SSH_COMMAND", pin.as_str())],
+        &push,
+    );
+    assert!(ok, "{stderr}");
+    // Any other value still is.
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts.to_string(),
+        PROTECT,
+        &[("GIT_SSH_COMMAND", "'/other/ssh'")],
+        &push,
+    );
+    assert_refused(&stderr, ok, "GIT_SSH_COMMAND");
+}
+
+#[test]
+fn git_gate_refuses_exec_path_flag_under_push_prevention() {
+    let (_, stderr, ok) = git_gate(&["--exec-path=/x", "push", "origin", "f"], true, true);
+    assert_refused(&stderr, ok, "--exec-path");
+    let (_, stderr, ok) = git_gate(&["--exec-path"], true, true);
+    assert!(ok, "bare --exec-path only prints.\n{stderr}");
+}
+
+#[test]
+fn real_push_feature_branch_still_allowed() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        PROTECT,
+        &[],
+        &["push", "-q", "origin", "feat"],
+    );
+    assert!(ok, "{stderr}");
+    assert!(remote_ref(&origin, "refs/heads/feat").is_some());
+}
+
+#[test]
+fn real_push_upstream_mode_cannot_reach_default_branch() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    assert!(git_ok(
+        &work,
+        &["branch", "-q", "--set-upstream-to=origin/main"]
+    ));
+    assert!(git_ok(&work, &["config", "push.default", "upstream"]));
+    let before = remote_ref(&origin, "main");
+    let (stderr, ok) = real_push_gate(&work, &facts, PROTECT, &[], &["push", "origin", "feat"]);
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&origin, "main"), before);
+}
+
+#[test]
+fn real_push_remote_push_mapping_cannot_reach_default_branch() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    assert!(git_ok(
+        &work,
+        &[
+            "config",
+            "remote.origin.push",
+            "refs/heads/feat:refs/heads/main"
+        ]
+    ));
+    let before = remote_ref(&origin, "main");
+    let (stderr, ok) = real_push_gate(&work, &facts, PROTECT, &[], &["push", "origin", "feat"]);
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&origin, "main"), before);
+}
+
+#[test]
+fn real_push_heads_prefixed_destination_is_resolved() {
+    let (_t, work, origin) = pushed_repo("release/2026");
+    let facts = launch_facts(&work);
+    let before = remote_ref(&origin, "refs/heads/release/2026");
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        PROTECT,
+        &[],
+        &["push", "origin", "feat:heads/release/2026"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&origin, "refs/heads/release/2026"), before);
+}
+
+#[test]
+fn real_push_tag_destination_is_not_a_feature_branch() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        PROTECT,
+        &[],
+        &["push", "origin", "feat:refs/tags/v1"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&origin, "refs/tags/v1"), None);
+}
+
+#[test]
+fn real_push_git_dir_redirect_is_not_the_launch_repository() {
+    // `-C <launch repo>` with GIT_DIR naming another clone, whose default
+    // branch the launch facts know nothing about.
+    let (_t, work, _origin) = pushed_repo("main");
+    let (_t2, other, other_origin) = pushed_repo("trunk");
+    assert!(git_ok(&other, &["checkout", "-q", "trunk"]));
+    assert!(git_ok(
+        &other,
+        &["commit", "-q", "--allow-empty", "-m", "x"]
+    ));
+    let facts = launch_facts(&work);
+    let before = remote_ref(&other_origin, "trunk");
+    let git_dir = other.join(".git");
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        PROTECT,
+        &[("GIT_DIR", git_dir.to_str().unwrap())],
+        &["-C", work.to_str().unwrap(), "push", "origin", "trunk"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&other_origin, "trunk"), before);
+}
+
+#[test]
+fn real_push_feature_branch_deletion_allowed() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    for (policy, args) in [
+        (PROTECT, &["push", "-q", "origin", ":victim"][..]),
+        (PROTECT, &["push", "-q", "origin", "--delete", "victim"]),
+        (FORCE_ONLY, &["push", "-q", "origin", ":victim"]),
+        (FORCE_ONLY, &["push", "-q", "-d", "origin", "victim"]),
+    ] {
+        assert!(git_ok(&work, &["push", "-q", "origin", "feat:victim"]));
+        let (stderr, ok) = real_push_gate(&work, &facts, policy, &[], args);
+        assert!(ok, "{args:?}: {stderr}");
+        assert_eq!(remote_ref(&origin, "refs/heads/victim"), None, "{args:?}");
+    }
+}
+
+#[test]
+fn real_push_bare_name_deletion_refused_when_it_names_a_tag() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    assert!(git_ok(&work, &["tag", "v0"]));
+    assert!(git_ok(&work, &["push", "-q", "origin", "v0", "feat:feat"]));
+    for policy in [PROTECT, FORCE_ONLY] {
+        let (stderr, ok) = real_push_gate(
+            &work,
+            &facts,
+            policy,
+            &[],
+            &["push", "origin", "--delete", "v0"],
+        );
+        assert_refused(&stderr, ok, ":refs/heads/<branch>");
+        assert!(remote_ref(&origin, "refs/tags/v0").is_some());
+    }
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[],
+        &["push", "-q", "origin", "--delete", "feat"],
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(remote_ref(&origin, "refs/heads/feat"), None);
+}
+
+#[test]
+fn real_push_bare_name_deletion_needs_branch_and_no_tag() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    // `both` is a branch AND a tag; `tag`/`notes/commits` are not branches.
+    assert!(git_ok(&work, &["tag", "v0"]));
+    assert!(git_ok(&work, &["tag", "both"]));
+    assert!(git_ok(&work, &["notes", "add", "-m", "n"]));
+    assert!(git_ok(
+        &work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "v0",
+            "both",
+            "feat:refs/heads/both",
+            "refs/notes/commits"
+        ]
+    ));
+    for args in [
+        &["push", "origin", "--delete", "tag", "v0"][..],
+        &["push", "origin", "--delete", "notes/commits"],
+        &["push", "origin", "--delete", "both"],
+        &["push", "origin", ":both"],
+    ] {
+        let (stderr, ok) = real_push_gate(&work, &facts, FORCE_ONLY, &[], args);
+        assert_refused(&stderr, ok, "not allowed");
+        for r in [
+            "refs/tags/v0",
+            "refs/tags/both",
+            "refs/heads/both",
+            "refs/notes/commits",
+        ] {
+            assert!(remote_ref(&origin, r).is_some(), "{args:?}: {r}");
+        }
+    }
+}
+
+#[test]
+fn real_push_deletion_probe_uses_the_push_url() {
+    let (_t, work, fetch) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    let push = fetch.with_file_name("push.git");
+    assert!(git_ok(
+        &work,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            fetch.to_str().unwrap(),
+            push.to_str().unwrap()
+        ]
+    ));
+    assert!(git_ok(
+        &work,
+        &["config", "remote.origin.pushurl", push.to_str().unwrap()]
+    ));
+    // Fetch URL has branch `x`, push URL has tag `x`: refused, tag stays.
+    assert!(git_ok(&fetch, &["branch", "x", "main"]));
+    assert!(git_ok(&push, &["tag", "x", "main"]));
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[],
+        &["push", "origin", "--delete", "x"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert!(remote_ref(&push, "refs/tags/x").is_some());
+    // Fetch URL has tag `y`, push URL has branch `y`: allowed, branch deleted.
+    assert!(git_ok(&fetch, &["tag", "y", "main"]));
+    assert!(git_ok(&push, &["branch", "y", "main"]));
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[],
+        &["push", "-q", "origin", "--delete", "y"],
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(remote_ref(&push, "refs/heads/y"), None);
+}
+
+/// A bare clone of `src` beside it, named `name`, with tag `t` on main.
+fn bare_with_tag(src: &std::path::Path, name: &str, tag: Option<&str>) -> std::path::PathBuf {
+    let dst = src.with_file_name(name);
+    assert!(git_ok(
+        src,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src.to_str().unwrap(),
+            dst.to_str().unwrap()
+        ]
+    ));
+    if let Some(t) = tag {
+        assert!(git_ok(&dst, &["tag", t, "main"]));
+    }
+    dst
+}
+
+#[test]
+fn real_push_deletion_probe_refuses_a_url_insteadof_would_move() {
+    // Push lands on `real` (tag x). A second insteadOf rule would move only
+    // ls-remote's view to `decoy` (branch x). Both config shapes.
+    for shape in ["pushinsteadof", "pushurl-alias"] {
+        let (_t, work, origin) = pushed_repo("main");
+        let facts = launch_facts(&work);
+        let real = bare_with_tag(&origin, "real.git", Some("x"));
+        let decoy = bare_with_tag(&origin, "decoy.git", None);
+        assert!(git_ok(&decoy, &["branch", "x", "main"]));
+        let cfg: Vec<(String, String)> = if shape == "pushinsteadof" {
+            vec![
+                (
+                    format!("url.{}.pushInsteadOf", real.display()),
+                    origin.display().to_string(),
+                ),
+                (
+                    format!("url.{}.insteadOf", decoy.display()),
+                    real.display().to_string(),
+                ),
+            ]
+        } else {
+            vec![
+                ("remote.origin.pushurl".into(), "alias:repo".into()),
+                (
+                    format!("url.{}.insteadOf", real.display()),
+                    "alias:repo".into(),
+                ),
+                (
+                    format!("url.{}.insteadOf", decoy.display()),
+                    real.display().to_string(),
+                ),
+            ]
+        };
+        for (k, v) in &cfg {
+            assert!(git_ok(&work, &["config", k, v]), "{k}");
+        }
+        let (stderr, ok) = real_push_gate(
+            &work,
+            &facts,
+            FORCE_ONLY,
+            &[],
+            &["push", "origin", "--delete", "x"],
+        );
+        assert_refused(&stderr, ok, "not allowed");
+        assert!(remote_ref(&real, "refs/tags/x").is_some(), "{shape}");
+    }
+}
+
+#[test]
+fn real_push_deletion_probe_requires_every_push_url() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    let a = bare_with_tag(&origin, "a.git", None);
+    let b = bare_with_tag(&origin, "b.git", Some("x"));
+    assert!(git_ok(&a, &["branch", "x", "main"]));
+    assert!(git_ok(&b, &["branch", "x", "main"]));
+    for url in [&a, &b] {
+        assert!(git_ok(
+            &work,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                url.to_str().unwrap()
+            ]
+        ));
+    }
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[],
+        &["push", "origin", "--delete", "x"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert!(remote_ref(&b, "refs/tags/x").is_some());
+}
+
+#[test]
+fn real_push_deletion_refused_under_a_namespace() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    assert!(git_ok(&work, &["push", "-q", "origin", "feat:victim"]));
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[],
+        &["--namespace=n", "push", "origin", ":refs/heads/victim"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[("GIT_NAMESPACE", "n")],
+        &["push", "origin", ":refs/heads/victim"],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert!(remote_ref(&origin, "refs/heads/victim").is_some());
+}
+
+#[test]
+fn real_push_deletion_refused_when_default_branch_unknown() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    assert!(git_ok(&work, &["push", "-q", "origin", "feat:victim"]));
+    let git_dir = work.join(".git");
+    for policy in [PROTECT, FORCE_ONLY] {
+        let (stderr, ok) = real_push_gate(
+            &work,
+            &facts,
+            policy,
+            &[],
+            &[
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "push",
+                "origin",
+                ":refs/heads/victim",
+            ],
+        );
+        assert_refused(&stderr, ok, "not allowed");
+        assert!(remote_ref(&origin, "refs/heads/victim").is_some());
+    }
+}
+
+#[test]
+fn real_push_default_branch_deletion_and_mirror_refused() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    let before = remote_ref(&origin, "refs/heads/main");
+    assert!(before.is_some());
+    for (policy, args) in [
+        (PROTECT, &["push", "origin", ":main"][..]),
+        (PROTECT, &["push", "origin", "--delete", "main"]),
+        (FORCE_ONLY, &["push", "origin", ":main"]),
+        (FORCE_ONLY, &["push", "origin", "--delete", "main"]),
+        (FORCE_ONLY, &["push", "origin", ":refs/heads/main"]),
+        (FORCE_ONLY, &["push", "--mirror", "origin"]),
+        (FORCE_ONLY, &["push", "--prune", "origin", "feat"]),
+    ] {
+        let (stderr, ok) = real_push_gate(&work, &facts, policy, &[], args);
+        assert_refused(&stderr, ok, "not allowed");
+        assert_eq!(remote_ref(&origin, "refs/heads/main"), before, "{args:?}");
+    }
+}
+
+#[test]
+fn real_push_configured_force_refspec_counts_as_force() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    assert!(git_ok(
+        &work,
+        &[
+            "config",
+            "remote.origin.push",
+            "+refs/heads/feat:refs/heads/main"
+        ]
+    ));
+    let before = remote_ref(&origin, "main");
+    let (stderr, ok) = real_push_gate(&work, &facts, FORCE_ONLY, &[], &["push", "origin"]);
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&origin, "main"), before);
+}
+
+#[test]
+fn real_send_pack_refused_under_force_push_prevention() {
+    let (_t, work, origin) = pushed_repo("main");
+    let facts = launch_facts(&work);
+    let before = remote_ref(&origin, "main");
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts,
+        FORCE_ONLY,
+        &[],
+        &[
+            "send-pack",
+            "--force",
+            origin.to_str().unwrap(),
+            "+feat:refs/heads/main",
+        ],
+    );
+    assert_refused(&stderr, ok, "not allowed");
+    assert_eq!(remote_ref(&origin, "main"), before);
+}
+
+// ============================================================
+// Pushes are judged by the repository git will write to (real git, local bare repos)
+// ============================================================
+
+/// A work repo whose `origin` is a local bare repo with `main` as its recorded
+/// default branch, plus a second bare repo `other`. Returns (tmp, work, origin, other).
+fn real_push_fixture() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (tmp, work, origin) = common::bare_origin_repo(&std::env::temp_dir());
+    let other = tmp.path().join("other.git");
+    assert!(git_ok(
+        tmp.path(),
+        &["init", "--bare", "-q", other.to_str().unwrap()]
+    ));
+    assert!(git_ok(&work, &["push", "-q", "origin", "main"]));
+    assert!(git_ok(&work, &["fetch", "-q", "origin"]));
+    assert!(git_ok(&work, &["remote", "set-head", "origin", "main"]));
+    (tmp, work, origin, other)
+}
+
+/// Run the gate with the real git in `work`, protect_default_branch_only on,
+/// facts captured before `plant` changes the repository.
+fn planted_push_gate(work: &std::path::Path, plant: &[&[&str]], args: &[&str]) -> (String, bool) {
+    planted_push_gate_with(&binary_in_path("git"), work, plant, args)
+}
+
+fn planted_push_gate_with(
+    git: &std::path::Path,
+    work: &std::path::Path,
+    plant: &[&[&str]],
+    args: &[&str],
+) -> (String, bool) {
+    let facts = serde_json::to_string(&cplt::gh_proxy::capture_repo_facts(git, work)).unwrap();
+    for cfg in plant {
+        assert!(git_ok(work, cfg), "plant {cfg:?}");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let output = cplt_cmd()
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("git-gate")
+        .arg("--real-git")
+        .arg(git)
+        .arg(format!("--repo-facts={facts}"))
+        .arg("--mode=block")
+        .arg("--prevent-push=true")
+        .arg("--prevent-force-push=true")
+        .arg("--protect-default-branch-only=true")
+        .arg("--")
+        .args(args)
+        .current_dir(work)
+        .output()
+        .expect("cplt git-gate should run");
+    (
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        output.status.success(),
+    )
+}
+
+/// A push URL already set when the session starts (say, by an earlier
+/// session) has no default-branch fact of its own: the recorded
+/// `refs/remotes/origin/HEAD` was learned from the fetch URL.
+#[test]
+fn real_push_refused_when_launch_push_url_names_another_repository() {
+    let (_tmp, work, _, other) = real_push_fixture();
+    assert!(git_ok(
+        &work,
+        &["config", "remote.origin.pushurl", other.to_str().unwrap()]
+    ));
+    let (stderr, ok) = planted_push_gate(&work, &[], FEAT_PUSH);
+    assert_refused(
+        &stderr,
+        ok,
+        "could not be determined for the URL it pushes to",
+    );
+    assert!(stderr.contains("set-head origin --auto"), "{stderr}");
+    assert!(!has_branch(&other, "feat"), "ref did not move");
+}
+
+/// A system-level insteadOf is invisible inside the session
+/// (GIT_CONFIG_NOSYSTEM=1), so the launch record must not see it either, or
+/// every push in that layout is refused as "moved".
+#[test]
+fn real_push_works_with_system_level_insteadof() {
+    let (tmp, work, origin, other) = real_push_fixture();
+    let sys = tmp.path().join("system-gitconfig");
+    std::fs::write(
+        &sys,
+        format!(
+            "[url \"{}\"]\n\tpushInsteadOf = {}\n",
+            other.display(),
+            origin.display()
+        ),
+    )
+    .unwrap();
+    let git = tmp.path().join("git-with-system-config.sh");
+    std::fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\nGIT_CONFIG_SYSTEM='{}' exec '{}' \"$@\"\n",
+            sys.display(),
+            binary_in_path("git").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (stderr, ok) = planted_push_gate_with(&git, &work, &[], FEAT_PUSH);
+    assert!(ok, "push must work.\nstderr: {stderr}");
+    assert!(has_branch(&origin, "feat"));
+    assert!(!has_branch(&other, "feat"));
+}
+
+fn has_branch(bare: &std::path::Path, branch: &str) -> bool {
+    git_ok(
+        bare,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+}
+
+const FEAT_PUSH: &[&str] = &["push", "-q", "origin", "HEAD:refs/heads/feat"];
+
+#[test]
+fn real_feature_push_lands_on_origin() {
+    let (_tmp, work, origin, _) = real_push_fixture();
+    let (stderr, ok) = planted_push_gate(&work, &[], FEAT_PUSH);
+    assert!(ok, "an ordinary feature push must work.\nstderr: {stderr}");
+    assert!(has_branch(&origin, "feat"));
+}
+
+#[test]
+fn real_push_refused_when_push_url_moved_after_launch() {
+    for how in ["pushurl", "pushinsteadof", "insteadof"] {
+        let (_tmp, work, origin, other) = real_push_fixture();
+        let (o, x) = (origin.to_str().unwrap(), other.to_str().unwrap());
+        let key = format!("url.{x}.{how}");
+        let plant: [&str; 3] = match how {
+            "pushurl" => ["config", "remote.origin.pushurl", x],
+            _ => ["config", &key, o],
+        };
+        let (stderr, ok) = planted_push_gate(&work, &[&plant], FEAT_PUSH);
+        assert_refused(&stderr, ok, "no longer pushes");
+        assert!(
+            !stderr.contains("set-head"),
+            "{how}: no set-head hint\n{stderr}"
+        );
+        assert!(!has_branch(&other, "feat"), "{how}: ref did not move");
+    }
+}
+
+#[test]
+fn real_push_refused_with_receive_pack_override() {
+    let (_tmp, work, _, other) = real_push_fixture();
+    let rp = format!("--receive-pack=git-receive-pack {} #", other.display());
+    let (stderr, ok) = planted_push_gate(
+        &work,
+        &[],
+        &["push", "-q", &rp, "origin", "HEAD:refs/heads/feat"],
+    );
+    assert_refused(&stderr, ok, "'git push --receive-pack' is not allowed");
+    assert!(!has_branch(&other, "feat"), "ref did not move");
+
+    let cfg = format!("git-receive-pack {} #", other.display());
+    let (stderr, ok) = planted_push_gate(
+        &work,
+        &[&["config", "remote.origin.receivepack", &cfg]],
+        FEAT_PUSH,
+    );
+    assert_refused(&stderr, ok, "remote.origin.receivepack");
+    assert!(!has_branch(&other, "feat"), "ref did not move");
+}
+
+#[test]
+fn real_push_refused_when_push_url_has_surrounding_whitespace() {
+    let (tmp, work, _, _) = real_push_fixture();
+    // A separate repository whose path differs from origin's only by a space.
+    let spaced = format!("{} ", tmp.path().join("origin.git").display());
+    assert!(git_ok(tmp.path(), &["init", "--bare", "-q", &spaced]));
+    // Captured at launch with the spaced URL already set: the launch-time
+    // comparison alone does not catch this one.
+    assert!(git_ok(&work, &["config", "remote.origin.pushurl", &spaced]));
+    let (stderr, ok) = planted_push_gate(&work, &[], FEAT_PUSH);
+    assert_refused(&stderr, ok, "remote.origin.pushurl");
+    assert!(
+        !has_branch(std::path::Path::new(&spaced), "feat"),
+        "ref did not move"
     );
 }
 
@@ -4424,4 +5409,252 @@ fn gh_gate_pins_auth_hostname_when_token_rides_along() {
         "auth status -h github.com|set"
     );
     assert_eq!(run(&["auth", "status"], false), "auth status|");
+}
+
+#[test]
+fn gh_gate_refuses_top_level_api_reads_from_an_in_scope_checkout() {
+    for ep in [
+        "repositories/123/hooks",
+        "organizations/9919/audit-log",
+        "enterprises/acme/audit-log",
+        "teams/1/members",
+        "gists",
+        "/issues",
+        "pulls/1/comments",
+    ] {
+        let (_, stderr, ok) = gh_gate(&["api", ep]);
+        assert_refused(&stderr, ok, "");
+    }
+    let (_, stderr, ok) = gh_gate(&["api", "pulls/1/comments"]);
+    assert_refused(&stderr, ok, "Use repos/navikt/cplt/pulls/1/comments.");
+    for args in [
+        &["api", "rate_limit"][..],
+        &["api", "repos/navikt/cplt/pulls"],
+    ] {
+        let (_, stderr, ok) = gh_gate(args);
+        assert!(ok, "{args:?} must stay allowed: {stderr}");
+    }
+}
+
+#[test]
+fn gh_gate_keeps_delete_under_a_method_override_header() {
+    let (_, stderr, ok) = gh_gate_with_opts(
+        &[
+            "api",
+            "-X",
+            "DELETE",
+            "-H",
+            "X-HTTP-Method: GET",
+            "repos/navikt/cplt/issues/comments/1",
+        ],
+        &["--allow-api-write"],
+    );
+    assert_refused(&stderr, ok, "DELETE");
+}
+
+#[test]
+fn gh_gate_pins_gh_config_dir_for_real_gh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fake_gh = temp.path().join("gh");
+    std::fs::write(
+        &fake_gh,
+        "#!/bin/sh\nprintf '%s\\n' \"${GH_CONFIG_DIR-}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pinned = temp.path().join("launch-gh");
+    std::fs::create_dir_all(&pinned).unwrap();
+    let repo = temp_repo("navikt/cplt");
+    let out = cplt_cmd()
+        .arg("gh-gate")
+        .arg("--real-gh")
+        .arg(&fake_gh)
+        .arg("--real-git")
+        .arg(binary_in_path("git"))
+        .arg("--repo-scope")
+        .arg("navikt/cplt")
+        .arg("--gh-config-dir")
+        .arg(&pinned)
+        .arg("--")
+        .args(["pr", "list"])
+        .env("GH_CONFIG_DIR", temp.path().join("agent-gh"))
+        .current_dir(repo.path())
+        .output()
+        .expect("cplt gh-gate should run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        pinned.to_str().unwrap()
+    );
+}
+
+/// With real gh: an allowed extension runs from the launch data dir, never
+/// from one the agent's `XDG_DATA_HOME` names. Skipped without gh in PATH.
+#[test]
+fn gh_gate_pins_gh_data_dir_for_real_gh_extensions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(gh) = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("gh"))
+            .find(|g| g.is_file())
+    }) else {
+        eprintln!("skipped: no gh in PATH");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    for who in ["agent", "launch"] {
+        let dir = temp.path().join(who).join("gh/extensions/gh-hello");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = dir.join("gh-hello");
+        std::fs::write(&ext, format!("#!/bin/sh\necho HELLO-{who}\n")).unwrap();
+        std::fs::set_permissions(&ext, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cfg = temp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("hosts.yml"),
+        "github.com:\n  user: x\n  oauth_token: x\n",
+    )
+    .unwrap();
+    let out = cplt_cmd()
+        .arg("gh-gate")
+        .arg("--real-gh")
+        .arg(&gh)
+        .args(["--allow-extension", "hello", "--gh-config-dir"])
+        .arg(&cfg)
+        .arg("--gh-xdg-data-home")
+        .arg(temp.path().join("launch"))
+        .args(["--", "hello"])
+        .env("XDG_DATA_HOME", temp.path().join("agent"))
+        .current_dir(temp.path())
+        .output()
+        .expect("cplt gh-gate should run");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "HELLO-launch",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The gate's own lookups (`run_gh_lookup` for a gated merge,
+/// `verify_targets` for a review-thread mutation) read the pinned config too.
+#[test]
+fn gh_gate_pins_gh_config_dir_for_gate_lookups() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("log");
+    let fake_gh = temp.path().join("gh");
+    std::fs::write(
+        &fake_gh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{GH_CONFIG_DIR-}}\" >> '{}'\nexit 1\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pinned = temp.path().join("launch-gh");
+    std::fs::create_dir_all(&pinned).unwrap();
+    let repo = temp_repo("navikt/cplt");
+    let mutation = "query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}";
+    for (args, opts) in [
+        (&["pr", "merge", "1"][..], &["--allow-pr-merge"][..]),
+        (&["api", "graphql", "-f", mutation, "-f", "id=PRRT_x"], &[]),
+    ] {
+        let _ = std::fs::remove_file(&log);
+        let out = cplt_cmd()
+            .arg("gh-gate")
+            .arg("--real-gh")
+            .arg(&fake_gh)
+            .arg("--real-git")
+            .arg(binary_in_path("git"))
+            .arg("--repo-scope")
+            .arg("navikt/cplt")
+            .arg("--gh-config-dir")
+            .arg(&pinned)
+            .args(opts)
+            .arg("--")
+            .args(args)
+            .env("GH_CONFIG_DIR", temp.path().join("agent-gh"))
+            .current_dir(repo.path())
+            .output()
+            .expect("cplt gh-gate should run");
+        let seen = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !seen.is_empty() && seen.lines().all(|l| l == pinned.to_str().unwrap()),
+            "{args:?}: lookups saw {seen:?}; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// The gate's queries see every session `GIT_*`, as the push does. A ref
+/// store redirected through `GIT_REFERENCE_BACKEND` makes `HEAD` name the
+/// protected default branch for the push; the gate must resolve it the same.
+#[test]
+fn git_gate_refuses_a_push_whose_refs_are_redirected_by_the_environment() {
+    let launch = temp_repo_live("navikt/cplt", "feature", &["feature"]);
+    let facts = launch_facts(launch.path());
+    let other = launch.path().join("other-refs");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(git_ok(&other, &["init", "--quiet", "-b", "main"]));
+    assert!(git_ok(
+        &other,
+        &[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "x"
+        ],
+    ));
+    let backend = std::path::PathBuf::from(format!("files://{}", other.join(".git").display()));
+    // Older git ignores the variable: nothing is redirected to test then.
+    let probe = common::git_cmd(launch.path())
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .env("GIT_REFERENCE_BACKEND", &backend)
+        .output()
+        .unwrap();
+    if String::from_utf8_lossy(&probe.stdout).trim() != "main" {
+        eprintln!("SKIPPED: this git does not honour GIT_REFERENCE_BACKEND");
+        return;
+    }
+    let (_, stderr, ok) = git_gate_protect_default_with_env(
+        launch.path(),
+        &facts,
+        &[("GIT_REFERENCE_BACKEND", backend.as_path())],
+        &["push", "origin", "HEAD"],
+    );
+    assert!(
+        !ok,
+        "a redirected HEAD reached the default branch: {stderr}"
+    );
+}
+
+/// `GIT_DISCOVERY_ACROSS_FILESYSTEM` reaches the gate's queries too; a push of
+/// the default branch stays refused with it set.
+#[test]
+fn git_gate_refuses_a_default_branch_push_with_discovery_across_filesystems() {
+    let launch = temp_repo_live("navikt/cplt", "main", &[]);
+    let facts = launch_facts(launch.path());
+    let (_, stderr, ok) = git_gate_protect_default_with_env(
+        launch.path(),
+        &facts,
+        &[("GIT_DISCOVERY_ACROSS_FILESYSTEM", std::path::Path::new("1"))],
+        &["push", "origin", "HEAD"],
+    );
+    assert!(!ok, "{stderr}");
 }

@@ -18,8 +18,8 @@ in PATH. Check the selected path with `cplt doctor --verbose`, then launch
 ## Gradle, Maven and Yarn homes are read-only outside their caches
 
 Inside cplt, `~/.gradle` and `~/.m2` are read-only except for the
-directories a build fills: `caches/`, `wrapper/`, `native/`, `daemon/` and
-`.tmp/` under `~/.gradle`, and `repository/` and `wrapper/` under `~/.m2`.
+directories a build fills: `caches/`, `wrapper/`, `native/`, `daemon/`,
+`.tmp/`, `notifications/` and `workers/` under `~/.gradle`, and `repository/` and `wrapper/` under `~/.m2`.
 `~/.yarn` is read-only except `berry/`. Host builds run or obey the other
 files there (`init.d/`, `init.gradle`, `gradle.properties`, `settings.xml`,
 `toolchains.xml`, Yarn classic's global `bin/`), so a sandboxed session must
@@ -55,6 +55,22 @@ ignores the failed write of `_update-notifier-last-checked` in the root, so
 `npm install` and `npx` work as before. cplt creates `~/.npm`, `~/.gradle`,
 `~/.m2` and `~/.yarn` and their writable subdirectories before launch, since
 the sandbox cannot.
+
+## Subscriptions and self-update ignore `~/.curlrc` (behaviour change)
+
+cplt fetches blocklist subscriptions and self-updates with `/usr/bin/curl`.
+It now runs curl with `-q` and without `CURL_HOME`, so `~/.curlrc` is no
+longer read for these requests. A proxy or CA bundle set only in that file
+stops applying to them.
+
+Set them in the environment that starts cplt instead. curl reads
+`HTTPS_PROXY` (or `https_proxy`) and `NO_PROXY` for the proxy, and
+`CURL_CA_BUNDLE` or `SSL_CERT_FILE` for the CA bundle:
+
+```sh
+export HTTPS_PROXY=http://proxy.example:8080
+export CURL_CA_BUNDLE=/path/to/ca-bundle.pem
+```
 
 ## uv's data directory is read-only (behaviour change)
 
@@ -1114,6 +1130,18 @@ So neither port rules nor proxy-forced mode stop SSH to `ssh.github.com:443`. Wh
 
 **To allow it deliberately,** grant the key file as above. Port 22 is not needed if you point the remote at `ssh://git@ssh.github.com:443/org/repo.git`. Under proxy-forced mode you also need a `ProxyCommand` that tunnels through cplt's proxy.
 
+## Linux: nested user and mount namespaces are blocked
+
+Inside a Linux session, a process cannot create a new user or mount namespace. cplt's seccomp filter refuses `unshare` and `setns`, and refuses `clone` with `CLONE_NEWUSER` or `CLONE_NEWNS`. `clone3` returns `ENOSYS`, so glibc, musl, Go and Rust fall back to `clone`, the same way they do on kernels older than 5.3 and under Docker's default seccomp profile. With Bubblewrap 0.8 or newer, cplt also passes `--disable-userns`.
+
+What this breaks, inside the session only:
+
+- Chromium's own sandbox. Run it with `--no-sandbox` (see [Cache exec](#cache-exec-playwright-pnpm-dlx-etc)).
+- `unshare`, `bwrap`, `firejail` and other tools that build their own sandbox. Copilot CLI's and DSH's inner sandboxes are already switched off for this reason.
+- Rootless Podman and Buildah. Run containers outside cplt, or use `sandbox.allow_docker` (see [Docker and Testcontainers](#docker-and-testcontainers)).
+
+All of these already failed on `unshare` before this change. A namespace created mid-session would not see the mounts cplt adds later, so cplt refuses it rather than leave a gap.
+
 ## D-Bus and systemd (Linux) — the session manager is reachable
 
 `XDG_RUNTIME_DIR` is on the environment allowlist, and Landlock cannot restrict `connect()` to a pathname unix socket before ABI v9 (kernel 7.1), so below that ABI `$XDG_RUNTIME_DIR/bus` is reachable from inside the sandbox unless bubblewrap masks it. Private Secret Service reads were demonstrated on ABI 4 as [described above](#linux-keyring-access-depends-on-the-backend-and-agent-version); the session-manager escape remains a code-reading conclusion. `systemd-run --user <cmd>` hands the command to the user's systemd instance, which starts it as a new unit **outside** Landlock, seccomp and the bubblewrap namespaces. The same applies to any other D-Bus service on the session bus that can start a process.
@@ -1166,8 +1194,8 @@ This lifts TCC restrictions for all child processes, while the cplt sandbox keep
    ```
    Then add to config:
    ```toml
-   [sandbox]
-   allow_read = ["~/Screenshots"]
+   [allow]
+   read = ["~/Screenshots"]
    ```
 
 ## Git workflow (commit & push)
@@ -1192,11 +1220,11 @@ Git commit works for every agent. Whether `git push` works over HTTPS depends on
    ```bash
    gh auth login   # one-time setup
    ```
-3. **Configure the git credential helper** (not needed for `github.com` with the gh guard on):
+3. **Configure the git credential helper** (not needed for the hosts in `gh_guard.hosts`, `github.com` by default, with the gh guard on):
    ```bash
    gh auth setup-git
    ```
-   `gh auth setup-git` writes the helper with an absolute path (for example `!/opt/homebrew/bin/gh auth git-credential`). With the gh guard on, cplt adds `!gh auth git-credential` as a last helper for `https://github.com` inside the sandbox, so git goes through the gh guard and gets the exec token ([how](gh-guard.md#how-gh-itself-authenticates)). Your own `github.com` helpers run first and win when they return a credential. Your git config is not changed. The same helper means the agent can get the token itself; see [the limit](../SECURITY.md#github-token-handling-per-agent).
+   `gh auth setup-git` writes the helper with an absolute path (for example `!/opt/homebrew/bin/gh auth git-credential`). With the gh guard on, cplt adds `!gh auth git-credential` as a last helper for each host in `gh_guard.hosts` (`https://github.com` by default) inside the sandbox, so git goes through the gh guard and gets the exec token ([how](gh-guard.md#how-gh-itself-authenticates)). Your own `github.com` helpers run first and win when they return a credential. Your git config is not changed. The same helper means the agent can get the token itself; see [the limit](../SECURITY.md#github-token-handling-per-agent).
 
 **Credentials per agent (macOS).** The helper only produces a token if `gh` can reach one from inside the sandbox:
 
@@ -1240,7 +1268,7 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 | `git fetch/pull/push` (SSH)        | ❌ No key on macOS | SSH agent socket and `~/.ssh` denied, so authentication fails; use HTTPS. The network path is open on 443 (`ssh.github.com:443`), see [SSH over port 443](#ssh-over-port-443). On Linux only `SSH_AUTH_SOCK` is withheld |
 | `git config` (local)               | ❌ Blocked on macOS | `.git/config` is write-protected on macOS, which prevents `url.*.insteadOf` hijacking. Applies to the project, to every named repository (`--repo-dir`), to every `allow.write` grant, and to any repository nested under one. Blocked on Linux too with `sandbox.allow_git_config_write = false` (new configs, needs Bubblewrap) |
 | `git config --global`              | ❌ Blocked   | Git config and `~/.gitignore_global` are read-only                 |
-| `git remote set-url`               | ❌ Blocked on macOS | Writes to `.git/config`; on Linux blocked only with `sandbox.allow_git_config_write = false` |
+| `git remote set-url`               | ❌ Blocked | Refused by the git guard under `protect_default_branch_only` (the default) on both platforms. `.git/config` is also write-protected on macOS, and on Linux with `sandbox.allow_git_config_write = false` |
 | `git submodule add`                | ❌ Blocked on macOS | `.gitmodules` is write-protected on macOS. Writable on Linux, same Landlock limit (supply chain vector) |
 | Creating git hooks                 | ❌ Blocked   | `.git/hooks/` is write-protected in the project, in every named repository (`--repo-dir`), in every `allow.write` grant, and in any repository nested under one, hooks run unsandboxed. On Linux this needs the Bubblewrap layer, and nested repositories are found by a bounded scan: three levels down, 20 000 directories in total, symlinks not followed. A repository deeper than that, past the cap, bare, or a nested worktree/submodule stays writable there. See [security.md](security.md) |
 | `git init` / `git clone`           | ❌ Blocked on macOS | Both write `.git/config` and `.git/hooks/`, which are protected anywhere under a writable root. Clone outside the sandbox, then point cplt at the result. They work on Linux, also with `sandbox.allow_git_config_write = false`: a bind covers only a `.git/config` that exists at launch, so a repository created in the session stays writable |
@@ -1248,6 +1276,8 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 | `git sparse-checkout init/set`     | ❌ Blocked on macOS | Writes `core.sparseCheckout` (and `config.worktree`) into the git config. On Linux blocked with `sandbox.allow_git_config_write = false` |
 | `gh pr checkout` (fork PR)         | ❌ Blocked on macOS | Adds a remote and branch tracking for the fork to `.git/config`. A PR from the same repository works. On Linux blocked with `sandbox.allow_git_config_write = false`. Check out fork PRs outside the sandbox |
 | `mv` / `rm -rf` of `.git`, `.github`, `.agents`, `.claude`, `.opencode`, `.pi` | ❌ Blocked   | A path deny only holds while the path still denotes what it protects. Moving one of these directories aside, writing `hooks/`, `plugins/` or `settings.json` under the new name and moving it back planted a file that runs on the host, unsandboxed, in a later session (GHSA-39xf-9j26-f82m). The directories themselves stay writable — only renaming and removing the directory is refused. macOS uses `file-write-unlink`; on Linux this needs the Bubblewrap layer, which makes each a mountpoint so `rename`/`rmdir` return `EBUSY` |
+| Writing a repository's `core.hooksPath` directory (husky's `.husky/_`, a committed `.githooks`), or `mv` of the directory above it | ❌ Blocked   | Git runs hooks from that directory instead of `.git/hooks`, so it is protected the same way, in nested repositories too. The hooks still run. Run `npx husky` (or `npm install` with a husky `prepare` script) outside cplt to regenerate them. A hooks directory tracked in git becomes read-only, so a `git checkout`, `pull` or `rebase` that changes files in it fails inside cplt: run those outside cplt. A launch refuses when the value has surrounding whitespace or control characters, when the repository config cannot be read in time, and on Linux when the path runs through a symlink inside the project |
+| macOS: empty `.opencode`, `.agents`, `.pi`, `.claude`, `.github` directories after the first launch | ⚠️ Changed | Created at launch where missing, in each writable root, so a tree cannot be renamed onto those names, and left in place. Git ignores empty directories. They are safe to delete while no cplt session runs in that directory |
 | `mv` / `rm -rf` of `~/Library/Caches/copilot`, `~/.cache/opencode` | ❌ Blocked   | Same shape, one tree over: both hold binaries the host executes later (`copilot/pkg`, `opencode/bin`), and both sit in a writable cache, so a rename would let an agent swap the contents out from under the write-deny that protects them (GHSA-8qmv-wxp3-526v, GHSA-7mcc-xg5v-hv8v). The caches stay fully writable — managed binaries still download, extract and update — only the directory name is pinned. macOS uses `file-write-unlink`; on Linux this needs the Bubblewrap layer, which makes each a mountpoint so `rename`/`rmdir` return `EBUSY` |
 | macOS: `mv` / `rm -rf` of a directory above a symlinked credential or git config target, e.g. `ssh/` and `git/` in a stow dotfiles repo (`~/.ssh -> ~/dotfiles/ssh/.ssh`) opened as the project | ❌ Blocked   | The credential and git config denies are emitted at the link target, and a deny there holds only while the directories above it keep their names: `mv ssh ssh2` would move the key out from under it. Every directory between the outermost writable tree and the target is pinned with `file-write-unlink`; it stays writable. The writable tree root is pinned too, see the next row |
 | macOS: `mv` / `rmdir` of a pinned writable root: the project, a `--repo-dir` or `allow.write` root, an agent config root, `~/Library/Caches`, `~/.cache`, `~/.m2`, `~/.gradle`, `~/.nuget`, `~/.konan`, and the target of any of these that is a symlink | ❌ Blocked   | The denies inside a writable root name paths under it, so moving the root aside and putting a symlink in its place would move every protected file out from under them. Each root is pinned with `file-write-unlink`; its contents stay writable. A grant that names a file (an `allow.write` file, `~/.claude.json`) is not pinned, so it can still be replaced by rename. `rm -rf <root>` empties the root and then exits 1 because the root itself cannot be removed. Run such moves outside the sandbox |
@@ -1416,7 +1446,7 @@ One more case worth knowing: a **Gradle daemon started outside cplt and then reu
 
 ## Gradle toolchain JDKs
 
-`~/.gradle` is a dependency store. The sandbox grants read, write, and `file-map-executable` there (for JNI libs) but **not** `process-exec`, so a rogue agent cannot drop a binary into the dependency cache and run it. Gradle's toolchain support auto-provisions JDKs into `~/.gradle/jdks`, inside that non-executable tree, so forking a toolchain `javac` or test JVM failed with `Operation not permitted` and no config key could grant exec.
+`~/.gradle` is a dependency store. The sandbox grants read and `file-map-executable` there (for JNI libs), and write only on its build subdirectories, but **not** `process-exec`, so a rogue agent cannot drop a binary into the dependency cache and run it. Gradle's toolchain support auto-provisions JDKs into `~/.gradle/jdks`, inside that non-executable tree, so forking a toolchain `javac` or test JVM failed with `Operation not permitted` and no config key could grant exec.
 
 cplt now carves `~/.gradle/jdks` back out as executable, and makes it **read-only** to keep the write-then-exec hole closed. Consequence: with `org.gradle.java.installations.auto-download=true`, a toolchain that is not already on disk fails at provisioning time with a write error instead of at exec time. Provision it once outside cplt, or use a JDK outside `~/.gradle`:
 
@@ -1459,7 +1489,7 @@ Or for a single run: `cplt --allow-jvm-attach`
 - Any test suite that gets `"Could not self-attach to current VM using external process"` errors
 - JMX monitoring tools that attach to running JVMs
 
-**How it works:** the JVM creates a socket at `/tmp/.java_pid<PID>`, a hardcoded path that `java.io.tmpdir` does not affect. A helper JVM process connects to that socket to load an instrumentation agent. The sandbox rule uses a regex that only allows sockets matching `.java_pid<PID>`, so on macOS every other Unix socket in `/tmp` (SSH agent, tmux, PostgreSQL) stays blocked. On Linux no unix socket is gated in the first place, so the flag grants nothing that was not already reachable, see [Linux limitations](../SECURITY.md#linux-specific-limitations).
+**How it works:** the JVM creates a socket at `/tmp/.java_pid<PID>`, a hardcoded path that `java.io.tmpdir` does not affect. A helper JVM process connects to that socket to load an instrumentation agent. The sandbox rule uses a regex that only allows sockets matching `.java_pid<PID>`, so on macOS every other Unix socket in `/tmp` (SSH agent, tmux, PostgreSQL) stays blocked. On Linux the flag does not change any unix socket rule. It grants execute on `/tmp` and read on `/proc` so the attach helper can inspect the target JVM, see [Linux limitations](../SECURITY.md#linux-specific-limitations).
 
 **Security note:** this opens a narrow IPC channel for `.java_pid*`-named sockets only. SSH agent access (`SSH_AUTH_SOCK`) is NOT exposed. On macOS it lives at `/private/tmp/com.apple.launchd.*/Listeners`, which does not match the pattern.
 
@@ -1508,7 +1538,7 @@ The proxy applies the same SSRF guard to the JVM that it has always applied to c
 ```
 Could not resolve com.example:internal-lib:1.0.
 > Could not get resource 'https://nexus.intern.example.com/repository/maven-public/...'
-  > Failed to CONNECT: 403 Forbidden — Private target blocked by cplt.
+  > Failed to CONNECT: 403 Forbidden — Resolved to a private IP, blocked by cplt.
 ```
 
 Two cases, and they do not have the same answer.
@@ -1516,10 +1546,12 @@ Two cases, and they do not have the same answer.
 **The repository has a DNS name** — add it to `proxy.allow_private_domains`. Suffix matching, so one entry covers subdomains:
 
 ```toml
-# ~/.config/cplt/config.toml, or .cplt.toml in the repo
+# ~/.config/cplt/config.toml
 [proxy]
 allow_private_domains = ["intern.example.com"]
 ```
+
+In a repository `.cplt.toml` the key goes under `[propose.proxy]` and needs `cplt trust accept`.
 
 Or for a single run: `cplt --allow-private-domain intern.example.com` (singular — there is no `--allow-private-domains` flag).
 
@@ -1567,7 +1599,9 @@ cplt config set allow.read "~/.config/pnpm/auth.ini"
 
 Or for a single run: `cplt --allow-read ~/.m2/settings.xml`
 
-If a Node or JVM build needs the usual three together, `sandbox.allow_build_credentials = true` grants `~/.npmrc`, `~/.gradle/gradle.properties` and `~/.m2/settings.xml` read-only in one opt-in. It is off by default and marked dangerous: **turning it on exposes every token in those files to the agent**, not only the one the project uses. It narrows nothing compared with the three `allow.read` lines. A link from one of them into a credential directory is refused, and a `--deny-path` on one keeps the key from granting it. On Linux the Maven and Gradle files stay readable and writable regardless, and a deny on them holds only under Bubblewrap. See [Build-host credentials](configuration.md#build-host-credentials-sandboxallow_build_credentials) ([#463](https://github.com/navikt/cplt/issues/463)).
+A `deny.paths` or `--deny-path` entry that covers the same file, or a directory holding it, wins over the `allow.read` on both platforms ([#1222](https://github.com/navikt/cplt/issues/1222)), and so does one covering a grant inside `~/.aws`, `~/.kube` or another credential directory. Before #1222, macOS let the allow win. If such a file stopped being readable after an upgrade, remove the overlapping deny entry; the launch warning names it.
+
+If a Node or JVM build needs the usual three together, `sandbox.allow_build_credentials = true` grants `~/.npmrc`, `~/.gradle/gradle.properties` and `~/.m2/settings.xml` read-only in one opt-in. It is off by default and marked dangerous: **turning it on exposes every token in those files to the agent**, not only the one the project uses. It narrows nothing compared with the three `allow.read` lines. A link from one of them into a credential directory is refused, and a `--deny-path` on one keeps the key from granting it. On Linux the Maven and Gradle files stay readable regardless (not writable, since `~/.m2` and `~/.gradle` are read-only roots), and a deny on them holds only under Bubblewrap. See [Build-host credentials](configuration.md#build-host-credentials-sandboxallow_build_credentials) ([#463](https://github.com/navikt/cplt/issues/463)).
 
 > **Note:** these are the *overridable* credential denials (`DENIED_HOME_SUBPATHS`). A second list — `~/.netrc`, `~/.pypirc`, `~/.gem/credentials` and `~/.vault-token` — is hard-denied and cannot be re-opened on either platform. macOS emits the generic `allow.read` grants before the literal deny rules, so the deny wins; Linux, where Landlock is grant-only and those files are withheld by omission, filters them back out of the ruleset. Naming one in `allow.read`, `allow.write` or `allow.socket` fails at startup with an error rather than being dropped quietly, so a grant that cannot take effect is never mistaken for one that did. One gap remains on Linux: a grant on a *parent* directory (`~/.gem`, or `$HOME` itself) still exposes the file, because Landlock cannot deny a subpath inside an allowed directory — the same limitation described below.
 
@@ -1606,9 +1640,9 @@ The audit reports `incomplete` instead of listing changes, and the one-time `cpl
 
 **A committed `.cplt.toml` still applies.** cplt reads it from the object store with `git cat-file`, which cannot reach a filter and is never refused. Permissions you have already approved keep working. It is the one-time accept that is blocked.
 
-**Why it works this way.** Git runs a content filter's program when it reads working-tree files, and cplt runs `git` in the parent process, *outside* the sandbox. `.git/config` is write-denied on macOS but stays writable to the agent on Linux (see [Git restrictions](#git-restrictions)), and on either platform the file may already carry a filter from before the session, so a repository could otherwise pick a program that cplt executes unsandboxed ([#210](https://github.com/navikt/cplt/issues/210)). Unlike the other executable config keys, filters are named by an arbitrary subsection, so no fixed `-c` override can neutralise them. That leaves two options. Run the filter, which is the escape. Or refuse, and say so. An `incomplete` audit is a loud "could not verify", not a clean session cplt never checked.
+**Why it works this way.** Git runs a content filter's program when it reads working-tree files, and cplt runs `git` in the parent process, *outside* the sandbox. `.git/config` is write-denied on macOS, and on Linux under Bubblewrap with `sandbox.allow_git_config_write = false`, but otherwise stays writable to the agent on Linux (see [Git restrictions](#git-restrictions)), and on either platform the file may already carry a filter from before the session, so a repository could otherwise pick a program that cplt executes unsandboxed ([#210](https://github.com/navikt/cplt/issues/210)). Unlike the other executable config keys, filters are named by an arbitrary subsection, so no fixed `-c` override can neutralise them. That leaves two options. Run the filter, which is the escape. Or refuse, and say so. An `incomplete` audit is a loud "could not verify", not a clean session cplt never checked.
 
-One consequence is worth knowing: on Linux, where `.git/config` is writable, an agent can deliberately force the audit to `incomplete` by writing a filter into it. That is inherent to failing closed.
+One consequence is worth knowing: on Linux without that setting (or without Bubblewrap), where `.git/config` is writable, an agent can deliberately force the audit to `incomplete` by writing a filter into it. That is inherent to failing closed.
 
 **Fix:** move the filter to your global config if it belongs there (`git config --global filter.lfs.clean …`), or accept the `incomplete` audit for that repository. If you need `cplt trust accept` to work, remove the repo-local filter for the one invocation.
 
@@ -1853,8 +1887,8 @@ Each agent's global config dir is mounted read/write, but the files in it that *
 | Antigravity | `~/.gemini/config/hooks.json`, `config/mcp_config.json`, `antigravity-cli/bin/` | ⚠️ Editing hooks or MCP server config from inside a session. Auth is unaffected |
 | goose | the whole of `~/.config/goose` is read-only, not just named files | ⚠️ `/mode` and theme changes, the first-run telemetry prompt, and persisted "always allow" tool permissions do not survive a sandboxed session. Run `goose configure` outside cplt. Ordinary sessions are unaffected — goose does not rewrite `config.yaml` while running. Auth is unaffected: secrets come from the keyring or `--pass-env` |
 | DeepSeek Harness | `$DSH_HOME/cordis.patch.yml` (the home-level overlay; `$DSH_HOME` is `~/.dsh` unless set) | ⚠️ The home-level overlay is write-denied because the Loader reads it at boot. `$DSH_HOME/profiles/` itself stays writable — DSH rewrites each profile's constant `cordis.yml` include-root on every boot — so a per-profile `cordis.patch.yml` and installed plugins remain a residual: do profile and `dsh plugin` edits outside cplt, and always launch `dsh` through cplt so any planted plugin still runs sandboxed. DSH's own per-command sandbox does not nest inside cplt's — macOS refuses nested `sandbox-exec` and cplt's seccomp filter denies the `unshare` bwrap needs — so select DSH's shipped `danger-full-access` permission preset and let cplt be the boundary; left on, tool calls fail with a sandbox runner error. Sessions, settings and cache under `$DSH_HOME` stay writable. A relocated `$DSH_HOME` is granted in place of `~/.dsh`; cplt refuses a value that resolves to a system root or your home directory, or that points at or around a credential directory such as `~/.ssh`. Auth: pass the key with `--pass-env DEEPSEEK_API_KEY`, or store it in `$DSH_HOME/.env`; a key saved through DSH's own models UI lands in `$DSH_HOME/.credentials.yaml`, inside the same writable root |
-| Copilot | `~/.copilot/settings.json`, `hooks/`, `mcp-config.json`, `lsp-config.json`, `extensions/`, `installed-plugins/`, `pkg/`, `skills/` | ⚠️ `/settings`, `/config`, `/mcp add`, `/lsp`, and editing or planting a file in a skill directory from inside a session. `agents/` and `instructions/` stay writable. Auth, the session store, saved permissions and logs are untouched — Copilot keeps those in other files. `installed-plugins/` may cost plugin self-update at session start; whether it does is unresolved, see SECURITY.md. **Hook and MCP scripts outside `~/.copilot` (macOS only, [#704](https://github.com/navikt/cplt/issues/704)).** cplt reads `~/.copilot/settings.json`, `hooks/*.json` and `mcp-config.json` (never a project's hook or MCP files, which the agent can write) and grants read + execute on the one file each hook command (`bash`, `command`, or `exec` + `args`) or MCP server `command` + `args` runs: the command itself, or the script an interpreter is given. All three are write-denied inside the sandbox, so the agent cannot add entries. A symlinked hook file or `hooks/` directory is not read. The other rules match the Claude Code grant: no other arguments, the granted file is write-protected, and credential paths and paths under `~/.copilot` are skipped. A script inside the project or another writable grant (for example `proj/mcp/server.js`) gets no extra grant: it runs under the normal project rules and stays editable. Linux is unchanged for now. |
-| OpenCode | — | Nothing denied. Its config dir — where skills live, including a relocated `OPENCODE_CONFIG_DIR` — is granted read-only, so it needs no deny entry. That also means `opencode plugin <module>`, `opencode mcp add` and `opencode agent create` (global) fail inside the sandbox; run them outside cplt. **`file://` plugins and local MCP commands outside the granted dirs (macOS only, [#703](https://github.com/navikt/cplt/issues/703)).** cplt reads the user config (`opencode.json`, `opencode.jsonc` or `config.json` in `~/.config/opencode`, comments allowed) and grants read + execute on each `file://` plugin and on the one file each `mcp.<name>.command` runs: the command itself, or the script an interpreter (`node`, `python3`, `bun`, ...) is given. Other arguments are not granted. The granted file is write-protected inside the sandbox. A project `opencode.json` and `OPENCODE_CONFIG` are not read. OpenCode v2 uses `OPENCODE_CONFIG_DIR` in place of the default dir, so cplt grants it read-only and reads its config the same way; cplt refuses to start when it points at or around a credential directory such as `~/.ssh`. Nothing is granted when the config dir, or a config file it links to, is in a writable tree. On v2, an `opencode.json` or `opencode.jsonc` in a parent of the launch directory is made readable when it is a regular file or a symlink to one (see [OpenCode v2](#opencode-v2-is-refused)). A directory plugin's entrypoint must resolve inside the plugin dir. Files in a credential directory, under the config dir or under OpenCode's data, state or cache dir are skipped. A plugin that imports sibling files needs `allow.read` on its directory. Linux is unchanged. |
+| Copilot | `~/.copilot/permissions-config.json` (unless `sandbox.allow_copilot_host_persistence`), `hooks/`, `mcp-config.json`, `lsp-config.json`, `extensions/`, `installed-plugins/`, `pkg/`, `skills/`, `.nav-pilot-state.json`, `nav-pilot-session/` | ⚠️ `/mcp add`, `/lsp`, and editing or planting a file in `hooks/`, `extensions/`, `installed-plugins/` or `skills/` from inside a session. Per [#1282](https://github.com/navikt/cplt/issues/1282), `~/.copilot/config.json`, `~/.copilot/settings*` and `~/.copilot/agents/` (plus `instructions/`) are writable by default and disclosed in the launch summary. Auth, the session store and logs are untouched — Copilot keeps those in other files. `installed-plugins/` may cost plugin self-update at session start; whether it does is unresolved, see SECURITY.md. **Hook and MCP scripts outside `~/.copilot` (macOS only, [#704](https://github.com/navikt/cplt/issues/704)).** cplt reads `~/.copilot/hooks/*.json` and `mcp-config.json` (not `settings.json`, which is agent-writable since #1282, and never a project's hook or MCP files, which the agent can write) and grants read + execute on the one file each hook command (`bash`, `command`, or `exec` + `args`) or MCP server `command` + `args` runs: the command itself, or the script an interpreter is given. A symlinked hook file or `hooks/` directory is not read. The other rules match the Claude Code grant: no other arguments, the granted file is write-protected, and credential paths and paths under `~/.copilot` are skipped. A script inside the project or another writable grant (for example `proj/mcp/server.js`) gets no extra grant: it runs under the normal project rules and stays editable. Linux is unchanged for now. |
+| OpenCode | Config dir read-only except `opencode.json`, `opencode.jsonc`, `cli.json` (if present), `auth.json`, and `agent/`/`agents/` | ⚠️ Hooks, plugins (`plugin/`, `plugins/`), commands/scripts (`command/`, `commands/`, `tool/`, `tools/`), skills and MCP server definitions under the config dir (including a relocated `OPENCODE_CONFIG_DIR`) stay read-only, so `opencode plugin <module>` and `opencode mcp add` still run outside cplt. Per [#1282](https://github.com/navikt/cplt/issues/1282), `opencode.json`, `opencode.jsonc`, `cli.json` (if present) and `agent/`/`agents/` are writable by default and disclosed in the launch summary. On v2, `cli.json` is a session copy saved back at exit without its code and policy keys (see [OpenCode v2](#opencode-v2-is-refused)). **`file://` plugins and local MCP commands outside the granted dirs (macOS only, [#703](https://github.com/navikt/cplt/issues/703)).** cplt reads the user config file the agent cannot write (`config.json` in `~/.config/opencode`, comments allowed; since #1282 entries in `opencode.json(c)` get no grant, so grant those with `allow.exec`) and grants read + execute on each `file://` plugin and on the one file each `mcp.<name>.command` runs: the command itself, or the script an interpreter (`node`, `python3`, `bun`, ...) is given. Other arguments are not granted. The granted file is write-protected inside the sandbox. A project `opencode.json` and `OPENCODE_CONFIG` are not read. OpenCode v2 uses `OPENCODE_CONFIG_DIR` in place of the default dir, so cplt grants it read-only (with no writable file or dir, since it may be nav-pilot's staged payload) and reads its config the same way; cplt refuses to start when it points at or around a credential directory such as `~/.ssh`. Nothing is granted when the config dir, or a config file it links to, is in a writable tree. On v2, an `opencode.json` or `opencode.jsonc` in a parent of the launch directory is made readable when it is a regular file or a symlink to one (see [OpenCode v2](#opencode-v2-is-refused)). A directory plugin's entrypoint must resolve inside the plugin dir. Files in a credential directory, under the config dir or under OpenCode's data, state or cache dir are skipped. A plugin that imports sibling files needs `allow.read` on its directory. Linux is unchanged. |
 
 **Pi Linux runtime-fallback exception.** The table's read-only root guarantee applies when bubblewrap is unavailable or disabled during preparation. If bubblewrap passes preparation but fails at launch, the existing fallback to plain Landlock retains directory-creation and removal rights without mountpoint protection. That permits replacing `bin/` with a writable sibling, planting code for a later unsandboxed Pi run. The additional lock names do not change Linux rights or cause this gap.
 
@@ -1872,7 +1906,7 @@ OpenCode v2 (the npm package `@opencode/cli`, which still installs a binary call
 - The session gets a private `XDG_STATE_HOME`, so OpenCode does not find a service you run on the host, and an `XDG_CONFIG_HOME` that links every entry of your own config dir, and of its `opencode/` dir (or of `OPENCODE_CONFIG_DIR`, when set), except `service.json`. `OPENCODE_CONFIG_DIR` then points at the session copy. In its place cplt writes one with a free loopback port and a random password. The OpenCode client starts the service on that port, inside the sandbox.
 - The sandbox may connect to that port only. The default service port, 49374, stays blocked, and both of your `service.json` files (in the config and state dirs) are unreadable and cannot be moved by renaming a dir above them, also through a symlinked `opencode/` dir.
 - When the session ends, cplt stops the service it started and removes these dirs. A service you started outside cplt is left alone. If cplt itself is killed with SIGKILL, its service keeps running, holding `opencode.db`, until the scratch dir is cleaned up: at the first cplt launch after 24 hours.
-- The links are made at launch. A new top-level entry in `~/.config` or `~/.config/opencode` is seen from the next session. Settings OpenCode writes through a rename, such as `cli.json`, land in the session's copy and are lost when it ends. The links also let the agent see the names of everything in `~/.config`, though not read what is behind them.
+- The links are made at launch. A new top-level entry in `~/.config` or `~/.config/opencode` is seen from the next session. OpenCode v2 saves `/settings` and UI toggles, such as Markdown "Rendered", to `cli.json` in `OPENCODE_CONFIG_DIR` by writing `cli.json.tmp` and renaming it. For the default config dir (`~/.config/opencode`, or `$XDG_CONFIG_HOME/opencode`), cplt copies your `cli.json` into the session copy at launch and, when the session changed it, writes it back at exit ([#1283](https://github.com/navikt/cplt/issues/1283)). cplt only writes it back when it is a regular file of at most 1 MiB that parses as JSON or JSONC. Changes the session made to `plugins`, `attention.sounds`, `session.permissions` or `experimental` are not written back: those keys keep their host value, and cplt warns. Set them outside cplt. A `cli.json` that is a symlink, and the `cli.json` of a relocated `OPENCODE_CONFIG_DIR` (nav-pilot sets one), are not copied: changes to them still last for the session only. Other files OpenCode writes through a rename still land in the session's copy and are lost when it ends. The links also let the agent see the names of everything in `~/.config`, though not read what is behind them.
 - OpenCode reads the names in `$HOME`, in every parent of the launch directory and in the `.claude`, `.agents` and `.opencode` dirs there (also where those are symlinks). The sandbox allows listing those dirs; their files stay denied.
 - OpenCode also reads `opencode.json` and `opencode.jsonc` in every parent of the launch directory and `AGENTS.md` in every parent up to `$HOME` (or up to the repository root outside `$HOME`), and stops the session ("Instruction initialization blocked by unavailable sources") when an `AGENTS.md` it finds cannot be read. cplt makes each of these files readable, by its exact path only, when it is a regular file. A symlink to a regular file also works (dotfile managers such as stow, chezmoi and home-manager), and both the link and the file it points at at launch are made readable. Repointing the link during the session exposes nothing new. cplt refuses to start when one is a hard link, a directory, a FIFO, a dangling link or a link to a file the sandbox denies, and names the file. A file you deny yourself (`deny.paths`, `.env`) stays unreadable; OpenCode then stops the session. This means the agent can read your `~/AGENTS.md` and any `AGENTS.md` in a parent directory. Instruction files are written for the agent, so it is the intended reader; keep nothing else in them.
 - cplt sets `OPENCODE_DISABLE_MODELS_FETCH=1` and `OPENCODE_DISABLE_AUTOUPDATE=1`.
@@ -2011,3 +2045,15 @@ part of that path below your home resolves somewhere else, for example a
 symlinked `~/Library/Caches`, cplt skips the cleanup and says so, rather than
 delete anything in the link's target. No action is needed; remove old
 directories there by hand if they take up space.
+
+## Linux: symlinks at protected paths (behaviour change)
+
+With bubblewrap, cplt mounts some paths read-only. A symbolic link at or above one of them now changes what happens at launch.
+
+| Setup | Now | What to do |
+| --- | --- | --- |
+| `.git/hooks` or `.github/hooks` is a link to a shared hooks directory | refuses to launch, names the link | Remove the link and run `git config core.hooksPath <dir>`, or replace the link with a copy |
+| Another protected repository path is a link (under `.git`, or `.cplt.toml`, `.mcp.json`, `.claude/settings.json` and the other entries listed in SECURITY.md, Linux limitation 10), in the project or a nested repository | refuses to launch, names the link | Replace the link with a copy |
+| A checkout made with `git-new-workdir` or `repo`, whose `.git` entries are links into another repository | refuses to launch | Use `git worktree add` instead, or launch with `--no-bubblewrap` (the read-only mounts are then off) |
+| An agent config file is a link (stow-style `~/.claude/settings.json`), or a tool dir such as mise's `shims` | launches, warns; the mount protects the link's target. Refused if the target is inside a writable grant, under `/tmp` or a system directory, or neither yours nor a read-only root-owned file. A link to nothing is skipped with a warning | Nothing required. Replace the link with a copy to make the link itself read-only too |
+| The whole agent config dir is a link (`~/.copilot` into a dotfiles repo) | launches as before | Nothing |
