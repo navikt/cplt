@@ -181,7 +181,7 @@ fn stored_gh_credential() -> Option<&'static crate::agent::SecretToken> {
                 }
             };
             let gh = crate::git::trusted_binary("gh")?;
-            match gh_auth_token_in(&gh, PROBE_TIMEOUT, Some(&dir)) {
+            match gh_auth_token_in(&gh, PROBE_TIMEOUT, READ_GRACE, Some(&dir)) {
                 Ok(token) => token.map(crate::agent::SecretToken::new),
                 Err(why) => {
                     crate::ui::warn(&gh_lookup_failed_message(&why));
@@ -241,7 +241,9 @@ pub fn gh_token_cache_eligibility(
 /// ambient credential or a GHES login for gh's stored github.com credential.
 #[cfg(test)]
 pub(crate) fn gh_auth_token(gh: &Path, timeout: Duration) -> Option<String> {
-    gh_auth_token_in(gh, timeout, None).ok().flatten()
+    gh_auth_token_in(gh, timeout, READ_GRACE, None)
+        .ok()
+        .flatten()
 }
 
 /// What a failed lookup tells the user (#1227): the session goes on without
@@ -340,18 +342,20 @@ pub(crate) fn gh_lookup_config_dir(home: &Path, writable: &[PathBuf]) -> Result<
 fn gh_auth_token_in(
     gh: &Path,
     timeout: Duration,
+    grace: Duration,
     config_dir: Option<&Path>,
 ) -> Result<Option<String>, String> {
     // gh writes `$XDG_STATE_HOME/gh/device-id` on any run. A lookup is not a
     // reason to write the host (`--print-profile` writes nothing, #1220), so
     // gh gets a private state dir that is removed after the lookup.
-    gh_auth_token_with_state(gh, timeout, config_dir, tempfile::tempdir())
+    gh_auth_token_with_state(gh, timeout, grace, config_dir, tempfile::tempdir())
 }
 
 #[allow(clippy::disallowed_methods)] // resolved trusted path, or a fixture in tests
 fn gh_auth_token_with_state(
     gh: &Path,
     timeout: Duration,
+    grace: Duration,
     config_dir: Option<&Path>,
     state: std::io::Result<tempfile::TempDir>,
 ) -> Result<Option<String>, String> {
@@ -373,7 +377,7 @@ fn gh_auth_token_with_state(
         for var in AUTH_ENV_VARS {
             cmd.env_remove(var);
         }
-        bounded_run(cmd, timeout, true)
+        bounded_run(cmd, timeout, grace, true)
     };
     // Retry without the flag only on gh's own unknown-flag error: that gh is
     // older than v2.103.0 and cannot refresh. Any other failure (a denied
@@ -418,15 +422,17 @@ fn rejects_no_refresh_flag(stderr: &[u8]) -> bool {
 /// Bound both the child and its stdout: a descendant can keep the pipe open
 /// after gh exits. Null stdin prevents credential prompts from reading the TTY.
 pub(crate) fn bounded_stdout(cmd: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
-    let (ok, buf, _) = bounded_run(cmd, timeout, false)?;
+    let (ok, buf, _) = bounded_run(cmd, timeout, READ_GRACE, false)?;
     ok.then_some(buf)
 }
 
 /// Like `bounded_stdout`, but returns the exit outcome and, when asked, up to
 /// 16 KiB of stderr. `None` means spawn failure, timeout or an unread pipe.
+/// `grace` is how long the readers get after the child has exited.
 fn bounded_run(
     mut cmd: std::process::Command,
     timeout: Duration,
+    grace: Duration,
     capture_stderr: bool,
 ) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let mut child = cmd
@@ -459,9 +465,9 @@ fn bounded_run(
         rx
     });
     let status = crate::audit::wait_timeout(&mut child, timeout)?;
-    let buf = rx.recv_timeout(READ_GRACE).ok()?.ok()?;
+    let buf = rx.recv_timeout(grace).ok()?.ok()?;
     let err = err_rx
-        .map(|rx| rx.recv_timeout(READ_GRACE).unwrap_or_default())
+        .map(|rx| rx.recv_timeout(grace).unwrap_or_default())
         .unwrap_or_default();
     Some((status.success(), buf, err))
 }
@@ -2378,6 +2384,11 @@ mod tests {
     }
 
     const T: std::time::Duration = std::time::Duration::from_secs(10);
+    /// The product's 500 ms reader grace is tuned for a prompt launch. On a
+    /// loaded runner the reader threads, or a sibling test's fork that still
+    /// holds the pipe's write end, can exceed it with the fixture long gone,
+    /// which `gh_auth_token_in` reports as a lookup timeout (#1303).
+    const G: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// #1227: no private state dir means no lookup, and the user is told.
     #[test]
@@ -2387,6 +2398,7 @@ mod tests {
         let err = super::gh_auth_token_with_state(
             &gh,
             T,
+            G,
             None,
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
         )
@@ -2405,7 +2417,7 @@ mod tests {
             tmp.path(),
             "printf 'mise ERROR No version is set for shim: gh\\033[0m\\nmore\\n' >&2; exit 1",
         );
-        let err = super::gh_auth_token_in(&gh, T, None).unwrap_err();
+        let err = super::gh_auth_token_in(&gh, T, G, None).unwrap_err();
         assert_eq!(
             err,
             "gh failed: mise ERROR No version is set for shim: gh[0m"
@@ -2417,7 +2429,7 @@ mod tests {
     fn gh_lookup_withholds_stderr_that_holds_a_token() {
         let tmp = tempfile::tempdir().unwrap();
         let gh = gh_fixture(tmp.path(), "echo 'bad gho_secret123' >&2; exit 1");
-        let err = super::gh_auth_token_in(&gh, T, None).unwrap_err();
+        let err = super::gh_auth_token_in(&gh, T, G, None).unwrap_err();
         assert!(!err.contains("gho_"), "{err}");
     }
 
@@ -2447,7 +2459,7 @@ mod tests {
             tmp.path(),
             "echo 'no oauth token found for github.com' >&2; exit 1",
         );
-        assert_eq!(super::gh_auth_token_in(&gh, T, None), Ok(None));
+        assert_eq!(super::gh_auth_token_in(&gh, T, G, None), Ok(None));
     }
 
     #[test]
