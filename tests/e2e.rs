@@ -9986,6 +9986,19 @@ paths = [
             String::from_utf8_lossy(&out.stderr)
         );
 
+        // Pointed back where it was reviewed, the same hash is accepted.
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("a", repo.join("link")).unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--hash", &hash, "allow.read"])
+            .output()
+            .expect("accept runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
         let _ = std::fs::remove_dir_all(&repo);
     }
 
