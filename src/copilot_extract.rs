@@ -1413,15 +1413,47 @@ mod copilot_extraction_tests {
 
     #[test]
     fn version_probe_spawn_is_isolated() {
-        let f = fixture("probe-isolation", DUMPS_CWD_AND_ENV);
-        let _ = f.run();
-        assert_isolated(&f, "probe");
+        // The spawn and the assertion both read the process env; hold
+        // temp_env's lock so a test that sets or unsets XDG_* cannot change
+        // it between the two.
+        // Scratch HOME and no cache overrides, so the run never reaches the
+        // real Copilot cache; holds temp_env's lock against other env users.
+        let scratch_home = tempfile::tempdir().unwrap();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(scratch_home.path().as_os_str())),
+                ("XDG_CACHE_HOME", None),
+                ("COPILOT_PKG_CACHE_HOME", None),
+                ("COPILOT_CACHE_HOME", None),
+            ],
+            || {
+                let f = fixture("probe-isolation", DUMPS_CWD_AND_ENV);
+                let _ = f.run();
+                assert_isolated(&f, "probe");
+            },
+        );
     }
 
     #[test]
     fn fallback_spawn_is_isolated() {
-        let f = fixture("fallback-isolation", DUMPS_CWD_AND_ENV);
-        let _ = f.run();
-        assert_isolated(&f, "fallback");
+        // The spawn and the assertion both read the process env; hold
+        // temp_env's lock so a test that sets or unsets XDG_* cannot change
+        // it between the two.
+        // Scratch HOME and no cache overrides, so the run never reaches the
+        // real Copilot cache; holds temp_env's lock against other env users.
+        let scratch_home = tempfile::tempdir().unwrap();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(scratch_home.path().as_os_str())),
+                ("XDG_CACHE_HOME", None),
+                ("COPILOT_PKG_CACHE_HOME", None),
+                ("COPILOT_CACHE_HOME", None),
+            ],
+            || {
+                let f = fixture("fallback-isolation", DUMPS_CWD_AND_ENV);
+                let _ = f.run();
+                assert_isolated(&f, "fallback");
+            },
+        );
     }
 }
