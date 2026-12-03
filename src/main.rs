@@ -6451,7 +6451,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             prepared.keychain_substitute(),
             &repo_rows,
             worktree_root.as_deref(),
-            cli.verbose || cli.print_profile,
+            cli.verbose || cli.print_profile || !unapproved_proposals.is_empty(),
             has_tty(),
         ))
     };
@@ -9799,7 +9799,7 @@ fn run_exec_command(
             prepared.keychain_substitute(),
             &repo_rows,
             worktree_root.as_deref(),
-            cli.verbose || cli.print_profile,
+            cli.verbose || cli.print_profile || !unapproved_proposals.is_empty(),
             has_tty(),
         )
     });
