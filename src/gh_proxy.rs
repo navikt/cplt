@@ -2859,6 +2859,48 @@ pub fn is_repo_in_scope(
     invocation_repo.and_then(|repo| scope_member(scope, repo))
 }
 
+/// Top-level path segments that exist as sub-resources under
+/// `repos/{owner}/{repo}/...`, used to avoid mis-hinting root-only endpoints
+/// such as `user`, `gists`, `notifications`, or `orgs`.
+const REPO_API_SUBPATHS: &[&str] = &[
+    "actions",
+    "assignees",
+    "branches",
+    "check-runs",
+    "check-suites",
+    "code-scanning",
+    "collaborators",
+    "comments",
+    "commits",
+    "compare",
+    "contents",
+    "contributors",
+    "dependabot",
+    "deployments",
+    "environments",
+    "git",
+    "hooks",
+    "issues",
+    "keys",
+    "labels",
+    "languages",
+    "merges",
+    "milestones",
+    "pages",
+    "pulls",
+    "readme",
+    "releases",
+    "rules",
+    "rulesets",
+    "secret-scanning",
+    "security-advisories",
+    "stats",
+    "statuses",
+    "tags",
+    "topics",
+    "traffic",
+];
+
 /// For a `gh api` path without `repos/{owner}/{repo}`, the spelling that reads
 /// the same path in an in-scope repository: gh sends a bare path to the API
 /// root, so `pulls/1` never meant the current repository.
@@ -2876,6 +2918,15 @@ fn bare_api_path_hint(
     if extract_repo_from_api_path(path).is_some() {
         return String::new();
     }
+    let trimmed = path.trim_start_matches('/');
+    let first = trimmed
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !REPO_API_SUBPATHS.contains(&first.as_str()) {
+        return String::new();
+    }
     let member = invocation_repo
         .and_then(|repo| scope_member(scope, repo))
         .or_else(|| scope.first().cloned());
@@ -2886,7 +2937,7 @@ fn bare_api_path_hint(
         "gh sends a path without repos/<owner>/<repo> to the API root, not to this repository. \
          Use repos/{}/{}.\n",
         split_member(&member).1,
-        path.trim_start_matches('/')
+        trimmed
     )
 }
 
@@ -16506,5 +16557,41 @@ mod tests {
         assert!(ok(&["--repo=o/r", "issue", "list", "--search", "auth"]));
         assert!(!ok(&["-hevil.ghe.com", "auth", "status"]));
         assert!(!ok(&["-ah", "evil.ghe.com", "auth", "status"]));
+    }
+
+    /// #1260: `bare_api_path_hint` fires only for repository sub-paths, not
+    /// root-level endpoints such as `user`, `gists`, `notifications`, or `orgs`.
+    #[test]
+    fn bare_api_path_hint_skips_non_repo_endpoints() {
+        let scope = vec!["navikt/cplt".to_string()];
+        let hint_for = |endpoint: &str| {
+            let cmd = parse_command(&["api", endpoint]).unwrap();
+            bare_api_path_hint(&cmd, Some("navikt/cplt"), &scope)
+        };
+        for repo_path in [
+            "pulls/1",
+            "/issues",
+            "commits/abc",
+            "actions/runs?per_page=5",
+        ] {
+            let hint = hint_for(repo_path);
+            assert!(
+                hint.contains("Use repos/navikt/cplt/"),
+                "expected hint for {repo_path}: {hint}"
+            );
+        }
+        for root_path in [
+            "user",
+            "/user/repos",
+            "gists",
+            "notifications",
+            "orgs/navikt/teams",
+        ] {
+            let hint = hint_for(root_path);
+            assert!(
+                hint.is_empty(),
+                "must not hint repos/ for {root_path}: {hint}"
+            );
+        }
     }
 }

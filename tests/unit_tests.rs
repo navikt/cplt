@@ -12794,7 +12794,6 @@ fn every_hinted_config_command_pastes_and_works() {
         "cplt config set --local sandbox.repo_dirs <dir>",
         "cplt config set --local sandbox.repo_dirs <DIR>",
         "cplt config set --local",
-        "cplt config set --repo {key}",
         "cplt config set --repo {key} true --force",
         "cplt config set --repo <key> true",
         "cplt config set --repo deny.env <VALUE>",
@@ -13029,6 +13028,10 @@ fn config_set_refuses_strict_macos_reads_with_personal_app_cache() {
     );
     assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
     assert!(stderr.contains("Nothing was written."), "{stderr}");
+    assert!(
+        !xdg_cfg.join("cplt/local").exists(),
+        "local config file must not be created after refusal"
+    );
 
     // Control: dev cache is still allowed with strict_macos_reads on.
     let out = run(&["allow.read", "~/Library/Caches/go-build"]);
@@ -13057,6 +13060,42 @@ fn config_set_refuses_strict_macos_reads_with_personal_app_cache() {
     assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
     assert!(stderr.contains("Nothing was written."), "{stderr}");
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+}
+
+/// #1269: `config set --repo` refuses zsh cache grants without tacking on an
+/// unrelated "inside the repository" hint.
+#[test]
+fn config_set_repo_refusal_omits_unrelated_repo_path_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = common::temp_repo("navikt/cplt-repo-hint-test");
+    let xdg_cfg = home.path().join(".config");
+    let xdg_data = home.path().join(".local/share");
+    let xdg_cache = home.path().join(".cache");
+    let xdg_state = home.path().join(".local/state");
+    let cfg = xdg_cfg.join("cplt/config.toml");
+
+    let out = common::cplt_cmd()
+        .args(["config", "set", "--repo", "allow.write", "~/.zcompdump"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("CPLT_CONFIG", &cfg)
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("cplt config set --repo runs");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must refuse: {stderr}");
+    assert!(stderr.contains("zsh caches"), "{stderr}");
+    assert!(stderr.contains("No changes were saved."), "{stderr}");
+    assert!(
+        !stderr.contains("inside the repository"),
+        "unrelated repo-path hint must not appear: {stderr}"
+    );
+    assert!(!repo.path().join(".cplt.toml").exists());
 }
 
 /// Canary for `hack/home-guard.sh`: writes to the real HOME so the guard must

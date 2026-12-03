@@ -3284,7 +3284,9 @@ mod gh_token_extraction_tests {
     #[test]
     fn a_gh_that_never_answers_does_not_block_the_launch() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let gh = gh_stub(dir.path(), "sleep 300");
+        // Absolute: lib tests swap the process PATH; a missing `sleep` exits at
+        // once and the test passes without exercising the timeout (#1264).
+        let gh = gh_stub(dir.path(), "/bin/sleep 300");
 
         let timeout = Duration::from_millis(200);
         let started = Instant::now();
@@ -3312,7 +3314,9 @@ mod gh_token_extraction_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         // `gh` exits at once; the backgrounded child inherits stdout and keeps
         // the pipe open well past it.
-        let gh = gh_stub(dir.path(), "sleep 300 &\necho ghp_leaked");
+        // Absolute: other lib tests swap the process PATH, and a missing
+        // `sleep` closes the pipe, so the token came through (#1264).
+        let gh = gh_stub(dir.path(), "/bin/sleep 300 &\necho ghp_leaked");
 
         let started = Instant::now();
         let token = gh_auth_token(&gh, Duration::from_secs(10));

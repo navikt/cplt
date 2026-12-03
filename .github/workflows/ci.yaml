@@ -122,6 +122,16 @@ jobs:
   # Integration tests need macOS for sandbox-exec
   integration-tests:
     if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null
+    # Two shards in parallel (#1228). cargo runs test binaries one after
+    # another, so one job spent ~11.5 of ~13.5 minutes in serial test time.
+    # `e2e` holds the slow end-to-end binaries, chosen by name; `rest` runs
+    # everything else, found from tests/*.rs so a new suite cannot be missed.
+    # Split from run 47056623879: e2e ~300s, rest ~370s of test time.
+    name: integration-tests (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [e2e, rest]
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
@@ -181,6 +191,11 @@ jobs:
         run: |
           which sandbox-exec
           sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          # /usr/bin/python3 is the Xcode shim. Run it once outside the sandbox
+          # so xcrun's lookup cache exists before tests call it sandboxed
+          # (e2e_launcher_procargs_hold_no_exported_value). In one serial job an
+          # earlier suite did this by accident; the e2e shard has no such suite.
+          /usr/bin/python3 -c pass
 
       - name: Run offline probe checks
         run: python3 --version && python3 -B hack/test-probe-copilot-no-auth.py && python3 -B hack/test-probe-copilot-auth-contract.py && python3 -B hack/test-probe-linux-secret-service.py && python3 -B hack/test-check-pr-body.py
@@ -225,7 +240,26 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          sh hack/home-guard.sh cargo test --no-fail-fast --verbose -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test-output.log"
+          e2e_suites="e2e e2e_projects e2e_guards e2e_git_hardening worktree_broker"
+          args=()
+          if [ "${{ matrix.shard }}" = e2e ]; then
+            for t in $e2e_suites; do args+=(--test "$t"); done
+          else
+            args=(--lib --bins)
+            for f in tests/*.rs; do
+              t="$(basename "$f" .rs)"
+              case " $e2e_suites " in *" $t "*) ;; *) args+=(--test "$t") ;; esac
+            done
+          fi
+          # set -e inside the group: a failing first run must fail the step,
+          # not be masked by a passing doc-test run after it.
+          (
+            set -e
+            sh hack/home-guard.sh cargo test --no-fail-fast --verbose "${args[@]}" -- --nocapture
+            if [ "${{ matrix.shard }}" = rest ]; then
+              sh hack/home-guard.sh cargo test --no-fail-fast --verbose --doc -- --nocapture
+            fi
+          ) 2>&1 | tee "$RUNNER_TEMP/test-output.log"
 
       - name: Annotate failing tests
         if: failure()
