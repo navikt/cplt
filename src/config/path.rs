@@ -719,14 +719,19 @@ fn deepest(path: &Path, hops: &mut u32) -> PathBuf {
 /// `//` on their own. It is kept so the invariant holds without depending on
 /// that, and it is load-bearing in `repo_config::reject_root_path`, which needs
 /// to spot a root-equal entry before anything touches the disk.
-pub(super) fn resolve_repo_path(path: &str, config_dir: &Path) -> PathBuf {
+pub fn resolve_repo_path(path: &str, config_dir: &Path) -> PathBuf {
+    canonicalize_deepest(&repo_path_spelled(path, config_dir))
+}
+
+/// A `.cplt.toml` path as written, anchored and lexically normalized but not
+/// resolved: what [`resolve_repo_path`] canonicalizes.
+pub fn repo_path_spelled(path: &str, config_dir: &Path) -> PathBuf {
     let normalized = lexically_normalized(&expand_tilde(path));
-    let full = if normalized.is_relative() {
+    if normalized.is_relative() {
         config_dir.join(normalized)
     } else {
         normalized
-    };
-    canonicalize_deepest(&full)
+    }
 }
 
 /// Where a `CPLT_CONFIG` override points, relative to the two locations that

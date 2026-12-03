@@ -9893,6 +9893,102 @@ paths = [
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// A commit that removes a `[deny]` entry does not lift it until
+    /// `cplt trust accept` names the removal.
+    #[test]
+    fn e2e_removed_deny_stays_enforced_until_reapproved() {
+        let (repo, config_file) = make_trust_repo(
+            "deny-lapse",
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"secrets-dir\"]\n",
+        );
+        let accept = |repo: &Path| {
+            let out = trust_cmd(repo, &config_file)
+                .args(["trust", "accept", "--all"])
+                .output()
+                .expect("accept runs");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let profile = |repo: &Path| {
+            let out = trust_cmd(repo, &config_file)
+                .args(["--print-profile"])
+                .output()
+                .expect("profile runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        accept(&repo);
+
+        std::fs::write(
+            repo.join(".cplt.toml"),
+            "[propose]\nallow_localhost_any = true\n",
+        )
+        .unwrap();
+        git_cmd(&repo).args(["add", ".cplt.toml"]).output().unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "drop deny"])
+            .output()
+            .unwrap();
+
+        let (out, err) = profile(&repo);
+        assert!(
+            out.contains("secrets-dir"),
+            "removed deny must stay enforced: {out}"
+        );
+        assert!(err.contains("no longer has these [deny] entries"), "{err}");
+
+        let accepted = accept(&repo);
+        assert!(
+            accepted.contains("Approving now stops enforcing them"),
+            "{accepted}"
+        );
+        let (out, _) = profile(&repo);
+        assert!(!out.contains("secrets-dir"), "accepted removal: {out}");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The `--hash` printed by `cplt trust` covers where a proposed symlink
+    /// resolves: retargeting it after the hash was printed refuses the accept.
+    #[test]
+    fn e2e_trust_accept_hash_refuses_a_retargeted_symlink() {
+        let (repo, config_file) =
+            make_trust_repo("hash-retarget", "[propose.allow]\nread = [\"link\"]\n");
+        std::fs::create_dir(repo.join("a")).unwrap();
+        std::fs::create_dir(repo.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", repo.join("link")).unwrap();
+        let shown = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let v: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("json");
+        let hash = v["content_hash"].as_str().expect("hash").to_string();
+
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", repo.join("link")).unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--hash", &hash, "allow.read"])
+            .output()
+            .expect("accept runs");
+        assert!(
+            !out.status.success(),
+            "accept with a stale target must fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("now resolves somewhere else"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     #[test]
     fn e2e_trust_content_hash_invalidation() {
         let (repo, config_file) = make_trust_repo(
@@ -15474,7 +15570,12 @@ mod agent_stubs {
                 .unwrap()
                 .display()
                 .to_string();
-            cplt::trust::pin_keys(&mut entry.accepted, vec!["allow.write".into()], &propose);
+            cplt::trust::pin_keys(
+                &mut entry.accepted,
+                vec!["allow.write".into()],
+                &propose,
+                &std::fs::canonicalize(&proj).unwrap(),
+            );
             assert!(
                 entry.accepted.keys == ["allow.write"],
                 "seeded approval should pin allow.write"

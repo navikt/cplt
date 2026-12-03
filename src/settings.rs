@@ -716,7 +716,7 @@ fn effective_snapshot(
 
     let mut effective = merge(local.as_ref())?;
     if let Ok(Some(loaded)) = repo_config::load_repo_config(project_dir) {
-        let approved = approved_repo_keys(project_dir, &loaded.config);
+        let approved = approved_repo_keys(project_dir, &loaded);
         let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
         effective.apply_repo_config(&loaded.config, &loaded.dir, &approved_refs);
     }
@@ -758,14 +758,14 @@ fn effective_snapshot(
         .collect())
 }
 
-fn approved_repo_keys(project_dir: &Path, repo: &repo_config::RepoConfig) -> Vec<String> {
+fn approved_repo_keys(project_dir: &Path, loaded: &repo_config::LoadedRepoConfig) -> Vec<String> {
     let Some(entry) = trust::load_trust(project_dir) else {
         return Vec::new();
     };
     if !trust::approved_path_matches(&entry, project_dir) {
         return Vec::new();
     }
-    trust::approved_for(&entry, &repo.propose)
+    trust::approved_for(&entry, &loaded.config.propose, &loaded.dir)
 }
 
 fn resolved_values(

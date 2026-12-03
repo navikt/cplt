@@ -3869,9 +3869,13 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 let verdict = trust::verdict(entry.as_ref(), &project_dir, &loaded);
                 // A retired approval kept only for its linked repos is Current
                 // with no keys: it approves nothing, so it trusts nothing.
-                repo_trusted =
-                    !trust::granted_keys(entry.as_ref(), verdict, &loaded.config.propose)
-                        .is_empty();
+                repo_trusted = !trust::granted_keys(
+                    entry.as_ref(),
+                    verdict,
+                    &loaded.config.propose,
+                    &loaded.dir,
+                )
+                .is_empty();
                 // #1157: recorded whatever `quiet` says; the warnings below are not.
                 cplt::session_summary::set_repo_config(
                     if matches!(
@@ -3962,7 +3966,8 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                         // Only the keys whose value changed are pending (#1002);
                         // a change that leaves nothing pending is not news.
                         (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Changed)) => {
-                            let granted = trust::approved_for(t, &loaded.config.propose);
+                            let granted =
+                                trust::approved_for(t, &loaded.config.propose, &loaded.dir);
                             let pending: Vec<&str> =
                                 repo_config::proposed_keys(&loaded.config.propose)
                                     .into_iter()
@@ -3980,6 +3985,27 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                                     ".cplt.toml permissions changed since the last approval: {}. \
                                      Re-approve with `cplt trust accept`",
                                     pending.join(", ")
+                                ));
+                            }
+                        }
+                        // Same text, but an approved path now resolves
+                        // somewhere else (a symlink was retargeted).
+                        (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Current)) => {
+                            let granted =
+                                trust::approved_for(t, &loaded.config.propose, &loaded.dir);
+                            let moved: Vec<&str> = t
+                                .accepted
+                                .keys
+                                .iter()
+                                .map(String::as_str)
+                                .filter(|k| !granted.iter().any(|g| g == k))
+                                .collect();
+                            if !moved.is_empty() {
+                                ui::warn(&format!(
+                                    ".cplt.toml paths now resolve somewhere other than when they \
+                                     were approved: {}. Review with `cplt trust`, then re-approve \
+                                     with `cplt trust accept`",
+                                    moved.join(", ")
                                 ));
                             }
                         }
@@ -4001,7 +4027,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 }
                 // A legacy empty stored hash is STALE (see approval_is_stale).
                 // Only a current approval bound to this repository grants keys.
-                trust::granted_keys(entry.as_ref(), verdict, &loaded.config.propose)
+                trust::granted_keys(entry.as_ref(), verdict, &loaded.config.propose, &loaded.dir)
             };
 
             let approved_refs: Vec<&str> = approved_keys
@@ -4010,6 +4036,28 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 .collect();
             unapproved_proposals =
                 resolved.apply_repo_config(&loaded.config, &loaded.dir, &approved_refs);
+            // `[deny]` entries a commit removed since the last approval stay
+            // enforced until `cplt trust accept` records the smaller set, so a
+            // restriction never lapses without the user seeing it named.
+            if let Some(t) = trust::load_trust(&project_dir)
+                .filter(|t| trust::approved_path_matches(t, &project_dir))
+            {
+                let lapsed = trust::lapsed_deny(&t, &loaded.config.deny);
+                if !lapsed.is_empty() {
+                    let kept = repo_config::RepoConfig {
+                        deny: repo_config::DenySection {
+                            paths: lapsed.paths.clone(),
+                            env: lapsed.env.clone(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    resolved.apply_repo_deny(&kept, &loaded.dir);
+                    if !resolved.quiet {
+                        ui::warn(&deny_removed_notice(&lapsed, true));
+                    }
+                }
+            }
             // A satisfied `repos` is not pending. This only edits the warning
             // list: the grant was decided above and the roots come from the
             // local config either way, so it can never widen access.
@@ -12733,7 +12781,7 @@ fn run_config_get_json(key: &str) -> ExitCode {
             .map_or_else(Vec::new, |(l, dir)| {
                 let entry = trust::load_trust(dir);
                 let verdict = trust::verdict(entry.as_ref(), dir, l);
-                trust::granted_keys(entry.as_ref(), verdict, &l.config.propose)
+                trust::granted_keys(entry.as_ref(), verdict, &l.config.propose, &l.dir)
             });
     let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
     let layer = repo.as_ref().map(|l| config::RepoLayer {
@@ -14227,7 +14275,7 @@ fn trust_state(
     entry: Option<&trust::TrustEntry>,
 ) -> TrustState {
     let verdict = trust::verdict(entry, project_dir, loaded);
-    let granted = trust::granted_keys(entry, verdict, &loaded.config.propose);
+    let granted = trust::granted_keys(entry, verdict, &loaded.config.propose, &loaded.dir);
     let proposed: Vec<(&'static str, bool)> = repo_config::proposed_keys(&loaded.config.propose)
         .into_iter()
         .map(|key| (key, granted.iter().any(|g| g == key)))
@@ -14431,7 +14479,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         // (its proposals are dropped), so any hash here would name a proposal
         // nothing can approve.
         "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead)
-            .then(|| trust::proposal_content_hash(propose)),
+            .then(|| trust::reviewed_hash(propose, &loaded.dir)),
         "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
@@ -14613,7 +14661,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
 
     // Show actionable hint for unapproved permissions
     let has_pending = !proposed.is_empty() && !all_approved;
-    let shown_hash = trust::proposal_content_hash(&loaded.config.propose);
+    let shown_hash = trust::reviewed_hash(&loaded.config.propose, &loaded.dir);
 
     if let Some(ref entry) = trust_entry
         && !entry.accepted.approved_at.is_empty()
@@ -14780,7 +14828,7 @@ fn unlinked_proposed_repos_messages(
     propose: &repo_config::ProposeSection,
 ) -> Vec<String> {
     if unlinked.is_empty()
-        || !trust::granted_keys(entry, verdict, propose)
+        || !trust::granted_keys(entry, verdict, propose, project_dir)
             .iter()
             .any(|k| k == "repos")
     {
@@ -15255,6 +15303,15 @@ fn trust_accept_nothing_proposed(
         return ExitCode::SUCCESS;
     }
     let linked = entry.accepted.linked.len();
+    let deny_lapsed = trust::lapsed_deny(&entry, &loaded.config.deny);
+    if !deny_lapsed.is_empty() {
+        println!(
+            "{}[cplt]{} {}",
+            ui::stdout_color(ui::YELLOW),
+            ui::stdout_color(ui::RESET),
+            deny_removed_notice(&deny_lapsed, false)
+        );
+    }
     let result = match trust::retire_outlived(entry, current_hash) {
         None => trust::revoke_trust(project_dir),
         Some(kept) => trust::save_trust(project_dir, &kept),
@@ -15276,6 +15333,30 @@ fn trust_accept_nothing_proposed(
         );
     }
     ExitCode::SUCCESS
+}
+
+/// What a commit removed from `[deny]` since the last approval. `kept`: the
+/// launch still enforces it; otherwise `cplt trust accept` is about to drop it.
+fn deny_removed_notice(lapsed: &trust::ApprovedDeny, kept: bool) -> String {
+    let mut names: Vec<String> = lapsed
+        .paths
+        .iter()
+        .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
+        .collect();
+    names.extend(lapsed.env.iter().map(|v| format!("deny.env {v}")));
+    if kept {
+        format!(
+            ".cplt.toml no longer has these [deny] entries it had when last approved: {}. \
+             cplt still enforces them. Run `cplt trust accept` to accept their removal.",
+            names.join(", ")
+        )
+    } else {
+        format!(
+            "These [deny] entries were removed from .cplt.toml since the last approval: {}. \
+             Approving now stops enforcing them.",
+            names.join(", ")
+        )
+    }
 }
 
 /// Notice printed by `cplt trust accept` when prior approvals cannot be
@@ -15397,12 +15478,15 @@ fn trust_accept(
     let current_hash = trust::proposal_content_hash(&loaded.config.propose);
     // Pins a non-interactive approval to the proposal that was reviewed: if
     // the committed file changed after `cplt trust` printed it, refuse.
+    // The hash covers where proposed paths resolve too, so a retargeted
+    // symlink is a change even though the text is not.
     if let Some(h) = expected_hash
-        && h != current_hash
+        && h != trust::reviewed_hash(&loaded.config.propose, &loaded.dir)
     {
         ui::error(
-            "The proposal in .cplt.toml changed since that hash was printed, so nothing was \
-             approved.\n  Run `cplt trust` again and review what it shows now.",
+            "The proposal in .cplt.toml changed since that hash was printed, or a path in it \
+             now resolves somewhere else, so nothing was approved.\n  \
+             Run `cplt trust` again and review what it shows now.",
         );
         return ExitCode::FAILURE;
     }
@@ -15468,9 +15552,16 @@ fn trust_accept(
         .map(|t| t.accepted.linked.clone())
         .unwrap_or_default();
 
+    // `[deny]` entries removed since the last approval: still enforced until
+    // this accept records the current set, which every save below does.
+    let deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
+    let deny_lapsed = stored_for_repo
+        .map(|t| trust::lapsed_deny(t, &loaded.config.deny))
+        .unwrap_or_default();
     let carried = stored_for_repo.cloned().map(|mut t| {
-        let keys = trust::approved_for(&t, &loaded.config.propose);
-        trust::pin_keys(&mut t.accepted, keys, &loaded.config.propose);
+        let keys = trust::approved_for(&t, &loaded.config.propose, &loaded.dir);
+        trust::pin_keys(&mut t.accepted, keys, &loaded.config.propose, &loaded.dir);
+        t.accepted.deny = Some(deny_now.clone());
         t
     });
     // Approved keys that no longer apply: their value changed, they are no
@@ -15491,6 +15582,14 @@ fn trust_accept(
         })
         .unwrap_or_default();
 
+    if !deny_lapsed.is_empty() {
+        println!(
+            "{}[cplt]{} {}",
+            ui::stdout_color(ui::YELLOW),
+            ui::stdout_color(ui::RESET),
+            deny_removed_notice(&deny_lapsed, false)
+        );
+    }
     if let Some(notice) = lapsed_approval_notice(stored_for_repo, &lapsed) {
         println!(
             "{}[cplt]{} {notice}",
@@ -15578,10 +15677,13 @@ fn trust_accept(
             // A legacy entry still matching as a whole migrates to per-key
             // hashes here (#1002); otherwise it would never migrate until
             // something changed, and then everything would lapse at once.
+            // Likewise an entry whose recorded `[deny]` is not the current one.
             if let Some(c) = carried.as_ref().filter(|c| {
-                stored
-                    .as_ref()
-                    .is_some_and(|t| t.accepted.key_hashes != c.accepted.key_hashes)
+                stored.as_ref().is_some_and(|t| {
+                    t.accepted.key_hashes != c.accepted.key_hashes
+                        || t.accepted.key_targets != c.accepted.key_targets
+                        || t.accepted.deny != c.accepted.deny
+                })
             }) && let Err(e) = trust::save_trust(project_dir, c)
             {
                 ui::error(&format!("Failed to save trust: {e}"));
@@ -15734,7 +15836,13 @@ fn trust_accept(
     // only carried keys, which already match, so every key written matches.
     let mut keys = entry.accepted.keys.clone();
     keys.extend(keys_to_accept.iter().cloned());
-    trust::pin_keys(&mut entry.accepted, keys, &loaded.config.propose);
+    trust::pin_keys(
+        &mut entry.accepted,
+        keys,
+        &loaded.config.propose,
+        &loaded.dir,
+    );
+    entry.accepted.deny = Some(deny_now);
     entry.accepted.approved_at = trust::now_iso8601();
 
     // `repos` is not a value the launch applies — approving it performs the
@@ -15816,6 +15924,26 @@ fn warn_repo_config_discrepancy(project_dir: &std::path::Path) {
     }
     if let Some(msg) = state.explain() {
         ui::warn(&msg);
+    }
+    // Name the direction: "local edits are not in effect" reads as "the
+    // committed file is the stricter one", which is wrong when HEAD dropped
+    // a deny the working tree still has.
+    if state == repo_config::RepoConfigState::Drifted {
+        let (only_tree, only_head) = repo_config::deny_drift(project_dir);
+        if !only_tree.is_empty() {
+            ui::warn(&format!(
+                "Only the working-tree .cplt.toml has {}: NOT enforced, because the committed \
+                 version does not have it. Commit it to enforce it.",
+                only_tree.join(", ")
+            ));
+        }
+        if !only_head.is_empty() {
+            ui::info(&format!(
+                "The committed .cplt.toml has {}, which the working-tree copy does not. \
+                 cplt enforces it until a commit removes it.",
+                only_head.join(", ")
+            ));
+        }
     }
 }
 
@@ -21647,6 +21775,7 @@ mod tests {
                 entry.as_ref(),
                 trust::verdict(entry.as_ref(), &dir, &loaded),
                 &loaded.config.propose,
+                &loaded.dir,
             );
             for (key, approved) in &st.proposed {
                 assert_eq!(*approved, granted.iter().any(|g| g == key), "{name}: {key}");

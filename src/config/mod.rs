@@ -51,7 +51,7 @@ pub use path::{
 };
 pub use path::{
     NOFOLLOW_LINK_MESSAGE, canonicalize_deepest, canonicalize_strict, is_display_unsafe,
-    nofollow_names_symlink,
+    nofollow_names_symlink, repo_path_spelled, resolve_repo_path,
 };
 pub use registry::{
     BOOL_KEYS, BoolKeyRow, ConfigKeyInfo, ConfigLayer, ConfigValueType, all_config_keys, bool_key,

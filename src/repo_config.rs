@@ -541,6 +541,44 @@ pub fn repo_config_state(project_dir: &Path) -> RepoConfigState {
     }
 }
 
+/// For a [`RepoConfigState::Drifted`] file, the `[deny]` entries only the
+/// working-tree copy has (not enforced) and only the committed copy has
+/// (enforced), so the drift warning can say which way the change runs. Empty
+/// when either side cannot be read or parsed.
+#[must_use]
+pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let parse = |c: &str| parse_repo_config(c).ok().map(|c| c.deny);
+    let head = read_from_git_head(project_dir).ok().flatten();
+    let tree = crate::untrusted::read_untrusted(
+        &project_dir.join(REPO_CONFIG_FILE),
+        MAX_REPO_CONFIG_BYTES,
+    )
+    .ok()
+    .flatten();
+    let (Some(head), Some(tree)) = (
+        head.as_deref().and_then(parse),
+        tree.as_deref().and_then(parse),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let names = |d: &DenySection| -> Vec<String> {
+        d.paths
+            .iter()
+            .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
+            .chain(
+                d.env
+                    .iter()
+                    .map(|v| format!("deny.env {}", v.escape_debug())),
+            )
+            .collect()
+    };
+    let (h, t) = (names(&head), names(&tree));
+    (
+        t.iter().filter(|x| !h.contains(x)).cloned().collect(),
+        h.iter().filter(|x| !t.contains(x)).cloned().collect(),
+    )
+}
+
 /// Run a hardened `git` in `project_dir` and report whether it exited 0.
 ///
 /// Returns `false` when [`crate::git::command`] refuses the invocation — the
@@ -1229,6 +1267,30 @@ preset = \"full-trust\"\n",
             .expect("git runs")
             .success();
         assert!(ok, "git {args:?} failed");
+    }
+
+    /// The drift warning names which copy has a `[deny]` entry: here HEAD
+    /// dropped one the working tree still has, so it is not enforced.
+    #[test]
+    fn deny_drift_names_the_direction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        git_in(&path, &["init", "-q"]);
+        std::fs::write(path.join(REPO_CONFIG_FILE), "[deny]\npaths = [\"keep\"]\n").unwrap();
+        git_in(&path, &["add", REPO_CONFIG_FILE]);
+        git_in(&path, &["commit", "-qm", "init"]);
+        std::fs::write(
+            path.join(REPO_CONFIG_FILE),
+            "[deny]\npaths = [\"secrets\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            deny_drift(&path),
+            (
+                vec!["deny.paths \"secrets\"".to_string()],
+                vec!["deny.paths \"keep\"".to_string()]
+            )
+        );
     }
 
     /// #206: an uncommitted `.cplt.toml` keeps its restrictions and loses its

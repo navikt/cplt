@@ -103,6 +103,76 @@ pub struct AcceptedProposals {
     /// more than this version would.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub key_hashes: std::collections::BTreeMap<String, String>,
+
+    /// For each approved path key (`allow.read`, `allow.write`,
+    /// `allow.socket`), a hash of where its entries resolved when it was
+    /// approved: the targets `cplt trust` showed as "resolves to". The value
+    /// hash pins the text only, and a later commit can retarget a symlink the
+    /// text names. A key whose targets moved is pending again
+    /// ([`approved_for`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub key_targets: std::collections::BTreeMap<String, String>,
+
+    /// The `[deny]` section as it stood at the last approval. `[deny]` needs
+    /// no approval to tighten, but a commit that drops an entry must not
+    /// relax the sandbox silently: the launch keeps enforcing what was here
+    /// until `cplt trust accept` records the smaller set ([`lapsed_deny`]).
+    /// `None` for entries written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny: Option<ApprovedDeny>,
+}
+
+/// `[deny]` entries as recorded in an approval, sorted and deduplicated.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ApprovedDeny {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+}
+
+impl ApprovedDeny {
+    #[must_use]
+    pub fn of(deny: &crate::repo_config::DenySection) -> Self {
+        let mut d = Self {
+            paths: deny.paths.clone(),
+            env: deny.env.clone(),
+        };
+        for v in [&mut d.paths, &mut d.env] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        d
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.env.is_empty()
+    }
+}
+
+/// The `[deny]` entries `entry` recorded that `deny` no longer has: removed
+/// by a commit since the last approval. The launch keeps enforcing them, so a
+/// restriction never lapses without a `cplt trust accept` that names it.
+#[must_use]
+pub fn lapsed_deny(entry: &TrustEntry, deny: &crate::repo_config::DenySection) -> ApprovedDeny {
+    let Some(approved) = &entry.accepted.deny else {
+        return ApprovedDeny::default();
+    };
+    ApprovedDeny {
+        paths: approved
+            .paths
+            .iter()
+            .filter(|p| !deny.paths.contains(p))
+            .cloned()
+            .collect(),
+        env: approved
+            .env
+            .iter()
+            .filter(|v| !deny.env.contains(v))
+            .cloned()
+            .collect(),
+    }
 }
 
 /// One repository linked by an approval: the identity that was approved, and
@@ -535,13 +605,18 @@ pub fn key_value_json(
 pub fn approved_for(
     entry: &TrustEntry,
     propose: &crate::repo_config::ProposeSection,
+    dir: &Path,
 ) -> Vec<String> {
     let a = &entry.accepted;
     if a.key_hashes.is_empty() {
         return if approval_is_stale(&a.content_hash, &proposal_content_hash(propose)) {
             Vec::new()
         } else {
-            a.keys.clone()
+            a.keys
+                .iter()
+                .filter(|k| targets_unchanged(a, propose, k, dir))
+                .cloned()
+                .collect()
         };
     }
     let proposed = crate::repo_config::proposed_keys(propose);
@@ -550,9 +625,98 @@ pub fn approved_for(
         .filter(|k| {
             proposed.contains(&k.as_str())
                 && key_value_hash(propose, k).is_some_and(|h| a.key_hashes.get(*k) == Some(&h))
+                && targets_unchanged(a, propose, k, dir)
         })
         .cloned()
         .collect()
+}
+
+/// The proposal keys whose values are paths the launch resolves.
+const PATH_KEYS: [&str; 3] = ["allow.read", "allow.write", "allow.socket"];
+
+fn path_entries<'a>(propose: &'a crate::repo_config::ProposeSection, key: &str) -> &'a [String] {
+    match key {
+        "allow.read" => &propose.allow.read,
+        "allow.write" => &propose.allow.write,
+        "allow.socket" => &propose.allow.socket,
+        _ => &[],
+    }
+}
+
+/// Where `key`'s entries resolve now, exactly as the launch resolves them
+/// ([`crate::config::resolve_repo_path`]), sorted. Empty for a key that is
+/// not a path key.
+#[must_use]
+pub fn resolved_targets(
+    propose: &crate::repo_config::ProposeSection,
+    key: &str,
+    dir: &Path,
+) -> Vec<String> {
+    let mut t: Vec<String> = path_entries(propose, key)
+        .iter()
+        .map(|p| {
+            crate::config::resolve_repo_path(p, dir)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    t.sort_unstable();
+    t
+}
+
+fn targets_hash(key: &str, targets: &[String]) -> String {
+    sha256_hex(&format!("cplt-targets-v1\0{key}\0{}", targets.join("\0")))
+}
+
+/// Whether some entry of `key` resolves somewhere other than its spelling,
+/// through a symlink (or a macOS firmlink or `/.nofollow`).
+fn resolves_elsewhere(propose: &crate::repo_config::ProposeSection, key: &str, dir: &Path) -> bool {
+    path_entries(propose, key).iter().any(|p| {
+        crate::config::resolve_repo_path(p, dir) != crate::config::repo_path_spelled(p, dir)
+    })
+}
+
+/// Whether `key` still resolves where it did when approved. An entry written
+/// before targets were recorded has no hash to compare, so it keeps applying
+/// only while no entry goes through a symlink; otherwise the key is pending
+/// until one `cplt trust accept` records its targets.
+fn targets_unchanged(
+    a: &AcceptedProposals,
+    propose: &crate::repo_config::ProposeSection,
+    key: &str,
+    dir: &Path,
+) -> bool {
+    if !PATH_KEYS.contains(&key) {
+        return true;
+    }
+    match a.key_targets.get(key) {
+        Some(h) => *h == targets_hash(key, &resolved_targets(propose, key, dir)),
+        None => !resolves_elsewhere(propose, key, dir),
+    }
+}
+
+/// The hash `cplt trust` prints and `cplt trust accept --hash` checks: the
+/// proposal text, plus where its paths resolve whenever one goes through a
+/// symlink. A commit that retargets a symlink keeps the text, and so the
+/// content hash, but changes this. Equal to [`proposal_content_hash`] when no
+/// path resolves elsewhere, so a hash printed for such a proposal is unchanged.
+#[must_use]
+pub fn reviewed_hash(propose: &crate::repo_config::ProposeSection, dir: &Path) -> String {
+    let content = proposal_content_hash(propose);
+    if !PATH_KEYS
+        .iter()
+        .any(|k| resolves_elsewhere(propose, k, dir))
+    {
+        return content;
+    }
+    let targets: Vec<String> = PATH_KEYS
+        .iter()
+        .map(|k| targets_hash(k, &resolved_targets(propose, k, dir)))
+        .collect();
+    sha256_hex(&format!(
+        "cplt-reviewed-v1\0{content}\0{}",
+        targets.join("\0")
+    ))
 }
 
 /// Record `keys` as approved for `propose` as it stands now: per-key hashes
@@ -561,6 +725,7 @@ pub fn pin_keys(
     accepted: &mut AcceptedProposals,
     keys: Vec<String>,
     propose: &crate::repo_config::ProposeSection,
+    dir: &Path,
 ) {
     // A key with no hash is not recorded at all, so it stays pending.
     accepted.key_hashes = keys
@@ -573,6 +738,17 @@ pub fn pin_keys(
         .retain(|k| accepted.key_hashes.contains_key(k));
     accepted.keys.sort_unstable();
     accepted.keys.dedup();
+    accepted.key_targets = accepted
+        .keys
+        .iter()
+        .filter(|k| PATH_KEYS.contains(&k.as_str()))
+        .map(|k| {
+            (
+                k.clone(),
+                targets_hash(k, &resolved_targets(propose, k, dir)),
+            )
+        })
+        .collect();
     accepted.content_hash = proposal_content_hash(propose);
 }
 
@@ -699,10 +875,11 @@ pub fn granted_keys(
     entry: Option<&TrustEntry>,
     verdict: Verdict,
     propose: &crate::repo_config::ProposeSection,
+    dir: &Path,
 ) -> Vec<String> {
     match (entry, verdict) {
         (Some(t), Verdict::Status(ApprovalStatus::Current | ApprovalStatus::Changed)) => {
-            approved_for(t, propose)
+            approved_for(t, propose, dir)
         }
         _ => Vec::new(),
     }
@@ -731,6 +908,9 @@ pub fn retire_outlived(entry: TrustEntry, current_hash: &str) -> Option<TrustEnt
             repos: entry.accepted.repos,
             content_hash: current_hash.to_string(),
             key_hashes: std::collections::BTreeMap::new(),
+            key_targets: std::collections::BTreeMap::new(),
+            // Cleared by the accept that retires it; that accept names what lapses.
+            deny: None,
         },
     })
 }
@@ -949,6 +1129,123 @@ mod tests {
         );
     }
 
+    /// A repo with `link -> a` and a proposal reading `link`.
+    fn symlinked_read() -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::repo_config::ProposeSection,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(dir.join("a")).unwrap();
+        std::fs::create_dir(dir.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+        let propose = toml::from_str::<crate::repo_config::RepoConfig>(
+            "[propose.allow]\nread = [\"link\", \"plain\"]\n",
+        )
+        .unwrap()
+        .propose;
+        (tmp, dir, propose)
+    }
+
+    fn retarget(dir: &Path) {
+        std::fs::remove_file(dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", dir.join("link")).unwrap();
+    }
+
+    /// Approval pins where a path resolved, not only its text: retargeting a
+    /// symlink after approval leaves the key pending.
+    #[test]
+    fn a_retargeted_symlink_makes_its_key_pending() {
+        let (_tmp, dir, propose) = symlinked_read();
+        let mut entry = TrustEntry::default();
+        pin_keys(
+            &mut entry.accepted,
+            vec!["allow.read".into()],
+            &propose,
+            &dir,
+        );
+        assert_eq!(approved_for(&entry, &propose, &dir), ["allow.read"]);
+        retarget(&dir);
+        assert!(approved_for(&entry, &propose, &dir).is_empty());
+        // Re-approval records the new target.
+        pin_keys(
+            &mut entry.accepted,
+            vec!["allow.read".into()],
+            &propose,
+            &dir,
+        );
+        assert_eq!(approved_for(&entry, &propose, &dir), ["allow.read"]);
+    }
+
+    /// An entry from before targets were recorded keeps working while no path
+    /// goes through a symlink, and is pending (one accept) when one does.
+    #[test]
+    fn legacy_entry_without_targets_applies_only_without_symlinks() {
+        let (_tmp, dir, propose) = symlinked_read();
+        let mut entry = TrustEntry::default();
+        pin_keys(
+            &mut entry.accepted,
+            vec!["allow.read".into()],
+            &propose,
+            &dir,
+        );
+        entry.accepted.key_targets.clear();
+        assert!(approved_for(&entry, &propose, &dir).is_empty());
+
+        let plain = toml::from_str::<crate::repo_config::RepoConfig>(
+            "[propose.allow]\nread = [\"plain\"]\n",
+        )
+        .unwrap()
+        .propose;
+        pin_keys(&mut entry.accepted, vec!["allow.read".into()], &plain, &dir);
+        entry.accepted.key_targets.clear();
+        assert_eq!(approved_for(&entry, &plain, &dir), ["allow.read"]);
+    }
+
+    /// The hash `--hash` checks moves with a retargeted symlink, and stays the
+    /// content hash when nothing resolves elsewhere.
+    #[test]
+    fn reviewed_hash_covers_resolved_targets() {
+        let (_tmp, dir, propose) = symlinked_read();
+        let before = reviewed_hash(&propose, &dir);
+        assert_ne!(before, proposal_content_hash(&propose));
+        retarget(&dir);
+        assert_ne!(reviewed_hash(&propose, &dir), before);
+
+        let plain = smoke_proposal(&[]);
+        assert_eq!(
+            reviewed_hash(&plain, Path::new("/nonexistent")),
+            proposal_content_hash(&plain)
+        );
+    }
+
+    /// `[deny]` entries removed since approval are reported as lapsed; an
+    /// entry that never recorded `[deny]` reports nothing.
+    #[test]
+    fn lapsed_deny_names_removed_entries() {
+        let deny = |t: &str| {
+            toml::from_str::<crate::repo_config::RepoConfig>(t)
+                .unwrap()
+                .deny
+        };
+        let mut entry = TrustEntry::default();
+        assert!(lapsed_deny(&entry, &deny("")).is_empty());
+        entry.accepted.deny = Some(ApprovedDeny::of(&deny(
+            "[deny]\npaths = [\"secrets\", \"keep\"]\nenv = [\"TOKEN\"]\n",
+        )));
+        let lapsed = lapsed_deny(&entry, &deny("[deny]\npaths = [\"keep\"]\n"));
+        assert_eq!(lapsed.paths, ["secrets"]);
+        assert_eq!(lapsed.env, ["TOKEN"]);
+        assert!(
+            lapsed_deny(
+                &entry,
+                &deny("[deny]\npaths = [\"keep\", \"secrets\"]\nenv = [\"TOKEN\"]\n")
+            )
+            .is_empty()
+        );
+    }
+
     fn smoke_proposal(repos: &[&str]) -> crate::repo_config::ProposeSection {
         toml::from_str::<crate::repo_config::RepoConfig>(&format!(
             "[propose]\nallow_localhost_any = true\nallow_jvm_attach = true\nrepos = {repos:?}\n\
@@ -964,7 +1261,12 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
-        pin_keys(&mut entry.accepted, keys, propose);
+        pin_keys(
+            &mut entry.accepted,
+            keys,
+            propose,
+            Path::new("/nonexistent"),
+        );
         entry
     }
 
@@ -1024,7 +1326,12 @@ mod tests {
         // A key whose path resolves to nothing is unhashable, so never approved.
         assert_eq!(key_value_hash(&a, "allow.nonexistent"), None);
         let mut entry = TrustEntry::default();
-        pin_keys(&mut entry.accepted, vec!["allow.nonexistent".into()], &a);
+        pin_keys(
+            &mut entry.accepted,
+            vec!["allow.nonexistent".into()],
+            &a,
+            Path::new("/nonexistent"),
+        );
         assert!(entry.accepted.keys.is_empty());
     }
 
@@ -1033,7 +1340,7 @@ mod tests {
         let entry = pinned(&smoke_proposal(&["navikt/tbd-libs"]));
         let now = smoke_proposal(&["navikt/tbd-libs", "navikt/rapids-and-rivers"]);
         assert_eq!(
-            approved_for(&entry, &now),
+            approved_for(&entry, &now, Path::new("/nonexistent")),
             [
                 "allow.localhost",
                 "allow.read",
@@ -1049,14 +1356,17 @@ mod tests {
         let entry = pinned(&before);
         let mut now = before.clone();
         now.allow.read = vec!["~/.ssh".into()];
-        let granted = approved_for(&entry, &now);
+        let granted = approved_for(&entry, &now, Path::new("/nonexistent"));
         assert!(!granted.iter().any(|k| k == "allow.read"), "{granted:?}");
         assert_eq!(granted.len(), entry.accepted.keys.len() - 1, "{granted:?}");
         // Reordering is not a change.
         let mut reordered = before.clone();
         reordered.allow.read = vec!["~/.gradle".into()];
         reordered.repos.reverse();
-        assert_eq!(approved_for(&entry, &reordered), entry.accepted.keys);
+        assert_eq!(
+            approved_for(&entry, &reordered, Path::new("/nonexistent")),
+            entry.accepted.keys
+        );
     }
 
     #[test]
@@ -1066,7 +1376,7 @@ mod tests {
         let mut now = before;
         now.allow_jvm_attach = None;
         assert!(
-            !approved_for(&entry, &now)
+            !approved_for(&entry, &now, Path::new("/nonexistent"))
                 .iter()
                 .any(|k| k == "allow_jvm_attach")
         );
@@ -1078,15 +1388,26 @@ mod tests {
         let mut legacy = pinned(&before);
         legacy.accepted.key_hashes.clear();
         // Unchanged: every key approved, as before.
-        assert_eq!(approved_for(&legacy, &before), legacy.accepted.keys);
+        assert_eq!(
+            approved_for(&legacy, &before, Path::new("/nonexistent")),
+            legacy.accepted.keys
+        );
         // Any change: nothing approved, as before.
         let now = smoke_proposal(&["a/b", "c/d"]);
-        assert!(approved_for(&legacy, &now).is_empty());
+        assert!(approved_for(&legacy, &now, Path::new("/nonexistent")).is_empty());
         // The next accept (here: of `repos`) migrates to per-key hashes.
         let mut migrated = legacy.clone();
-        pin_keys(&mut migrated.accepted, vec!["repos".into()], &now);
+        pin_keys(
+            &mut migrated.accepted,
+            vec!["repos".into()],
+            &now,
+            Path::new("/nonexistent"),
+        );
         assert_eq!(migrated.accepted.key_hashes.len(), 1);
-        assert_eq!(approved_for(&migrated, &now), ["repos"]);
+        assert_eq!(
+            approved_for(&migrated, &now, Path::new("/nonexistent")),
+            ["repos"]
+        );
     }
 
     /// Never approved: a value that differs from the pinned one, a key listed
@@ -1099,7 +1420,7 @@ mod tests {
         let mut now = before.clone();
         now.allow.read = vec!["~/.ssh".into()];
         now.allow.localhost = vec![1];
-        let granted = approved_for(&entry, &now);
+        let granted = approved_for(&entry, &now, Path::new("/nonexistent"));
         assert!(
             !granted
                 .iter()
@@ -1112,7 +1433,7 @@ mod tests {
             .key_hashes
             .insert("allow_localhost_any".into(), "0".repeat(64));
         entry.accepted.keys.push("allow_docker".into());
-        let granted = approved_for(&entry, &before);
+        let granted = approved_for(&entry, &before, Path::new("/nonexistent"));
         for k in ["allow_jvm_attach", "allow_localhost_any", "allow_docker"] {
             assert!(!granted.iter().any(|g| g == k), "{k}: {granted:?}");
         }
@@ -1120,11 +1441,16 @@ mod tests {
         // Accepting one key after a change leaves only matching keys in
         // `keys`, so an older cplt (whole hash + keys) grants no stale value.
         let mut accepted = pinned(&before);
-        let keep = approved_for(&accepted, &now);
-        pin_keys(&mut accepted.accepted, keep, &now);
+        let keep = approved_for(&accepted, &now, Path::new("/nonexistent"));
+        pin_keys(
+            &mut accepted.accepted,
+            keep,
+            &now,
+            Path::new("/nonexistent"),
+        );
         assert_eq!(
             old_cplt_grants(&accepted, &now),
-            approved_for(&accepted, &now)
+            approved_for(&accepted, &now, Path::new("/nonexistent"))
         );
         let mut later = now.clone();
         later.repos.push("x/y".into());
@@ -1467,6 +1793,11 @@ mod tests {
                 repos: None,
                 key_hashes: [("allow_jvm_attach".to_string(), "ab".to_string())].into(),
                 content_hash: "a1b2c3d4e5f6a7b8".to_string(),
+                key_targets: [("allow.read".to_string(), "cd".to_string())].into(),
+                deny: Some(ApprovedDeny {
+                    paths: vec!["secrets".to_string()],
+                    env: Vec::new(),
+                }),
             },
         };
 
