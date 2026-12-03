@@ -154,16 +154,30 @@ impl ApprovedDeny {
 /// The `[deny]` entries `entry` recorded that `deny` no longer has: removed
 /// by a commit since the last approval. The launch keeps enforcing them, so a
 /// restriction never lapses without a `cplt trust accept` that names it.
+///
+/// Paths compare by where they point, not by text: a recorded entry anchors
+/// at the repository root (`root`), the current one at `deny_dir`, which is
+/// a subdirectory when only a working-tree file under `--project-dir` loaded.
 #[must_use]
-pub fn lapsed_deny(entry: &TrustEntry, deny: &crate::repo_config::DenySection) -> ApprovedDeny {
+pub fn lapsed_deny(
+    entry: &TrustEntry,
+    deny: &crate::repo_config::DenySection,
+    deny_dir: &Path,
+    root: &Path,
+) -> ApprovedDeny {
     let Some(approved) = &entry.accepted.deny else {
         return ApprovedDeny::default();
     };
+    let current: Vec<PathBuf> = deny
+        .paths
+        .iter()
+        .map(|p| crate::config::resolve_repo_path(p, deny_dir))
+        .collect();
     ApprovedDeny {
         paths: approved
             .paths
             .iter()
-            .filter(|p| !deny.paths.contains(p))
+            .filter(|p| !current.contains(&crate::config::resolve_repo_path(p, root)))
             .cloned()
             .collect(),
         env: approved
@@ -692,6 +706,12 @@ impl Targets {
         }
     }
 
+    /// The directory relative entries were anchored to.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// `(entry, resolved target)` for `key`, in written order.
     pub fn entries(&self, key: &str) -> impl Iterator<Item = (&str, &Path)> {
         self.by_key
@@ -701,8 +721,35 @@ impl Targets {
             .map(|(e, _, t)| (e.as_str(), t.as_path()))
     }
 
+    /// One display line per entry of `key`, from this snapshot: the entry
+    /// as written, plus where it resolves when that differs. Repo-controlled
+    /// text, escaped.
+    #[must_use]
+    pub fn display(&self, key: &str) -> Vec<String> {
+        self.by_key
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|(e, s, t)| {
+                let shown = e.escape_debug();
+                if s == t {
+                    shown.to_string()
+                } else {
+                    format!(
+                        "{shown}  (resolves to {})",
+                        t.to_string_lossy().escape_debug()
+                    )
+                }
+            })
+            .collect()
+    }
+
     /// Whether some entry of `key` resolves somewhere other than its
     /// spelling, through a symlink (or a macOS firmlink or `/.nofollow`).
+    fn hash(&self, key: &str) -> String {
+        self.hash_with(key, true)
+    }
+
     fn elsewhere(&self, key: &str) -> bool {
         self.by_key
             .get(key)
@@ -710,17 +757,24 @@ impl Targets {
     }
 
     /// Hash of `key`'s targets. Raw path bytes, never a lossy string, so two
-    /// distinct targets never share a pin. A target inside the checkout is
-    /// hashed relative to it, so worktrees of one repository whose plain
-    /// entries resolve to the same place in each share the pin.
-    fn hash(&self, key: &str) -> String {
+    /// distinct targets never share a pin.
+    ///
+    /// `shared`: the stored pin, where a relative entry whose target is inside
+    /// the checkout is hashed relative to it, so worktrees of one repository
+    /// share the pin (the launch binds the approval to the repository
+    /// separately). An absolute or `~` entry always hashes its absolute
+    /// target. Without `shared` (the printed review hash, which accept can
+    /// check with no stored approval) every target is absolute, so the same
+    /// text in another repository never matches.
+    fn hash_with(&self, key: &str, shared: bool) -> String {
         use sha2::{Digest, Sha256};
         let mut parts: Vec<Vec<u8>> = self
             .entries(key)
-            .map(|(_, t)| {
+            .map(|(e, t)| {
+                let relative_entry = shared && !crate::config::expand_tilde(e).is_absolute();
                 let (tag, p): (&[u8], &Path) = match t.strip_prefix(&self.dir) {
-                    Ok(rel) => (b"rel:", rel),
-                    Err(_) => (b"abs:", t),
+                    Ok(rel) if relative_entry => (b"rel:", rel),
+                    _ => (b"abs:", t),
                 };
                 [tag, p.as_os_str().as_encoded_bytes()].concat()
             })
@@ -763,9 +817,12 @@ pub fn reviewed_hash(propose: &crate::repo_config::ProposeSection, targets: &Tar
     if !PATH_KEYS.iter().any(|k| targets.elsewhere(k)) {
         return content;
     }
-    let hashes: Vec<String> = PATH_KEYS.iter().map(|k| targets.hash(k)).collect();
+    let hashes: Vec<String> = PATH_KEYS
+        .iter()
+        .map(|k| targets.hash_with(k, false))
+        .collect();
     sha256_hex(&format!(
-        "cplt-reviewed-v2\0{content}\0{}",
+        "cplt-reviewed-v3\0{content}\0{}",
         hashes.join("\0")
     ))
 }
@@ -1286,6 +1343,58 @@ mod tests {
         );
     }
 
+    /// A recorded root-relative deny is not satisfied by the same text in a
+    /// config anchored at a subdirectory.
+    #[test]
+    fn lapsed_deny_compares_anchored_paths() {
+        let deny = |t: &str| {
+            toml::from_str::<crate::repo_config::RepoConfig>(t)
+                .unwrap()
+                .deny
+        };
+        let mut entry = TrustEntry::default();
+        entry.accepted.deny = Some(ApprovedDeny::of(&deny("[deny]\npaths = [\"secrets\"]\n")));
+        let now = deny("[deny]\npaths = [\"secrets\"]\n");
+        let root = Path::new("/nonexistent/repo");
+        assert!(lapsed_deny(&entry, &now, root, root).is_empty());
+        assert_eq!(
+            lapsed_deny(&entry, &now, &root.join("sub"), root).paths,
+            ["secrets"]
+        );
+    }
+
+    /// The printed review hash names absolute targets: the same text and the
+    /// same relative symlink in another repository hash differently. Stored
+    /// pins of an absolute entry stay absolute too.
+    #[test]
+    fn review_hash_and_absolute_entries_are_not_checkout_relative() {
+        let make = || {
+            let (tmp, dir, _) = symlinked_read();
+            (tmp, dir)
+        };
+        let ((_t1, d1), (_t2, d2)) = (make(), make());
+        let propose = toml::from_str::<crate::repo_config::RepoConfig>(
+            "[propose.allow]\nread = [\"link\"]\n",
+        )
+        .unwrap()
+        .propose;
+        assert_ne!(
+            reviewed_hash(&propose, &Targets::take(&propose, &d1)),
+            reviewed_hash(&propose, &Targets::take(&propose, &d2))
+        );
+        let abs = |d: &Path| {
+            let p = toml::from_str::<crate::repo_config::RepoConfig>(&format!(
+                "[propose.allow]\nread = [{:?}]\n",
+                d.join("a").to_str().unwrap()
+            ))
+            .unwrap()
+            .propose;
+            Targets::take(&p, d).hash("allow.read")
+        };
+        // Same relative suffix, different absolute targets: distinct pins.
+        assert_ne!(abs(&d1), abs(&d2));
+    }
+
     /// Two worktrees with the same plain relative entry share the pin: a
     /// target inside the checkout is hashed relative to it.
     #[test]
@@ -1330,17 +1439,24 @@ mod tests {
                 .deny
         };
         let mut entry = TrustEntry::default();
-        assert!(lapsed_deny(&entry, &deny("")).is_empty());
+        assert!(lapsed_deny(&entry, &deny(""), Path::new("/r"), Path::new("/r")).is_empty());
         entry.accepted.deny = Some(ApprovedDeny::of(&deny(
             "[deny]\npaths = [\"secrets\", \"keep\"]\nenv = [\"TOKEN\"]\n",
         )));
-        let lapsed = lapsed_deny(&entry, &deny("[deny]\npaths = [\"keep\"]\n"));
+        let lapsed = lapsed_deny(
+            &entry,
+            &deny("[deny]\npaths = [\"keep\"]\n"),
+            Path::new("/r"),
+            Path::new("/r"),
+        );
         assert_eq!(lapsed.paths, ["secrets"]);
         assert_eq!(lapsed.env, ["TOKEN"]);
         assert!(
             lapsed_deny(
                 &entry,
-                &deny("[deny]\npaths = [\"keep\", \"secrets\"]\nenv = [\"TOKEN\"]\n")
+                &deny("[deny]\npaths = [\"keep\", \"secrets\"]\nenv = [\"TOKEN\"]\n"),
+                Path::new("/r"),
+                Path::new("/r"),
             )
             .is_empty()
         );

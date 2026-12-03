@@ -765,7 +765,7 @@ fn approved_repo_keys(project_dir: &Path, loaded: &repo_config::LoadedRepoConfig
     if !trust::approved_path_matches(&entry, project_dir) {
         return Vec::new();
     }
-    trust::approved_for(&entry, &loaded.config.propose, &loaded.dir)
+    trust::approved_for_targets(&entry, &loaded.config.propose, &loaded.targets)
 }
 
 fn resolved_values(

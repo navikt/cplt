@@ -2168,15 +2168,6 @@ fn checked_repo_allow_path(
         .ok()
 }
 
-fn repo_allow_path(path_str: &str, config_dir: &Path, key: &str) -> Result<PathBuf, String> {
-    check_repo_allow_path(
-        path_str,
-        resolve_repo_path(path_str, config_dir),
-        config_dir,
-        key,
-    )
-}
-
 /// Validate an already-resolved proposal target.
 fn check_repo_allow_path(
     path_str: &str,
@@ -2238,26 +2229,36 @@ fn check_repo_allow_path(
 /// [`checked_repo_allow_path`] refuses and refuses to start on one
 /// [`crate::sandbox::validate_grant_path`] refuses, so a proposal either
 /// check fails must never be written or approved.
+/// [`repo_proposal_refusals`] over an already-resolved snapshot, so what is
+/// validated is what is shown, pinned and granted.
+pub fn repo_proposal_refusals_targets(
+    targets: &crate::trust::Targets,
+    home: &Path,
+) -> Vec<(&'static str, String, String)> {
+    let mut out = Vec::new();
+    for key in crate::trust::PATH_KEYS {
+        for (entry, resolved) in targets.entries(key) {
+            let checked = check_repo_allow_path(
+                entry,
+                resolved.to_path_buf(),
+                targets.dir(),
+                &format!("propose.{key}"),
+            )
+            .and_then(|p| crate::sandbox::validate_grant_path(key, &p, home));
+            if let Err(reason) = checked {
+                out.push((key, entry.to_string(), reason));
+            }
+        }
+    }
+    out
+}
+
 pub fn repo_proposal_refusals(
     propose: &crate::repo_config::ProposeSection,
     config_dir: &Path,
     home: &Path,
 ) -> Vec<(&'static str, String, String)> {
-    let mut out = Vec::new();
-    for (key, entries) in [
-        ("allow.read", &propose.allow.read),
-        ("allow.write", &propose.allow.write),
-        ("allow.socket", &propose.allow.socket),
-    ] {
-        for entry in entries {
-            let checked = repo_allow_path(entry, config_dir, &format!("propose.{key}"))
-                .and_then(|p| crate::sandbox::validate_grant_path(key, &p, home));
-            if let Err(reason) = checked {
-                out.push((key, entry.clone(), reason));
-            }
-        }
-    }
-    out
+    repo_proposal_refusals_targets(&crate::trust::Targets::take(propose, config_dir), home)
 }
 
 /// Drop ANSI SGR sequences (`ESC [ ... m`), the only ones `ui` emits.

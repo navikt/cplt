@@ -235,6 +235,11 @@ pub enum RepoConfigSource {
 #[derive(Debug)]
 pub struct LoadedRepoConfig {
     pub config: RepoConfig,
+    /// Where the proposed paths resolved, taken once at load. Every consumer
+    /// (display, status, validation, printed hash, pin, grant) reads this
+    /// snapshot, so none can see a different target than another; a caller
+    /// that saves re-takes it and refuses if the paths moved.
+    pub targets: crate::trust::Targets,
     pub source: RepoConfigSource,
     /// The directory the `.cplt.toml` was read from — the anchor for its
     /// relative paths. This is NOT always `project_dir`: `git cat-file blob
@@ -304,10 +309,12 @@ pub fn load_repo_config(project_dir: &Path) -> Result<Option<LoadedRepoConfig>, 
     if let Some(content) = read_from_git_head(project_dir)? {
         let config = parse_repo_config(&content)?;
         validate_repo_config(&config)?;
+        let dir = canonical(git_toplevel(project_dir).unwrap_or_else(|| project_dir.to_path_buf()));
         return Ok(Some(LoadedRepoConfig {
+            targets: crate::trust::Targets::take(&config.propose, &dir),
             config,
             source: RepoConfigSource::GitHead,
-            dir: canonical(git_toplevel(project_dir).unwrap_or_else(|| project_dir.to_path_buf())),
+            dir,
             propose_dropped: false,
         }));
     }
@@ -340,12 +347,14 @@ pub fn load_repo_config(project_dir: &Path) -> Result<Option<LoadedRepoConfig>, 
     // approved by a caller that forgets (#206).
     let propose_dropped = !proposed_keys(&config.propose).is_empty();
     config.propose = config.propose.tightenings_only();
+    // The working-tree fallback reads `<project_dir>/.cplt.toml`
+    // literally, so here the project dir *is* the config's directory.
+    let dir = canonical(project_dir.to_path_buf());
     Ok(Some(LoadedRepoConfig {
+        targets: crate::trust::Targets::take(&config.propose, &dir),
         config,
         source: RepoConfigSource::WorkingTree,
-        // The working-tree fallback reads `<project_dir>/.cplt.toml`
-        // literally, so here the project dir *is* the config's directory.
-        dir: canonical(project_dir.to_path_buf()),
+        dir,
         propose_dropped,
     }))
 }
