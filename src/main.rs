@@ -2014,10 +2014,9 @@ fn merge_tool_path_env_overrides(
         if !cplt::sandbox::tool_override_path_is_safe(&path, home) {
             let key = format!("{}\0unsafe", path.display());
             warn_once(
-                home,
-                "tool-dirs",
                 &format!("tooldir-{}", ovr.name),
                 &key,
+                &tool_dir_short(home, ovr.name, &path, None),
                 &format!(
                     "Ignoring {} = {}: resolves to an unsafe root or HOME and would defeat the sandbox",
                     ovr.name,
@@ -2066,10 +2065,9 @@ fn merge_tool_path_env_overrides(
                 let fix = tool_dir_grant_fix(home, &path, kind, ovr.name, &hint_roots);
                 let key = format!("{}\0outside-{kind}", path.display());
                 warn_once(
-                    home,
-                    "tool-dirs",
                     &format!("tooldir-{}", ovr.name),
                     &key,
+                    &tool_dir_short(home, ovr.name, &path, Some(&format!("allow.{kind}"))),
                     &format!(
                         "Ignoring {} = {}: an env-set tool dir is granted only when it is a directory \
                  under ~/.cache, ~/Library/Caches (not a personal-app cache), another cplt \
@@ -2090,10 +2088,9 @@ fn merge_tool_path_env_overrides(
         if let Some(prot) = protected {
             let key = format!("{}\0protected", path.display());
             warn_once(
-                home,
-                "tool-dirs",
                 &format!("tooldir-{}", ovr.name),
                 &key,
+                &tool_dir_short(home, ovr.name, &path, None),
                 &format!(
                     "Ignoring {} = {}: it reaches {}, which the sandbox protects, so no grant is \
              added and writes there stay denied. Point {} at a directory outside it: {}",
@@ -2114,10 +2111,9 @@ fn merge_tool_path_env_overrides(
         {
             let key = format!("{}\0readonly", path.display());
             warn_once(
-                home,
-                "tool-dirs",
                 &format!("tooldir-{}", ovr.name),
                 &key,
+                &tool_dir_short(home, ovr.name, &path, None),
                 &format!(
                     "Ignoring {var} = {}: it overlaps {ro}, which sandbox.readonly_host_tool_paths \
              keeps read-only, so no grant is added. Point {var} at a directory that is not \
@@ -2535,15 +2531,87 @@ fn deny_unknown(config: &repo_config::RepoConfig) -> String {
         .join(", deny.")
 }
 
-/// Print `msg` once per change (#1314): only when `key` differs from what was
-/// last shown for `topic` in `scope`, and on every launch under `--verbose`.
-/// nav-pilot passes these lines through unchanged, so a notice that repeats
-/// on every launch drowns the ones that need action. State lives in cplt's
-/// state dir, which the sandbox denies; a broken record only re-shows.
-fn warn_once(home: &Path, scope: &str, topic: &str, key: &str, msg: &str) {
-    if cplt::launch_state::changed_scoped(home, scope, topic, key) || ui::verbose() {
-        ui::warn(msg);
+/// A once-per-change launch notice (#1314), held until the state dir has
+/// been validated: a record read before that could sit in a tree the agent
+/// writes, and silence the first showing.
+struct OnceNotice {
+    topic: String,
+    key: String,
+    short: String,
+    full: String,
+}
+
+static PENDING_NOTICES: std::sync::Mutex<Vec<OnceNotice>> = std::sync::Mutex::new(Vec::new());
+
+/// Queue a notice: printed by [`flush_notices`] when what `topic` holds for
+/// the launch repository changed since it was last shown. All keys queued for one topic
+/// form its record together, so the entries of a list value (`GOPATH=/a:/b`)
+/// neither overwrite each other nor re-show while unchanged.
+fn warn_once(topic: &str, key: &str, short: &str, full: &str) {
+    if let Ok(mut q) = PENDING_NOTICES.lock() {
+        q.push(OnceNotice {
+            topic: topic.to_string(),
+            key: key.to_string(),
+            short: short.to_string(),
+            full: full.to_string(),
+        });
     }
+}
+
+/// Print the queued notices. `validated`: the state dir passed
+/// `pin_state_out_of_grants` and `prepare`, so records may be read and
+/// written; otherwise every notice prints and no state is touched.
+/// `--verbose` prints the full text of every notice on every launch.
+/// nav-pilot passes these lines through unchanged, so a notice that repeats
+/// on every launch drowns the ones that need action. A broken record only
+/// re-shows.
+///
+/// Keyed by repository identity (`trust::repo_fingerprint`), so every
+/// checkout and worktree of one repository shares the record, and another
+/// repository's first showing is its own.
+fn flush_notices(home: &Path, project_dir: &Path, validated: bool) {
+    let scope = format!("repo:{}", trust::repo_fingerprint(project_dir));
+    let queued = PENDING_NOTICES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    let mut groups: Vec<(&str, Vec<&OnceNotice>)> = Vec::new();
+    for n in &queued {
+        match groups.iter_mut().find(|(t, _)| *t == n.topic) {
+            Some(g) => g.1.push(n),
+            None => groups.push((&n.topic, vec![n])),
+        }
+    }
+    for (topic, notices) in groups {
+        let mut keys: Vec<&str> = notices.iter().map(|n| n.key.as_str()).collect();
+        keys.sort_unstable();
+        keys.retain(|k| !k.is_empty());
+        let changed =
+            !validated || cplt::launch_state::changed_scoped(home, &scope, topic, &keys.join("\n"));
+        if changed || ui::verbose() {
+            // An empty notice only marks the topic as seen with nothing to say.
+            for n in notices.into_iter().filter(|n| !n.short.is_empty()) {
+                ui::warn(if ui::verbose() { &n.full } else { &n.short });
+            }
+        }
+    }
+}
+
+/// `path` with the home prefix written as `~`, for a one-line notice.
+fn tilde(home: &Path, path: &Path) -> String {
+    path.strip_prefix(home).map_or_else(
+        |_| path.to_string_lossy().escape_debug().to_string(),
+        |rest| format!("~/{}", rest.to_string_lossy().escape_debug()),
+    )
+}
+
+/// The short tool-dir line (#1314); `grant` names the key that would allow it.
+fn tool_dir_short(home: &Path, var: &str, path: &Path, grant: Option<&str>) -> String {
+    let allow = grant.map_or(String::new(), |g| format!(" To allow it: add it to {g}."));
+    format!(
+        "Ignoring {var} ({}): no access added.{allow} Details: cplt --verbose",
+        tilde(home, path)
+    )
 }
 
 /// The one line for an approved `.cplt.toml` key whose path now resolves
@@ -2551,8 +2619,8 @@ fn warn_once(home: &Path, scope: &str, topic: &str, key: &str, msg: &str) {
 /// re-approves that key alone.
 fn lapsed_key_notice(key: &str) -> String {
     format!(
-        ".cplt.toml {key}: a path now resolves somewhere other than when it was approved, \
-         so it is not applied. Review with `cplt trust`, re-approve with `cplt trust accept {key}`"
+        "{key} in .cplt.toml now points somewhere other than what you approved, so it is not \
+         used. Approve again: cplt trust accept {key}"
     )
 }
 
@@ -3960,23 +4028,22 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                         .cloned()
                         .collect();
                 }
-                // Once per change, keyed by repository identity so every
-                // checkout and worktree shares it. Not behind `quiet`: the
-                // key is not applied, and the line says how to restore it.
-                // Recorded empty too, so a lapse that returns shows again.
-                if !cli.doctor {
-                    let state = format!(
-                        "{}\0{}",
-                        lapsed_keys.join(","),
-                        trust::reviewed_hash(&loaded.config.propose, &loaded.config.deny, targets)
-                    );
-                    let scope = format!("repo:{}", trust::repo_fingerprint(&project_dir));
-                    let changed =
-                        cplt::launch_state::changed_scoped(&home_dir, &scope, "lapsed", &state);
-                    if changed || ui::verbose() {
-                        for key in &lapsed_keys {
-                            ui::warn(&lapsed_key_notice(key));
-                        }
+                // Once per change (#1314), queued until the state dir is
+                // validated. Not behind `quiet`: the key is not applied, and
+                // the line says how to restore it. Only the repository the
+                // approval is bound to updates the record, with the
+                // checkout-relative pin so worktrees agree; an empty set is
+                // recorded too, so a lapse that returns shows again.
+                if !cli.doctor && entry.is_some() && matches!(verdict, trust::Verdict::Status(_)) {
+                    warn_once("lapsed", "", "", "");
+                    for key in &lapsed_keys {
+                        let short = lapsed_key_notice(key);
+                        warn_once(
+                            "lapsed",
+                            &format!("{key}\0{}", targets.shared_pin(key)),
+                            &short,
+                            &format!("{short}. Review first: cplt trust"),
+                        );
                     }
                 }
                 let proposes_nothing =
@@ -5979,6 +6046,13 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             mcp_probe: mcp_status.is_some(),
         },
     )?;
+    // Inspect-only runs skip the state-dir check: they print every notice
+    // and touch no state (#1314).
+    flush_notices(
+        &home_dir,
+        &project_dir,
+        !cli.print_profile && mcp_status.is_none(),
+    );
     // Only after `prepare` validated the state dir: no launch-state read or
     // write before that. Inspect-only runs skip that check, so no hint there.
     if !resolved.quiet && !cli.print_profile && mcp_status.is_none() {
@@ -6540,6 +6614,9 @@ fn main() -> ExitCode {
     cplt::session_summary::mark_process_start();
     let cli = Cli::parse_from(args);
     let result = run(cli);
+    // A path that never reached a validated state dir (doctor, an early
+    // error) still prints its queued notices, without touching state.
+    flush_notices(Path::new(""), Path::new(""), false);
     if result.is_err() {
         cplt::session_summary::setup_failed();
     }
@@ -8187,10 +8264,9 @@ fn accept_tool_dir(
         if !quiet {
             let key = format!("{}\0protected", path.display());
             warn_once(
-                home_dir,
-                "tool-dirs",
                 &format!("tooldir-{var}"),
                 &key,
+                &tool_dir_short(home_dir, var, &path, None),
                 &format!(
                     "Ignoring {var} = {}: it resolves into protected path {}.",
                     path.to_string_lossy().escape_debug(),
@@ -8209,10 +8285,9 @@ fn accept_tool_dir(
         if !quiet && !covered {
             let key = format!("{}\0outside-sdk", path.display());
             warn_once(
-                home_dir,
-                "tool-dirs",
                 &format!("tooldir-{var}"),
                 &key,
+                &tool_dir_short(home_dir, var, &path, Some("allow.read")),
                 &format!(
                     "Ignoring {var} = {}: an env-set SDK dir is granted read only under a known SDK or tool \
              root (~/.sdkman, ~/.jdks, /usr/lib/jvm, /Library/Java, mise, asdf, ...). {}",
@@ -9694,6 +9769,8 @@ fn run_exec_command(
     if cfg!(target_os = "linux") {
         warn_shim_target_without_exec(&policy, &exec_bin);
     }
+    // After `prepare` validated the state dir (#1314); see the agent path.
+    flush_notices(&home_dir, &project_dir, !cli.print_profile);
 
     if cli.print_profile {
         println!("{}", sandbox::describe(&prepared));
@@ -14543,11 +14620,18 @@ fn recorded_trust(project_dir: &Path) -> Result<Option<RecordedTrust>, String> {
 
 /// The one line for a repository whose `.cplt.toml` cannot be used while the
 /// trust store still holds records for it.
-fn stranded_next_step(problem: &str) -> String {
-    format!(
-        "{problem} Recorded approvals stay as listed: fix or restore .cplt.toml, then run \
-         `cplt trust accept`."
-    )
+fn stranded_next_step(project_dir: &Path, problem: &str) -> String {
+    use repo_config::RepoConfigState as S;
+    let gone = matches!(
+        repo_config::repo_config_state(project_dir),
+        S::Missing | S::CommittedButMissing | S::NotAGitRepo { has_file: false }
+    );
+    let fix = if gone {
+        "restore .cplt.toml (for example: git checkout -- .cplt.toml), then run cplt trust accept"
+    } else {
+        "fix .cplt.toml, then run cplt trust accept"
+    };
+    format!("{problem} Recorded approvals stay as listed: {fix}")
 }
 
 fn print_recorded_trust(project_dir: &Path, problem: &str) -> bool {
@@ -14594,7 +14678,7 @@ fn print_recorded_trust(project_dir: &Path, problem: &str) -> bool {
             cplt::audit::escape_path(&l.path)
         );
     }
-    ui::warn(&stranded_next_step(problem));
+    ui::warn(&stranded_next_step(project_dir, problem));
     true
 }
 
@@ -14619,7 +14703,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
                 "linked": r.linked.iter().map(|l| serde_json::json!({
                     "identity": l.identity, "path": l.path,
                 })).collect::<Vec<_>>(),
-                "next": stranded_next_step(&message),
+                "next": stranded_next_step(project_dir, &message),
             }),
             Ok(None) => serde_json::Value::Null,
             Err(e) => serde_json::json!({ "error": e }),
@@ -20230,6 +20314,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
+        keys.retain(|k| !k.is_empty());
         let mut item: Vec<&str> = v["items"][0]
             .as_object()
             .unwrap()

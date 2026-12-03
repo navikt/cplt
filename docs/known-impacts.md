@@ -513,9 +513,11 @@ Ignoring GOPATH = /Users/you/work/gopath: an env-set tool dir is granted only wh
 ```
 
 The warning ends with the command to run (`allow.read` for an SDK). Run it
-once and the next launch grants the dir (#1104). The warning prints once per
-value: later launches stay silent until the variable points somewhere else or
-the reason changes. `--verbose` prints it on every launch (#1314). Or move the dir under
+once and the next launch grants the dir (#1104). A launch prints a short form once per value and repository:
+`Ignoring RUSTUP_HOME (~/.local/share/rustup): no access added. To allow it: add it to allow.read. Details: cplt --verbose`.
+Later launches stay silent until the value or the reason changes. `--verbose`
+prints the full warning on every launch (#1314). `--print-profile` and other
+inspection runs print it every time. Or move the dir under
 `~/.cache`, for example `GOPATH=~/.cache/gopath`.
 
 The paste-ready command is printed only for a plain tool dir: strictly inside
@@ -1299,7 +1301,7 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 | `git remote set-url`               | ❌ Blocked | Refused by the git guard under `protect_default_branch_only` (the default) on both platforms. `.git/config` is also write-protected on macOS, and on Linux with `sandbox.allow_git_config_write = false` |
 | `git submodule add`                | ❌ Blocked on macOS | `.gitmodules` is write-protected on macOS. Writable on Linux, same Landlock limit (supply chain vector) |
 | Creating git hooks                 | ❌ Blocked   | `.git/hooks/` is write-protected in the project, in every named repository (`--repo-dir`), in every `allow.write` grant, and in any repository nested under one, hooks run unsandboxed. On Linux this needs the Bubblewrap layer, and nested repositories are found by a bounded scan: three levels down, 20 000 directories in total, symlinks not followed. A repository deeper than that, past the cap, bare, or a nested worktree/submodule stays writable there. See [security.md](security.md) |
-| `git init` / `git clone`           | ❌ Blocked on macOS | Both write `.git/config` and `.git/hooks/`, which are protected anywhere under a writable root, so git fails with `Operation not permitted`. Clone into the session scratch dir (`$TMPDIR`), or clone outside cplt and point cplt at the result (`--repo-dir`). The agent brief says the same, so the agent does not retry. They work on Linux, also with `sandbox.allow_git_config_write = false`: a bind covers only a `.git/config` that exists at launch, so a repository created in the session stays writable |
+| `git init` / `git clone`           | ❌ Blocked on macOS | Both write `.git/config` and `.git/hooks/`, which are protected anywhere under a writable root, so git fails with `Operation not permitted`. For a read-only reference copy, clone into the session scratch dir (`$TMPDIR`); it is deleted when the session ends. For a repository you will work in, clone it outside cplt and start a new session there. The agent brief says the same, so the agent does not retry. They work on Linux, also with `sandbox.allow_git_config_write = false`: a bind covers only a `.git/config` that exists at launch, so a repository created in the session stays writable |
 | `git submodule update --init`      | ❌ Blocked on macOS | Records each submodule's URL in `.git/config`. On Linux blocked with `sandbox.allow_git_config_write = false` |
 | `git sparse-checkout init/set`     | ❌ Blocked on macOS | Writes `core.sparseCheckout` (and `config.worktree`) into the git config. On Linux blocked with `sandbox.allow_git_config_write = false` |
 | `gh pr checkout` (fork PR)         | ❌ Blocked on macOS | Adds a remote and branch tracking for the fork to `.git/config`. A PR from the same repository works. On Linux blocked with `sandbox.allow_git_config_write = false`. Check out fork PRs outside the sandbox |

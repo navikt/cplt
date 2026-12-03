@@ -10007,7 +10007,7 @@ paths = [
                 && err.contains("still enforced at launch")
                 && err.contains("secrets-dir")
                 && err.contains("allow_localhost_any")
-                && err.contains("then run `cplt trust accept`"),
+                && err.contains("restore .cplt.toml (for example: git checkout -- .cplt.toml), then run cplt trust accept"),
             "{err}"
         );
         let out = trust_cmd(&repo, &config_file)
@@ -10068,9 +10068,11 @@ paths = [
     }
 
     /// #1314: a lapsed approval gets one line naming the key and its command,
-    /// once per change, and the key stays unapplied on every launch.
+    /// once per change on a validated launch, and the key stays unapplied.
+    /// Inspection (`--print-profile`) touches no state and prints every time.
     #[test]
     fn e2e_lapsed_approval_one_line_once_per_change() {
+        require_sandbox!();
         let (repo, config_file) =
             make_trust_repo("lapse-once", "[propose.allow]\nread = [\"link\"]\n");
         for d in ["a", "b", "c"] {
@@ -10081,69 +10083,127 @@ paths = [
             std::os::unix::fs::symlink(to, repo.join("link")).unwrap();
         };
         point("a");
+        let origin = "https://example.invalid/team/lapse-once.git";
+        git_cmd(&repo)
+            .args(["remote", "add", "origin", origin])
+            .output()
+            .unwrap();
         let ok = trust_cmd(&repo, &config_file)
             .args(["trust", "accept", "--all"])
             .output()
             .expect("accept runs");
         assert!(ok.status.success(), "{ok:?}");
-        let launch = |extra: &[&str]| {
+        // A second clone of the same origin: its verdict is Foreign.
+        let clone = repo.parent().unwrap().join("clone");
+        git_cmd(repo.parent().unwrap())
+            .args(["clone", "-q", "repo", "clone"])
+            .output()
+            .unwrap();
+        git_cmd(&clone)
+            .args(["remote", "set-url", "origin", origin])
+            .output()
+            .unwrap();
+        // Its own HOME: the record must not be shared with parallel tests.
+        let home = tempfile::Builder::new()
+            .prefix(".cplt-e2e-1314-lapse-")
+            .tempdir_in(scratch_home())
+            .unwrap();
+        let run = |args: &[&str]| {
             let out = trust_cmd(&repo, &config_file)
-                .args(["--agent", "shell", "--print-profile"])
-                .args(extra)
+                .env("HOME", home.path())
+                .args(args)
                 .output()
-                .expect("profile runs");
+                .expect("cplt runs");
             (
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             )
         };
-        let line = "cplt trust accept allow.read`";
+        let launch = |extra: &[&str]| {
+            let mut a = vec!["--no-validate"];
+            a.extend_from_slice(extra);
+            a.extend(["exec", "--", "/usr/bin/true"]);
+            run(&a).1
+        };
+        let line = "allow.read in .cplt.toml now points somewhere other than what you \
+                    approved, so it is not used. Approve again: cplt trust accept allow.read";
         point("b");
         let b = std::fs::canonicalize(repo.join("b")).unwrap();
-        let (out, err) = launch(&[]);
+        let err = launch(&[]);
         assert_eq!(err.matches(line).count(), 1, "{err}");
         assert!(!err.contains("Untrusted .cplt.toml"), "{err}");
+        assert!(!err.contains("Review first"), "{err}");
+        assert!(!launch(&[]).contains(line), "second launch repeats");
+        let foreign = trust_cmd(&clone, &config_file)
+            .env("HOME", home.path())
+            .args(["--no-validate", "exec", "--", "/usr/bin/true"])
+            .output()
+            .expect("cplt runs");
+        assert!(foreign.status.success() || !foreign.stderr.is_empty());
         assert!(
-            !out.contains(b.to_str().unwrap()),
-            "lapsed grant applied: {out}"
+            !launch(&[]).contains(line),
+            "a foreign clone must not reset the record"
         );
-        let (out, err) = launch(&[]);
-        assert!(!err.contains(line), "second launch repeats: {err}");
+        let verbose = launch(&["--verbose"]);
+        assert!(verbose.contains("Review first: cplt trust"), "{verbose}");
+        for _ in 0..2 {
+            let (out, err) = run(&["--agent", "shell", "--print-profile"]);
+            assert!(err.contains(line), "inspection prints every time: {err}");
+            assert!(
+                !out.contains(b.to_str().unwrap()),
+                "lapsed grant applied: {out}"
+            );
+        }
         assert!(
-            !out.contains(b.to_str().unwrap()),
-            "lapsed grant applied: {out}"
+            !launch(&[]).contains(line),
+            "inspection must not reset the record"
         );
-        assert!(launch(&["--verbose"]).1.contains(line));
         point("c");
-        assert!(launch(&[]).1.contains(line), "a new target must show again");
+        assert!(launch(&[]).contains(line), "a new target must show again");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// #1314: an ignored tool-dir variable is named once per value.
+    /// #1314: an ignored tool-dir variable is named once per value and
+    /// repository; each entry of a list value counts on its own.
     #[test]
     fn e2e_ignored_tool_dir_notice_once_per_value() {
-        let dir = tempfile::Builder::new()
+        require_sandbox!();
+        let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-1314-")
             .tempdir_in(scratch_home())
             .unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
-        let run = |gopath: &Path, extra: &[&str]| {
-            let out = cplt_cmd()
-                .args(["--agent", "shell", "--print-profile"])
-                .args(extra)
-                .env("GOPATH", gopath)
-                .current_dir(project_dir())
-                .output()
-                .expect("cplt runs");
-            String::from_utf8_lossy(&out.stderr).contains("Ignoring GOPATH")
+        let base = std::fs::canonicalize(home.path()).unwrap();
+        let repo = |name: &str| {
+            let r = base.join(name);
+            std::fs::create_dir(&r).unwrap();
+            git_cmd(&r).args(["init", "-q"]).output().unwrap();
+            r
         };
+        let (ra, rb) = (repo("repo-a"), repo("repo-b"));
         let (one, two) = (base.join("one"), base.join("two"));
         std::fs::create_dir(&one).unwrap();
         std::fs::create_dir(&two).unwrap();
-        assert!(run(&one, &[]), "first launch must name it");
-        assert!(!run(&one, &[]), "same value must stay silent");
-        assert!(run(&one, &["--verbose"]), "--verbose shows it again");
-        assert!(run(&two, &[]), "a new value must show");
+        let pair = format!("{}:{}", one.display(), two.display());
+        let run = |dir: &Path, gopath: &str, extra: &[&str]| {
+            let out = cplt_cmd()
+                .env("HOME", &base)
+                .args(["--no-validate"])
+                .args(extra)
+                .args(["exec", "--", "/usr/bin/true"])
+                .env("GOPATH", gopath)
+                .current_dir(dir)
+                .output()
+                .expect("cplt runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            err.matches("Ignoring GOPATH").count()
+        };
+        let one_s = one.to_str().unwrap();
+        assert_eq!(run(&ra, one_s, &[]), 1, "first launch must name it");
+        assert_eq!(run(&ra, one_s, &[]), 0, "same value must stay silent");
+        assert_eq!(run(&ra, one_s, &["--verbose"]), 1, "--verbose shows it");
+        assert_eq!(run(&rb, one_s, &[]), 1, "another repository has its own");
+        assert_eq!(run(&ra, &pair, &[]), 2, "a new list value shows each entry");
+        assert_eq!(run(&ra, &pair, &[]), 0, "an unchanged list stays silent");
     }
 
     /// The `--hash` printed by `cplt trust` covers where a proposed symlink

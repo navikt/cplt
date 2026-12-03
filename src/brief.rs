@@ -353,8 +353,10 @@ pub fn generate_session_brief(facts: &BriefFacts) -> String {
         out.push_str(
             "- `git clone` or `git init` into a new directory under the project or a \
              writable grant fails with `Operation not permitted` under its `.git`: a new \
-             repository's config and hooks would run outside the sandbox. Clone into the \
-             session scratch dir (`$TMPDIR`) instead, or ask the user to clone outside cplt.\n",
+             repository's config and hooks would run outside the sandbox. For a read-only \
+             reference copy, clone into the session scratch dir (`$TMPDIR`); it is deleted \
+             when the session ends. For a repository you will work in, ask the user to \
+             clone it outside cplt and start a new session there.\n",
         );
     }
     out.push_str(
@@ -1239,7 +1241,7 @@ mod tests {
         let facts = BriefFacts::capture(&base_resolved(), Agent::Copilot, home(), &[], false);
         let md = generate_session_brief(&facts);
         assert_eq!(
-            md.contains("Clone into the session scratch dir (`$TMPDIR`)"),
+            md.contains("clone into the session scratch dir (`$TMPDIR`); it is deleted"),
             cfg!(target_os = "macos"),
             "{md}"
         );

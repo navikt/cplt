@@ -1723,9 +1723,11 @@ keys but changes a value is shown as changed, not approved.
 
 When an approved path now resolves somewhere else (a symlink was retargeted),
 the launch does not apply that key and prints one line naming it with the
-command that re-approves it, such as `cplt trust accept allow.read`. The line
-prints once per change, for every checkout and worktree of the repository;
-`--verbose` prints it on every launch. The key stays unapplied until you
+command that re-approves it:
+`allow.read in .cplt.toml now points somewhere other than what you approved, so it is not used. Approve again: cplt trust accept allow.read`.
+The line prints once per change, shared by every checkout and worktree of the
+repository; `--verbose` prints it on every launch, and `--print-profile` every
+time. The key stays unapplied until you
 re-approve it.
 
 #### Reading trust state from a script
