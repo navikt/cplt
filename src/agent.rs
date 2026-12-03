@@ -1,7 +1,7 @@
 //! Agent abstraction for different AI coding tools.
 //!
 //! cplt can sandbox multiple AI coding agents — currently GitHub Copilot CLI,
-//! OpenCode, Google Gemini CLI, Antigravity, Pi, Claude Code, and goose. Each agent has
+//! OpenCode, Antigravity, Pi, Claude Code, Goose, DSH, and a plain shell. Each agent has
 //! different binary names, config directories, and runtime requirements, but
 //! shares the same core sandbox infrastructure.
 
