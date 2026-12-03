@@ -108,7 +108,8 @@ Fake
             for r in [
                 {"id": 10, "name": "unit-tests", "status": "completed", "conclusion": "failure", "app_slug": "github-actions"},
                 {"id": 20, "name": "unit-tests", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
-                {"id": 21, "name": "integration-tests", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
+                {"id": 21, "name": "integration-tests (e2e)", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
+                {"id": 22, "name": "integration-tests (rest)", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 122, "name": "opencode-v2-e2e-2.0.24", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 123, "name": "opencode-v2-e2e-2.3.2", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 124, "name": "opencode-v2-e2e-2.4", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
@@ -121,7 +122,7 @@ Fake
                 {"id": 27, "name": "doctor-fix-e2e-own", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 28, "name": "doctor-fix-e2e-shipped", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 50, "name": "unit-tests", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
-                {"id": 51, "name": "integration-tests", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
+                {"id": 51, "name": "integration-tests (e2e)", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
             ]
         )
 
@@ -153,8 +154,9 @@ Fake
                 {"id": 10, "name": "unit-tests", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 30, "name": "unit-tests", "status": "completed", "conclusion": "failure", "app_slug": "github-actions"},
                 {"id": 40, "name": "unit-tests", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
-                {"id": 21, "name": "integration-tests", "status": "in_progress", "conclusion": None, "app_slug": "github-actions"},
-                {"id": 41, "name": "integration-tests", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
+                {"id": 21, "name": "integration-tests (e2e)", "status": "in_progress", "conclusion": None, "app_slug": "github-actions"},
+                {"id": 22, "name": "integration-tests (rest)", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
+                {"id": 41, "name": "integration-tests (e2e)", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
                 {"id": 122, "name": "opencode-v2-e2e-2.0.24", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 123, "name": "opencode-v2-e2e-2.3.2", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 124, "name": "opencode-v2-e2e-2.4", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
@@ -171,7 +173,7 @@ Fake
             errors = check_pr_body.verify_code_checks("navikt/cplt", "abcdef1234567")
         self.assertEqual(len(errors), 3)
         self.assertTrue(any("'unit-tests' did not succeed" in e for e in errors))
-        self.assertTrue(any("'integration-tests' is still in_progress" in e for e in errors))
+        self.assertTrue(any("'integration-tests (e2e)' is still in_progress" in e for e in errors))
         self.assertTrue(any("'linux-integration-tests' has not started" in e for e in errors))
 
     def test_verify_code_checks_waits_for_pending_code_run(self):

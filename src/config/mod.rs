@@ -33,8 +33,9 @@ pub use error::{ConfigError, IN_SANDBOX_HINT, is_absent};
 pub use loading::{exec_tool_dir_warning, repo_proposal_refusals};
 pub use local::{
     is_local_path_key, linked_identities, list_local, load_local, local_dir, local_path,
-    local_write_path, parse_local_doc, resolve_path_entry, resolve_path_entry_for_removal,
-    set_linked_identity, stamp_local_header, validate_local_document,
+    local_write_path, parse_local_doc, remove_repo_dir, remove_repo_dir_keyed, resolve_path_entry,
+    resolve_path_entry_for_removal, set_linked_identity, stamp_local_header,
+    validate_local_document,
 };
 pub use managed::{
     MANAGED_CONFIG_ENV, ManagedConfig, ManagedSnapshot, TRUSTED_DIR, UNSETTLED_MANAGED_WARNING,
@@ -46,7 +47,7 @@ pub(crate) use path::strip_nofollow;
 pub use path::{
     CustomConfigVerdict, allow_path_credential_hop, approval_dirs, approval_file,
     classify_custom_config, collapse_tilde, config_dir, config_path, credential_hop_message,
-    default_config_contents, expand_tilde, xdg_config_root,
+    default_config_contents, expand_tilde, find_approval_file, xdg_config_root,
 };
 pub use path::{
     NOFOLLOW_LINK_MESSAGE, canonicalize_deepest, canonicalize_strict, is_display_unsafe,
@@ -66,4 +67,6 @@ pub use types::{
     Preset, ProxyConfig, RepoGrant, RepoSummaryRow, Resolved, ResolvedPushRule, SandboxConfig,
     SubscriptionsConfig, UnknownCommandPolicy,
 };
-pub use validation::{ConfigDiagnostic, DiagnosticLevel, validate_config};
+pub use validation::{
+    ConfigDiagnostic, DiagnosticLevel, strict_cache_grant_refusals, validate_config,
+};

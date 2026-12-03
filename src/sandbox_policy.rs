@@ -1717,6 +1717,51 @@ pub(super) const DENIED_CACHE_PREFIXES: &[&str] = &[
     "Safari",
 ];
 
+/// `sandbox.strict_macos_reads`: further personal-app caches denied only with
+/// the key on, so the default profile stays byte-identical (staged rollout,
+/// #264). With the key off an explicit grant on one of these still works.
+pub(super) const STRICT_CACHE_PREFIXES: &[&str] = &[
+    "com.microsoft.edgemac",
+    "com.brave.",
+    "com.tinyspeck.",      // Slack
+    "company.thebrowser.", // Arc
+    "com.1password.",
+    "Microsoft Edge",
+    "BraveSoftware",
+];
+
+/// `sandbox.strict_macos_reads`: the preference domains `user-preference-read`
+/// stays open for. The global domain carries locale and keyboard settings every
+/// process reads; the Security and CFNetwork domains back keychain lookups and
+/// TLS/proxy settings. Any other application's domain is denied, so cfprefsd
+/// does not hand out another app's settings past the file denies.
+pub(super) const STRICT_PREFERENCE_DOMAINS: &[&str] = &[
+    "kCFPreferencesAnyApplication",
+    "com.apple.security",
+    "com.apple.CFNetwork",
+];
+
+/// The [`DENIED_CACHE_PREFIXES`] entry a path under `~/Library/Caches` falls
+/// in, if any. Compared case-insensitively, as Seatbelt matches the regex.
+#[cfg(target_os = "macos")]
+pub fn denied_cache_prefix(home: &Path, p: &Path) -> Option<&'static str> {
+    let rest = p.strip_prefix(home.join("Library/Caches")).ok()?;
+    let first = rest
+        .components()
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .to_lowercase();
+    if first.starts_with("com.apple.dt.") {
+        return None;
+    }
+    DENIED_CACHE_PREFIXES
+        .iter()
+        .chain(STRICT_CACHE_PREFIXES)
+        .copied()
+        .find(|pre| first.starts_with(&pre.to_lowercase()))
+}
+
 /// System files that tools commonly need (SSL certs, resolv.conf, etc.)
 pub(super) const SYSTEM_READ_FILES: &[&str] = &[
     "/private/etc/ssl",
@@ -8058,5 +8103,42 @@ mod tests {
         repo_walk(&[&file], usize::MAX, has_dot_git, Some(&mut x));
         assert!(x.unreadable.is_empty(), "{:?}", x.unreadable);
         assert_eq!(x.failed, vec![file]);
+    }
+
+    /// #1269: the canonical-path arm of `is_zsh_sibling_of_home` catches both
+    /// a symlinked `$HOME` spelling and a symlink pointing at a zsh cache file.
+    #[test]
+    fn is_zsh_sibling_of_home_matches_symlinked_spellings() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("real-home");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let zcomp = home.join(".zcompdump");
+        std::fs::write(&zcomp, "").unwrap();
+
+        let home_link = root.path().join("home-link");
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+        let file_link = other.join("cache-link");
+        std::os::unix::fs::symlink(&zcomp, &file_link).unwrap();
+        let unrelated = other.join("plain");
+        std::fs::write(&unrelated, "").unwrap();
+        let unrelated_link = other.join("plain-link");
+        std::os::unix::fs::symlink(&unrelated, &unrelated_link).unwrap();
+
+        temp_env::with_var_unset("ZDOTDIR", || {
+            assert!(
+                is_zsh_sibling_of_home(&home, &home_link.join(".zcompdump")),
+                "symlinked HOME spelling must match"
+            );
+            assert!(
+                is_zsh_sibling_of_home(&home, &file_link),
+                "symlink pointing at ~/.zcompdump must match"
+            );
+            assert!(
+                !is_zsh_sibling_of_home(&home, &unrelated_link),
+                "unrelated symlink must not match"
+            );
+        });
     }
 }

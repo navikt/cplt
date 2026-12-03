@@ -101,8 +101,12 @@ pub fn local_dir() -> Option<PathBuf> {
 }
 
 fn local_file_name(project_dir: &Path) -> String {
+    file_name_for_key(&canonical_key(project_dir))
+}
+
+fn file_name_for_key(key: &str) -> String {
     use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(canonical_key(project_dir).as_bytes());
+    let hash = Sha256::digest(key.as_bytes());
     let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     format!("{name}.toml")
 }
@@ -465,6 +469,74 @@ pub fn set_linked_identity(
     )
 }
 
+/// Remove `entry` from `sandbox.repo_dirs` in `project_dir`'s local config,
+/// and its `[linked]` record. `entry` is compared after `~` expansion. Returns
+/// whether anything was removed. Edits only an existing file, like
+/// [`set_linked_identity`], so `cplt trust revoke` can withdraw a root from
+/// another checkout of the same repository without adopting its file.
+pub fn remove_repo_dir(project_dir: &Path, entry: &str) -> Result<bool, ConfigError> {
+    remove_repo_dir_keyed(&canonical_key(project_dir), entry)
+}
+
+/// [`remove_repo_dir`] for the local config keyed on `key`, a canonical
+/// checkout path recorded earlier, used verbatim. Not re-resolved: a path that
+/// now leads somewhere else through a symlink must not pick another
+/// checkout's file, and the read and the write use the same file name.
+pub fn remove_repo_dir_keyed(key: &str, entry: &str) -> Result<bool, ConfigError> {
+    let name = file_name_for_key(key);
+    let path = match super::path::find_approval_file(LOCAL_DIR, &name) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok(false),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: local_dir().unwrap_or_default().join(&name),
+                source,
+            });
+        }
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if super::error::is_absent(&e, &path) => return Ok(false),
+        Err(source) => return Err(ConfigError::Read { path, source }),
+    };
+    let mut doc =
+        raw.parse::<toml_edit::DocumentMut>()
+            .map_err(|source| ConfigError::TomlEditParse {
+                path: path.display().to_string(),
+                source,
+            })?;
+    let wanted = super::expand_tilde(entry);
+    let mut removed = Vec::new();
+    if let Some(list) = doc
+        .get_mut("sandbox")
+        .and_then(|t| t.get_mut("repo_dirs"))
+        .and_then(toml_edit::Item::as_array_mut)
+    {
+        list.retain(|v| {
+            let hit = v.as_str().is_some_and(|s| super::expand_tilde(s) == wanted);
+            if hit {
+                removed.push(v.as_str().unwrap_or_default().to_string());
+            }
+            !hit
+        });
+    }
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    if let Some(table) = doc
+        .get_mut(LINKED_TABLE)
+        .and_then(toml_edit::Item::as_table_mut)
+    {
+        for written in &removed {
+            table.remove(written);
+        }
+    }
+    // Written back where it was read: a copy in the other config root would
+    // leave the original grant in place.
+    super::editing::write_document_atomically(&path, &doc)?;
+    Ok(true)
+}
+
 /// Stamp the `[local]` header onto a document about to be written.
 ///
 /// `remote` is written through [`crate::trust::canonical_remote`], the exact
@@ -653,6 +725,7 @@ impl Config {
                     refuse_cache_exec_links: _,
                     refuse_unenforced: _,
                     deny_key_files_by_extension: _,
+                    strict_macos_reads: _,
                     protect_pnpm_config: _,
                     refuse_invalid_repo_config: _,
                     skip_untrusted_opencode_config: _,
@@ -770,6 +843,7 @@ impl Config {
             refuse_cache_exec_links,
             refuse_unenforced,
             deny_key_files_by_extension,
+            strict_macos_reads,
             protect_pnpm_config,
             refuse_invalid_repo_config,
             skip_untrusted_opencode_config,

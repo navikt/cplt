@@ -124,6 +124,8 @@ target branch:
 | `git push origin` | same, no branch in the arguments | Allowed on a feature branch, blocked on `main`/`master`, blocked if the branch cannot be resolved |
 | `git push --force origin feature/x` | `feature/x` | Blocked while `prevent_force_push` is on, which is the default |
 | `git push --force origin main` | `main` | Blocked |
+| `git push origin --delete feature/x` or `:refs/heads/feature/x` | `feature/x` | Allowed (bare name only when remote has that branch and no tag of the same name) |
+| `git push origin --delete main` or `:refs/tags/v1` | `main` / tag | Blocked |
 
 The default branch is the one the repository actually has. The guard reads it
 from the local `refs/remotes/<remote>/HEAD` symref that `git clone` and
@@ -228,6 +230,7 @@ when `sandbox.allow_git_config_write` is `false` (set in new configs).
 | `git send-pack` | Plumbing equivalent of push, also a remote write |
 | `git subtree push`, `git lfs push` | A remote write in subtree or LFS clothing. The local forms, such as `subtree add` and `lfs ls-files`, stay allowed |
 | `git push --receive-pack`, `--exec` | Picks the program that runs the push, so the guard's verdict about the remote would not bind |
+| `git --exec-path=<dir> …` | Picks the helper programs that connect to a remote. Refused while `prevent_push` is active (bare `--exec-path` only prints and is allowed). Recovery: run git without `--exec-path=…` |
 | `git push --all`, `--branches`, `--mirror`, `--tags`, `--follow-tags`, `--prune`, or a tag refspec | Updates refs a branch rule cannot bound. Refused under `protect_default_branch_only` and `allow_push` |
 | `git remote add origin …`, `git remote set-url origin …`, `git remote rename <old> origin` | Retargets the `origin` remote, which is where the gh guard reads the enforced repo scope from |
 | `git config remote.origin.url …`, `git config remote.origin.pushurl …` | Same retargeting, through config instead of the `remote` subcommand |
@@ -259,6 +262,49 @@ want the agent to be able to force-push its own branch. Force push to a default
 branch is blocked unless a `git_guard.allow_push` entry names that branch with
 `force = true`.
 
+### Branch and tag deletion
+
+Deleting a remote ref (`git push --delete` / `-d`, or a `:dst` refspec) is
+allowed for an ordinary feature branch of the launch repository, even while
+`prevent_force_push` is on, when pushes are not blocked altogether. It is
+refused for:
+
+- the default branch, `main`, or `master` (or when the default branch is unknown)
+- tags (`refs/tags/…`), other non-branch refs, wildcard refspecs, or ambiguous
+  prefixes (`refs/`, `heads/`, `tags/`)
+- any deletion under `--namespace` or `GIT_NAMESPACE`
+- a bare name (e.g. `git push origin --delete v0`) unless probing the remote's
+  push URLs confirms `refs/heads/<name>` exists and no `refs/tags/<name>` exists
+
+**Recovery:** To delete a feature branch, spell out the full branch ref:
+`git push <remote> :refs/heads/<branch>`.
+
+### Transport settings and trusted SSH pin
+
+Transport configuration can redirect where a push connects without changing the
+remote URL, so the guard records it at launch and checks it on every `git push`
+while `prevent_push` is active:
+
+- **Transport environment variables:** `GIT_SSH_COMMAND`, `GIT_SSH`,
+  `GIT_SSH_VARIANT`, `GIT_PROXY_COMMAND`, and `GIT_EXEC_PATH` are recorded at
+  launch. A push under a changed value is refused. **Recovery:** restore the
+  original value, or start a new session with the value you need.
+- **Transport git config:** `core.sshCommand`, `core.gitProxy`, `ssh.*`,
+  `http.proxy`, `http.<url>.proxy`, and `remote.<name>.proxy` are recorded at
+  launch. Under `protect_default_branch_only` or `allow_push`, a push is refused
+  if any of these changed since launch. **Recovery:** restore the setting, or
+  change it outside the sandbox and start a new session.
+- **Trusted `ssh` pin:** When no SSH program (`GIT_SSH`, `GIT_SSH_COMMAND`, or
+  `core.sshCommand`) was recorded at launch, an approved `git push` sets
+  `GIT_SSH_COMMAND` to the trusted `ssh` binary found in the system bin
+  directories at launch, so `PATH` changes inside the sandbox cannot substitute
+  `ssh` while hooks keep the caller's `PATH`. Under
+  `protect_default_branch_only`, if no trusted `ssh` was found at launch and no
+  SSH program was recorded, an SSH push (`ssh://`, `git+ssh://`, `ssh+git://`,
+  or `host:path`) is refused. **Recovery:** install `ssh` in the system bin
+  directories, set `core.sshCommand` or `GIT_SSH_COMMAND` before starting cplt,
+  or push over HTTPS.
+
 ## Allowed commands
 
 The guard holds an explicit allowlist of read-only, local-write, and
@@ -287,7 +333,8 @@ Warn mode prints the refusal and runs the command.
 has decided. This covers `-c`, `--config-env` and `GIT_CONFIG_PARAMETERS` /
 `GIT_CONFIG_KEY_<n>`. While push or force-push prevention is on, `GIT_CONFIG_GLOBAL`,
 `GIT_CONFIG_SYSTEM` and `-c include.*` / `includeIf.*` are refused too, as are `-c` keys
-that redirect a push (`remote.*`, `url.*`, `push.*`, `branch.*`). Aliases already in the
+that redirect a push or its transport (`remote.*`, `url.*`, `push.*`, `branch.*`,
+`submodule.*`, `core.sshCommand`, `core.gitProxy`, `ssh.*`, `http.*proxy`). Aliases already in the
 normal config files are unaffected.
 
 **Default-deny while push prevention is active.** An unrecognized subcommand is

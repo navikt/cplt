@@ -1428,6 +1428,11 @@ enum TrustAction {
         /// Approve all permissions without prompting.
         #[arg(long)]
         all: bool,
+
+        /// Approve only if the proposal still has this content hash, as
+        /// printed by `cplt trust` and `cplt trust show --json`.
+        #[arg(long, value_name = "CONTENT_HASH")]
+        hash: Option<String>,
     },
 
     /// Revoke trust for specific permissions.
@@ -1561,26 +1566,6 @@ struct RepoRoot {
     source: RepoDirSource,
 }
 
-/// Validate the named repository roots against the launch repository.
-///
-/// The roots are the union of `--repo-dir` flags and `sandbox.repo_dirs` from
-/// the per-repo local config (#340), deduped, flags first, order preserved. A
-/// flag *adds to* the persisted set; it never replaces it.
-///
-/// A named root is a first-class repository the agent works in, not a grant:
-/// stage 1 accepts only roots *nested* in the project directory, which already
-/// carries the filesystem access as one subtree, so naming one declares its
-/// identity and changes no file rule.
-///
-/// Every rule below reapplies to the persisted entries on every launch, not
-/// only when they are written. The file may be weeks old and the tree it names
-/// is agent-writable, so a root that was a real repository when it was written
-/// may since have become a symlink, moved, or stopped being one. Validating at
-/// write time only would be a grant that outlives its own evidence.
-///
-/// Every refusal here is a launch-time refusal on purpose. The set decides what
-/// `gh` may target and what `GH_REPO` is pinned to, so a root that is not the
-/// repository the user thinks it is would misdirect writes — the #213 shape.
 /// The first symlink met while resolving `path` hop by hop whose own location
 /// lies in `tree`, following every link's target, so `/a -> <tree>/b -> /c`
 /// is caught too. A chain over 40 links counts as a hit (fail closed).
@@ -1624,6 +1609,26 @@ fn symlink_hop_inside(path: &Path, tree: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Validate the named repository roots against the launch repository.
+///
+/// The roots are the union of `--repo-dir` flags and `sandbox.repo_dirs` from
+/// the per-repo local config (#340), deduped, flags first, order preserved. A
+/// flag *adds to* the persisted set; it never replaces it.
+///
+/// A named root is a first-class repository the agent works in, not a grant:
+/// stage 1 accepts only roots *nested* in the project directory, which already
+/// carries the filesystem access as one subtree, so naming one declares its
+/// identity and changes no file rule.
+///
+/// Every rule below reapplies to the persisted entries on every launch, not
+/// only when they are written. The file may be weeks old and the tree it names
+/// is agent-writable, so a root that was a real repository when it was written
+/// may since have become a symlink, moved, or stopped being one. Validating at
+/// write time only would be a grant that outlives its own evidence.
+///
+/// Every refusal here is a launch-time refusal on purpose. The set decides what
+/// `gh` may target and what `GH_REPO` is pinned to, so a root that is not the
+/// repository the user thinks it is would misdirect writes — the #213 shape.
 fn validate_repo_dirs(
     cli_dirs: &[PathBuf],
     local_dirs: &[String],
@@ -2513,7 +2518,11 @@ fn warn_unknown_repo_config_keys(config: &repo_config::RepoConfig, label: &str) 
     if unknown.is_empty() {
         return;
     }
-    let keys = unknown.join(", ");
+    let keys = unknown
+        .iter()
+        .map(|k| k.escape_debug().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let tightening = if repo_config::has_unknown_tightening_keys(config) {
         " At least one is under [deny], so a restriction this repository asks \
          for is NOT being applied."
@@ -3930,7 +3939,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                                     ""
                                 } else {
                                     " To approve the rest here, run `cplt trust revoke --all` \
-                                     first; that also removes the approval in that repository."
+                                     in that checkout first."
                                 };
                                 format!("{link}{rest}")
                             } else if status != trust::ApprovalStatus::Current
@@ -9091,6 +9100,7 @@ fn build_sandbox_config<'a>(
         refuse_unenforced: resolved.refuse_unenforced,
         proxy_enabled: resolved.with_proxy,
         deny_key_files_by_extension: resolved.deny_key_files_by_extension,
+        strict_macos_reads: resolved.strict_macos_reads,
         protect_pnpm_config: resolved.protect_pnpm_config,
         deny_copilot_dir_exec: resolved.deny_copilot_dir_exec,
         allow_copilot_host_persistence: resolved.allow_copilot_host_persistence,
@@ -13156,6 +13166,28 @@ fn run_config_set_via(
         return ExitCode::FAILURE;
     }
 
+    // With sandbox.strict_macos_reads on, a grant on a personal-app cache is
+    // refused at launch; refuse the write that would create that pair, in
+    // either order (#306).
+    if !unset
+        && matches!(
+            key,
+            "allow.read" | "allow.write" | "sandbox.strict_macos_reads"
+        )
+    {
+        let strict_global = local_project.is_some()
+            && config::Config::load_file()
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.config.sandbox.strict_macos_reads == Some(true));
+        let table: toml::Table = doc.to_string().parse().unwrap_or_default();
+        let refusals = config::strict_cache_grant_refusals(&table, strict_global);
+        if !refusals.is_empty() {
+            ui::error(&format!("{}\n  Nothing was written.", refusals.join("\n")));
+            return ExitCode::FAILURE;
+        }
+    }
+
     // A repository set that is already invalid must not reach the file. The
     // launch validates it on every launch and fails closed there — correct,
     // since the tree can change under a file that was valid when written — but
@@ -13454,10 +13486,7 @@ fn run_config_set_repo(
             .into_iter()
             .find(|(k, _, _)| *k == key)
         {
-            ui::error(&format!(
-                "{reason}\n  Name a specific path inside the repository, or a single file, \
-                 and run `cplt config set --repo {key}` again.\n  No changes were saved."
-            ));
+            ui::error(&format!("{reason}\n  No changes were saved."));
             return ExitCode::FAILURE;
         }
     }
@@ -14169,7 +14198,9 @@ fn run_trust_command(action: Option<TrustAction>) -> ExitCode {
 
     match action {
         TrustAction::Show { .. } => trust_show(&project_dir, &loaded),
-        TrustAction::Accept { keys, all } => trust_accept(&project_dir, &loaded, &keys, all),
+        TrustAction::Accept { keys, all, hash } => {
+            trust_accept(&project_dir, &loaded, &keys, all, hash.as_deref())
+        }
         TrustAction::Revoke { keys, all } => trust_revoke(&project_dir, &loaded, &keys, all),
     }
 }
@@ -14231,8 +14262,8 @@ fn trust_state(
                     if trust::approval_is_orphaned(t) {
                         ""
                     } else {
-                        " To approve here instead, run `cplt trust revoke --all` first; \
-                         that also removes the approval in that repository."
+                        " To approve here instead, run `cplt trust revoke --all` in that \
+                         checkout first."
                     }
                 ),
             ),
@@ -14344,7 +14375,12 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
     // The verdict describes `HEAD:.cplt.toml`; `drifted` says the working-tree
     // file is not those bytes. Only a committed file can drift: an untracked or
     // staged-only file has no HEAD copy, and is `uncommitted` instead.
-    let drifted = config_state == repo_config::RepoConfigState::Drifted;
+    let drifted = matches!(
+        config_state,
+        repo_config::RepoConfigState::Drifted
+            | repo_config::RepoConfigState::CommittedButMissing
+            | repo_config::RepoConfigState::CommittedButNotAFile
+    );
     let bare = |state: &str, message: String| {
         serde_json::json!({
             "version": 1,
@@ -14409,14 +14445,54 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
 fn spelled_with_canonical(raw: &str, dir: &Path) -> String {
     let spelled = dir.join(config::expand_tilde(raw));
     let canonical = config::canonicalize_deepest(&spelled);
+    // Repo-controlled text: never print bidi or control characters raw.
+    let shown = raw.escape_debug();
     if canonical == spelled {
-        raw.to_string()
+        shown.to_string()
     } else {
         format!(
-            "{raw}  (resolves to {})",
+            "{shown}  (resolves to {})",
             canonical.to_string_lossy().escape_debug()
         )
     }
+}
+
+/// The value lines shown under a proposed key, wherever approval is asked for
+/// or reported: `cplt trust`, the `trust accept` prompt and its summary. Paths
+/// show where they resolve; any other key falls back to the value the approval
+/// hashes ([`trust::key_value_json`]), so a key can never be listed without
+/// what approving it grants. A boolean key is its own value.
+fn proposal_value_lines(
+    project_dir: &Path,
+    loaded: &repo_config::LoadedRepoConfig,
+    trust_entry: Option<&trust::TrustEntry>,
+    key: &str,
+) -> Vec<String> {
+    let propose = &loaded.config.propose;
+    let paths = match key {
+        "allow.read" => &propose.allow.read,
+        "allow.write" => &propose.allow.write,
+        "allow.socket" => &propose.allow.socket,
+        "repos" => return proposed_repo_lines(project_dir, loaded, trust_entry),
+        _ if config::PROPOSE_BOOLS.iter().any(|r| r.key == key) => return Vec::new(),
+        _ => {
+            let detail = repo_config::propose_key_detail(propose, key, None).or_else(|| {
+                trust::key_value_json(propose, key)
+                    .map(|v| v.to_string().escape_debug().to_string())
+            });
+            return vec![detail.unwrap_or_else(|| "(value could not be read)".to_string())];
+        }
+    };
+    let mut lines: Vec<String> = paths
+        .iter()
+        .map(|p| spelled_with_canonical(p, &loaded.dir))
+        .collect();
+    if key == "allow.write" {
+        lines.extend(paths.iter().filter_map(|w| {
+            config::home_scope_write_reason(w).map(|r| format!("{} {r}", w.escape_debug()))
+        }));
+    }
+    lines
 }
 
 fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoConfig) -> ExitCode {
@@ -14520,22 +14596,8 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
             if !approved && let Some(cost) = repo_config::propose_key_cost(key) {
                 println!("{blue}[cplt]{nc}      {dim}{cost}{nc}");
             }
-            let paths = match key {
-                "allow.read" => &loaded.config.propose.allow.read,
-                "allow.write" => &loaded.config.propose.allow.write,
-                "allow.socket" => &loaded.config.propose.allow.socket,
-                _ => &Vec::new(),
-            };
-            for p in paths {
-                println!(
-                    "{blue}[cplt]{nc}      {}",
-                    spelled_with_canonical(p, &loaded.dir)
-                );
-            }
-            if key == "repos" {
-                for line in proposed_repo_lines(project_dir, loaded, trust_entry.as_ref()) {
-                    println!("{blue}[cplt]{nc}      {line}");
-                }
+            for line in proposal_value_lines(project_dir, loaded, trust_entry.as_ref(), key) {
+                println!("{blue}[cplt]{nc}      {line}");
             }
         }
     }
@@ -14551,6 +14613,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
 
     // Show actionable hint for unapproved permissions
     let has_pending = !proposed.is_empty() && !all_approved;
+    let shown_hash = trust::proposal_content_hash(&loaded.config.propose);
 
     if let Some(ref entry) = trust_entry
         && !entry.accepted.approved_at.is_empty()
@@ -14630,7 +14693,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
         println!();
         if repo_proposal_refusals(loaded).is_empty() {
             println!("{blue}[cplt]{nc}  {yellow}To approve all pending permissions:{nc}");
-            println!("{blue}[cplt]{nc}    cplt trust accept --all");
+            println!("{blue}[cplt]{nc}    cplt trust accept --all --hash {shown_hash}");
         } else {
             println!(
                 "{blue}[cplt]{nc}  {red}Fix or remove the REFUSED entries in .cplt.toml and commit \
@@ -14652,7 +14715,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
             .collect();
         if !pending_keys.is_empty() {
             println!(
-                "{blue}[cplt]{nc}    cplt trust accept {}",
+                "{blue}[cplt]{nc}    cplt trust accept --hash {shown_hash} {}",
                 pending_keys.join(" ")
             );
         }
@@ -14825,6 +14888,10 @@ fn link_proposed_repos(
         out.linked.push(trust::LinkedRepo {
             identity: identity.clone(),
             path,
+            checkout: std::fs::canonicalize(project_dir)
+                .unwrap_or_else(|_| project_dir.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
         });
     }
     out
@@ -14994,7 +15061,10 @@ fn merge_linked(
 ) -> Vec<trust::LinkedRepo> {
     let mut out = prior;
     for repo in fresh {
-        if !out.iter().any(|existing| existing.path == repo.path) {
+        if !out
+            .iter()
+            .any(|existing| existing.path == repo.path && existing.checkout == repo.checkout)
+        {
             out.push(repo);
         }
     }
@@ -15007,51 +15077,139 @@ fn merge_linked(
 /// is theirs, and revoking a repository's proposal must not take it away. That
 /// is why the approval records what it wrote rather than re-deriving it from
 /// the proposal, which may since have changed.
-fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo]) {
-    let recorded: Vec<String> = config::load_local(project_dir)
-        .ok()
-        .flatten()
-        .map(|l| l.config.sandbox.repo_dirs.clone())
-        .unwrap_or_default();
-
+/// Returns the records whose root could not be removed because a local config
+/// could not be read or written, so the caller keeps them for a retry.
+#[must_use]
+fn unlink_approved_repos(
+    project_dir: &Path,
+    linked: &[trust::LinkedRepo],
+    approved_at: &str,
+) -> Vec<trust::LinkedRepo> {
+    let mut failed = Vec::new();
     for repo in linked {
-        // Compared expanded, not as written: the local layer stores `~/…`
-        // verbatim while an approval records the canonical path, so a raw
-        // string compare would silently skip a root that is right there and
-        // report success (#496 review).
-        let wanted = config::expand_tilde(&repo.path);
-        let Some(entry) = recorded.iter().find(|e| config::expand_tilde(e) == wanted) else {
+        // The checkout the approval wrote into (#516: accept in one worktree,
+        // revoke from another). Only there: the same path linked by hand in a
+        // different checkout is that user's grant, not this approval's. A
+        // record from before `checkout` existed names no writer, so it uses the
+        // last approver and reports every other checkout still holding the root.
+        let legacy = repo.checkout.is_empty();
+        let recorded = if legacy { approved_at } else { &repo.checkout };
+        let target = approval_checkout(project_dir, Path::new(recorded));
+        let shown_root = cplt::audit::escape_path(&repo.path);
+        let removed = match target.as_deref().map(|c| {
+            // The key recorded at approval, verbatim: re-resolving the
+            // path could follow a symlink to another checkout's file.
+            let result = if legacy {
+                config::remove_repo_dir(c, &repo.path)
+            } else {
+                config::remove_repo_dir_keyed(&repo.checkout, &repo.path)
+            };
+            (c, result)
+        }) {
+            Some((c, Ok(true))) => {
+                println!(
+                    "  • unlinking {} ({shown_root}) in {}",
+                    repo.identity,
+                    cplt::audit::escape_path(&c.display().to_string())
+                );
+                true
+            }
+            Some((c, Err(e))) => {
+                ui::error(&format!(
+                    "Could not unlink {shown_root} in {}: {e}",
+                    cplt::audit::escape_path(&c.display().to_string())
+                ));
+                failed.push(repo.clone());
+                continue;
+            }
+            _ => false,
+        };
+        let mut left = Vec::new();
+        if legacy {
+            let target = target
+                .as_deref()
+                .and_then(|t| std::fs::canonicalize(t).ok());
+            for other in repo_checkouts(project_dir) {
+                if std::fs::canonicalize(&other).ok() != target && holds_root(&other, &repo.path) {
+                    left.push(other);
+                }
+            }
+        }
+        for other in &left {
+            ui::warn(&format!(
+                "{shown_root} is still linked in {}. This approval was recorded before cplt \
+                 tracked which checkout it wrote to, so it was left alone. If it is not yours, \
+                 run there: cplt config set --local sandbox.repo_dirs {shown_root} --unset",
+                cplt::audit::escape_path(&other.display().to_string())
+            ));
+        }
+        if !removed && left.is_empty() {
             // Not "already gone" — revoke cannot tell removed from renamed, and
             // asserting the safe reading is how a live grant gets reported as
             // withdrawn.
             ui::warn(&format!(
-                "{} is recorded as linked for {} but is not in this checkout's config. \
-                 If it is still in scope, remove it by path.",
-                cplt::audit::escape_path(&repo.path),
+                "{shown_root} is recorded as linked for {} but is not in the config of the \
+                 checkout that approved it. If it is still in scope, remove it by path.",
                 repo.identity
             ));
-            continue;
-        };
-        let repo = trust::LinkedRepo {
-            identity: repo.identity.clone(),
-            path: entry.clone(),
-        };
-        println!(
-            "  • unlinking {} ({})",
-            repo.identity,
-            cplt::audit::escape_path(&repo.path)
-        );
-        let _ = config::set_linked_identity(project_dir, &repo.path, None);
-        run_config_set(
-            "sandbox.repo_dirs",
-            &[repo.path.as_str()],
-            false,
-            true,
-            false,
-            false,
-            true,
-        );
+        }
     }
+    failed
+}
+
+/// The checkout whose local config an approval wrote a root into. `None` when
+/// `recorded` now holds a different repository: a revoke never edits an
+/// unrelated checkout's config. A checkout that is gone is still `recorded`:
+/// its local config is keyed on the path, so the root is removed where it was
+/// written rather than from the current checkout.
+fn approval_checkout(project_dir: &Path, recorded: &Path) -> Option<PathBuf> {
+    if recorded.as_os_str().is_empty() {
+        return Some(project_dir.to_path_buf());
+    }
+    let Ok(there) = std::fs::canonicalize(recorded) else {
+        return Some(recorded.to_path_buf());
+    };
+    if std::fs::canonicalize(project_dir).ok() == Some(there) {
+        return Some(project_dir.to_path_buf());
+    }
+    let repo = cplt::discover::verified_git_dir_of(project_dir)?;
+    (cplt::discover::verified_git_dir_of(recorded).as_ref() == Some(&repo))
+        .then(|| recorded.to_path_buf())
+}
+
+/// Every checkout of `project_dir`'s verified repository that has a local
+/// config, `project_dir` included.
+fn repo_checkouts(project_dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![project_dir.to_path_buf()];
+    let Some(repo) = cplt::discover::verified_git_dir_of(project_dir) else {
+        return out;
+    };
+    let here = std::fs::canonicalize(project_dir).ok();
+    for (_, recorded) in config::list_local() {
+        let dir = PathBuf::from(&recorded);
+        if recorded.is_empty() || std::fs::canonicalize(&dir).ok() == here {
+            continue;
+        }
+        if cplt::discover::verified_git_dir_of(&dir).as_ref() == Some(&repo) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Whether `checkout`'s local config lists `root` in `sandbox.repo_dirs`.
+fn holds_root(checkout: &Path, root: &str) -> bool {
+    let wanted = config::expand_tilde(root);
+    config::load_local(checkout)
+        .ok()
+        .flatten()
+        .is_some_and(|l| {
+            l.config
+                .sandbox
+                .repo_dirs
+                .iter()
+                .any(|e| config::expand_tilde(e) == wanted)
+        })
 }
 
 /// `cplt trust accept` when the committed `.cplt.toml` proposes nothing.
@@ -15216,6 +15374,7 @@ fn trust_accept(
     loaded: &repo_config::LoadedRepoConfig,
     keys: &[String],
     all: bool,
+    expected_hash: Option<&str>,
 ) -> ExitCode {
     // Guard: approve ONLY the committed config, so every granted permission is
     // auditable in git history and no process can inject permissions and
@@ -15236,6 +15395,17 @@ fn trust_accept(
     let proposed = repo_config::proposed_keys(&loaded.config.propose);
 
     let current_hash = trust::proposal_content_hash(&loaded.config.propose);
+    // Pins a non-interactive approval to the proposal that was reviewed: if
+    // the committed file changed after `cplt trust` printed it, refuse.
+    if let Some(h) = expected_hash
+        && h != current_hash
+    {
+        ui::error(
+            "The proposal in .cplt.toml changed since that hash was printed, so nothing was \
+             approved.\n  Run `cplt trust` again and review what it shows now.",
+        );
+        return ExitCode::FAILURE;
+    }
     let stored = trust::load_trust(project_dir);
 
     if proposed.is_empty() {
@@ -15264,22 +15434,18 @@ fn trust_accept(
     // only the keys the user approves right now. That is denial of service plus a
     // forced re-approval for the owner, never an inherited grant.
     //
-    // The recovery advice depends on `trust_revoke` having NO such check: revoking
-    // here deletes this origin's entry whatever checkout it was granted at. Adding
-    // one there would strand the user, so don't. Unconditional revoke is safe in
-    // its own right — it only ever de-escalates, and the owner re-approves against
-    // their own current proposal.
+    // `trust_revoke` applies the same rule (`trust::may_change`), so the only
+    // recovery is to revoke in the approving checkout. The same-path case lets a
+    // checkout whose layout no longer verifies rebind its own approval here.
     if let Some(t) = &stored
-        && !trust::approved_path_matches(t, project_dir)
-        && !trust::approval_is_orphaned(t)
+        && !trust::may_change(t, project_dir)
     {
         ui::error(&format!(
             "This origin is already trusted for a different repository, checked out at {}.\n  \
              Approvals are stored per origin, so approving here would overwrite that one.\n  \
              Worktrees of the approved repository do not need this — they are already\n  \
              covered. To approve here instead, drop that approval first: run\n  \
-             `cplt trust revoke --all` here, or in that checkout if it is still the\n  \
-             repository you approved.",
+             `cplt trust revoke --all` in that checkout.",
             cplt::audit::escape_path(&t.repo.path)
         ));
         return ExitCode::FAILURE;
@@ -15434,12 +15600,14 @@ fn trust_accept(
             pending.len()
         );
         println!();
+        let dim = ui::stdout_color(ui::DIM);
         for &key in &pending {
-            let detail = repo_config::propose_key_detail(&loaded.config.propose, key, None);
-            if let Some(d) = detail {
-                println!("  {yellow}•{nc} {key}: {d}");
-            } else {
-                println!("  {yellow}•{nc} {key}");
+            println!("  {yellow}•{nc} {key}");
+            if let Some(cost) = repo_config::propose_key_cost(key) {
+                println!("    {dim}{cost}{nc}");
+            }
+            for line in proposal_value_lines(project_dir, loaded, stored.as_ref(), key) {
+                println!("    {line}");
             }
             if key == "proxy.allow_private_domains" {
                 println!("    {}", repo_config::PRIVATE_DOMAINS_BROWSER_NOTE);
@@ -15610,6 +15778,9 @@ fn trust_accept(
     );
     for key in &keys_to_accept {
         println!("  • {key}");
+        for line in proposal_value_lines(project_dir, loaded, Some(&entry), key) {
+            println!("    {line}");
+        }
     }
     if keys_to_accept
         .iter()
@@ -15654,18 +15825,67 @@ fn trust_revoke(
     keys: &[String],
     all: bool,
 ) -> ExitCode {
+    // The trust file is keyed by origin, which any clone can claim. Only the
+    // repository the approval was granted in (any worktree of it), or anyone
+    // once that repository is gone, may change it: the same rule `trust accept`
+    // applies before it overwrites an entry.
+    // Loaded once, for the ownership check and the cleanup. An entry that
+    // exists but cannot be read may still apply, so that is not "nothing to
+    // revoke".
+    let stored = match trust::load_trust_checked(project_dir) {
+        Ok(stored) => stored,
+        Err(e) => {
+            ui::error(&format!(
+                "Cannot revoke: the trust entry for this repository is unreadable ({e}). \
+                 Its approvals may still apply. Fix or remove the file, then run this again."
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(t) = &stored
+        && !trust::may_change(t, project_dir)
+    {
+        ui::error(
+            "The approval on file for this origin was granted in a different repository, \
+             so it cannot be changed from here. Run cplt trust revoke --all in that checkout.",
+        );
+        return ExitCode::FAILURE;
+    }
     if all {
         // Read before the entry is deleted: the paths an approval created live
         // in it, and without them `repos` would be the only proposal key whose
         // grant outlives its own revocation.
-        let linked = trust::load_trust(project_dir)
-            .map(|t| t.accepted.linked)
-            .unwrap_or_default();
+        let Some(mut entry) = stored else {
+            ui::info("No trust entry exists for this repository.");
+            return ExitCode::SUCCESS;
+        };
+        // Unlink first: a root that could not be removed keeps its record, in
+        // an entry that approves nothing, so a retry can still remove it.
+        let failed = unlink_approved_repos(project_dir, &entry.accepted.linked, &entry.repo.path);
+        if !failed.is_empty() {
+            entry.accepted.keys.clear();
+            entry.accepted.key_hashes.clear();
+            entry.accepted.linked = failed;
+            entry.accepted.approved_at = trust::now_iso8601();
+            // Written first, then the other roots cleared: a copy left in
+            // another root would keep the old keys.
+            if let Err(e) = trust::replace_trust(project_dir, &entry) {
+                ui::error(&format!(
+                    "Failed to save trust: {e}. Nothing was revoked: the earlier approvals \
+                     may still apply. Fix the errors above and run cplt trust revoke --all again."
+                ));
+                return ExitCode::FAILURE;
+            }
+            ui::error(
+                "Revoked every permission, but some linked repositories are still linked. \
+                 Fix the error above and run cplt trust revoke --all again.",
+            );
+            return ExitCode::FAILURE;
+        }
         if let Err(e) = trust::revoke_trust(project_dir) {
             ui::error(&format!("Failed to revoke trust: {e}"));
             return ExitCode::FAILURE;
         }
-        unlink_approved_repos(project_dir, &linked);
         println!(
             "{}✓{} Revoked all trust for this repository.",
             ui::stdout_color(ui::GREEN),
@@ -15675,7 +15895,7 @@ fn trust_revoke(
     }
 
     let proposed = repo_config::proposed_keys(&loaded.config.propose);
-    let Some(mut entry) = trust::load_trust(project_dir) else {
+    let Some(mut entry) = stored else {
         ui::info("No trust entry exists for this repository.");
         return ExitCode::SUCCESS;
     };
@@ -15711,8 +15931,10 @@ fn trust_revoke(
     // without saving leaves the roots gone from the config and still recorded
     // as linked, so the next `trust accept` puts them back (#496 review).
     if unlink {
-        unlink_approved_repos(project_dir, &std::mem::take(&mut entry.accepted.linked));
+        let linked = std::mem::take(&mut entry.accepted.linked);
+        entry.accepted.linked = unlink_approved_repos(project_dir, &linked, &entry.repo.path);
     }
+    let unlink_failed = unlink && !entry.accepted.linked.is_empty();
 
     if entry.accepted.keys.is_empty() && entry.accepted.linked.is_empty() {
         // Nothing left — remove the file entirely
@@ -15728,6 +15950,13 @@ fn trust_revoke(
         }
     }
 
+    if unlink_failed {
+        ui::error(
+            "Some linked repositories are still linked. Fix the error above and run \
+             cplt trust revoke repos again.",
+        );
+        return ExitCode::FAILURE;
+    }
     let what = if removed == 0 {
         "Unlinked the repositories this approval linked.".to_string()
     } else {
@@ -16976,6 +17205,7 @@ mod tests {
         let linked = |identity: &str, path: &str| super::trust::LinkedRepo {
             identity: identity.to_string(),
             path: path.to_string(),
+            checkout: String::new(),
         };
 
         let prior = vec![linked("navikt/a", "/src/a"), linked("navikt/b", "/src/b")];
@@ -17387,6 +17617,7 @@ mod tests {
             refuse_unenforced: false,
             proxy_enabled: false,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
@@ -19962,6 +20193,50 @@ mod tests {
         assert!(err.contains("passes through a symlink"), "{err}");
     }
 
+    /// #1260: `symlink_hop_inside` fails closed on a symlink loop and resolves
+    /// relative links accurately (both outside and hopping into the tree).
+    #[test]
+    fn symlink_hop_inside_handles_loops_and_relative_links() {
+        let (_guard, root) = canonical_tempdir();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        let target = outside.join("target");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        // Symlink loop outside the tree hits the 40-hop limit and returns Some.
+        std::os::unix::fs::symlink(outside.join("loop_b"), outside.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink(outside.join("loop_a"), outside.join("loop_b")).unwrap();
+        assert!(
+            symlink_hop_inside(&outside.join("loop_a/leaf"), &project).is_some(),
+            "symlink loop must fail closed"
+        );
+
+        // Relative link wholly outside the tree is allowed.
+        std::os::unix::fs::symlink("../target", outside.join("sub/rel_ok")).unwrap();
+        assert_eq!(
+            symlink_hop_inside(&outside.join("sub/rel_ok/leaf"), &project),
+            None
+        );
+
+        // Relative link outside the tree that hops into a link inside the tree.
+        std::os::unix::fs::symlink(&target, project.join("hop")).unwrap();
+        std::os::unix::fs::symlink("../../project/hop", outside.join("sub/rel_in")).unwrap();
+        assert_eq!(
+            symlink_hop_inside(&outside.join("sub/rel_in/leaf"), &project),
+            Some(project.join("hop"))
+        );
+
+        // Relative link directly inside the tree is caught.
+        std::fs::create_dir_all(project.join("nested")).unwrap();
+        std::os::unix::fs::symlink("../../outside/target", project.join("nested/rel")).unwrap();
+        assert_eq!(
+            symlink_hop_inside(&project.join("nested/rel/leaf"), &project),
+            Some(project.join("nested/rel"))
+        );
+    }
+
     #[test]
     fn repo_dir_refuses_a_plain_directory() {
         let (_guard, project) = canonical_tempdir();
@@ -21209,6 +21484,121 @@ mod tests {
         (guard, dir, loaded)
     }
 
+    /// Every proposable value is shown wherever approval is asked for. The
+    /// fields come from the serialized `ProposeSection`, the data the approval
+    /// hashes, not a hand-written list: a new list field fails here until
+    /// `proposed_keys` names it and `proposal_value_lines` shows its value.
+    #[test]
+    fn every_proposed_value_is_shown_before_approval() {
+        fn fill(v: &mut serde_json::Value, path: &str, n: &mut u16, leaves: &mut Vec<String>) {
+            let serde_json::Value::Object(map) = v else {
+                return;
+            };
+            for (k, child) in map.iter_mut() {
+                // Unknown keys are flattened in; a default has none.
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                match child {
+                    serde_json::Value::Object(_) => fill(child, &p, n, leaves),
+                    serde_json::Value::Array(_) => {
+                        *n += 1;
+                        *child = serde_json::json!([format!("o/v{n}")]);
+                        leaves.push(p);
+                    }
+                    // Booleans are proposed only as `true`: the key is the value.
+                    _ => {}
+                }
+            }
+        }
+        let mut schema = serde_json::to_value(repo_config::ProposeSection::default()).unwrap();
+        let (mut n, mut leaves) = (1000, Vec::new());
+        fill(&mut schema, "", &mut n, &mut leaves);
+        // Number lists (ports) do not take a string: give those a number.
+        let mut propose: Option<repo_config::ProposeSection> = None;
+        for _ in 0..=leaves.len() {
+            match serde_json::from_value(schema.clone()) {
+                Ok(p) => {
+                    propose = Some(p);
+                    break;
+                }
+                Err(e) => {
+                    // serde names the offending value, which is unique per leaf.
+                    let leaf = leaves
+                        .iter()
+                        .find(|l| {
+                            let ptr = format!("/{}", l.replace('.', "/"));
+                            schema.pointer(&ptr).unwrap()[0]
+                                .as_str()
+                                .is_some_and(|v| e.to_string().contains(&format!("\"{v}\"")))
+                        })
+                        .unwrap_or_else(|| panic!("cannot fill {e}"));
+                    let ptr = format!("/{}", leaf.replace('.', "/"));
+                    let num = schema.pointer(&ptr).unwrap()[0].as_str().unwrap()[3..]
+                        .parse::<u16>()
+                        .unwrap();
+                    *schema.pointer_mut(&ptr).unwrap() = serde_json::json!([num]);
+                }
+            }
+        }
+        let propose = propose.expect("every list field fillable");
+        assert!(leaves.len() >= 9, "{leaves:?}");
+
+        let (_g, dir, mut loaded) = committed_repo_config("");
+        loaded.config.propose = propose;
+        let keys = repo_config::proposed_keys(&loaded.config.propose);
+        for leaf in &leaves {
+            let key = if leaf == "pass_env" {
+                "sandbox.pass_env"
+            } else {
+                leaf.as_str()
+            };
+            assert!(
+                keys.contains(&key),
+                "{key} is proposable but not in proposed_keys"
+            );
+            let shown = proposal_value_lines(&dir, &loaded, None, key).join("\n");
+            let v = schema
+                .pointer(&format!("/{}", leaf.replace('.', "/")))
+                .unwrap()[0]
+                .clone();
+            let want = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            assert!(shown.contains(&want), "{key}: {want} not in {shown:?}");
+        }
+    }
+
+    #[test]
+    fn displayed_paths_escape_bidi_and_control_characters() {
+        let dir = Path::new("/nonexistent-cplt-test");
+        let shown = spelled_with_canonical("a\u{202e}b\u{200b}c\n", dir);
+        assert!(!shown.chars().any(config::is_display_unsafe), "{shown:?}");
+    }
+
+    /// A deleted or symlinked working-tree file is not the committed file.
+    #[test]
+    fn missing_or_symlinked_working_file_is_not_committed() {
+        let (_g, dir, _) = committed_repo_config("[propose]\nallow_docker = true\n");
+        let file = dir.join(".cplt.toml");
+        let other = dir.join("other.toml");
+        std::fs::copy(&file, &other).unwrap();
+        assert_eq!(
+            repo_config::repo_config_state(&dir),
+            repo_config::RepoConfigState::Committed
+        );
+        std::fs::remove_file(&file).unwrap();
+        let st = repo_config::repo_config_state(&dir);
+        assert_eq!(st, repo_config::RepoConfigState::CommittedButMissing);
+        assert!(st.explain().unwrap().contains("git restore"));
+        assert_eq!(trust_show_json(&dir)["command"], serde_json::Value::Null);
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        let st = repo_config::repo_config_state(&dir);
+        assert_eq!(st, repo_config::RepoConfigState::CommittedButNotAFile);
+        assert!(st.explain().unwrap().contains("symlink"));
+        assert_eq!(trust_show_json(&dir)["command"], serde_json::Value::Null);
+    }
+
     fn approval(dir: &Path, keys: &[&str], hash: &str) -> trust::TrustEntry {
         trust::TrustEntry {
             repo: trust::approved_identity(dir, ""),
@@ -21325,10 +21715,10 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["proposed"][0]["key"], "allow_docker", "{v}");
-        // Deleted from the working tree: cplt still reads HEAD, and nothing
-        // on disk disagrees with it.
+        // Deleted from the working tree: the checkout no longer shows what
+        // HEAD proposes, so it is drift, and accept refuses it.
         std::fs::remove_file(dir.join(".cplt.toml")).unwrap();
-        assert_eq!(trust_show_json(&dir)["drifted"], false);
+        assert_eq!(trust_show_json(&dir)["drifted"], true);
 
         // Untracked, then staged but never committed: no HEAD copy to drift from.
         let (_g2, dir) = canonical_tempdir();

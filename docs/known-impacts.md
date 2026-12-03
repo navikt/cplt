@@ -150,6 +150,29 @@ the fix:
 cached, so a read-only `_npx` would break every `npx` call, MCP servers
 included.
 
+## `sandbox.strict_macos_reads` (off by default)
+
+macOS only. With this key on:
+
+- Preference reads go through only the global domain and the Security and
+  CFNetwork domains. A tool that reads another application's settings with
+  `defaults read <domain>` or `NSUserDefaults` sees the domain as not found.
+  Locale, keyboard and keychain lookups keep working.
+- `/private/var/folders` is narrowed to your own temp (`T/`) and cache (`C/`)
+  dirs. A tool that writes to the per-user state dir (`0/`) or to another
+  folder there fails with a permission error.
+- The personal-app cache denies under `~/Library/Caches` stay in force under a
+  broad grant such as `allow.read = ["~"]`. A grant that names such a cache
+  directly is refused by `cplt config set`, `cplt config validate` and the
+  launch.
+- The caches of Microsoft Edge, Brave, Slack, Arc and 1Password are denied
+  too, like those of Chrome and Firefox. With the key off they stay readable
+  and writable as before.
+- If cplt cannot resolve your temp and cache dirs (`confstr` fails), the
+  launch refuses instead of keeping all of `/private/var/folders` open.
+
+Recovery: `cplt config set sandbox.strict_macos_reads false`.
+
 ## Branch tracking is silently dropped
 
 `.git/config` is write-denied on macOS (it is a `core.hooksPath` and
@@ -963,8 +986,11 @@ Only the first link needs to be allowed, the authorize URL of the MCP gateway. T
 - At most 3 links a minute are opened.
 - Domains a teammate's `.cplt.toml` or the managed layer adds to `proxy.allow_private_domains` are also hosts the agent can open in your browser. `cplt trust` says so when you approve them, and the next launch names them once (again whenever the list changes). `cplt doctor` lists every opener host and where it came from. See [SECURITY.md](../SECURITY.md) for the silent-SSO and cookie gap this leaves.
 - Off with `sandbox.mcp_broker = false`, and not needed with `allow_browser`.
-- Linux has no host opener: the link is printed for you to open, and only during an MCP OAuth flow.
 - Known gap: with `proxy.netns` on (Linux), the browser's callback cannot reach the tool inside the sandbox's network namespace, so the login does not complete.
+
+| Platform | Behaviour | Manual step |
+| --- | --- | --- |
+| Linux | cplt cannot open a browser from the sandbox (`xdg-open` stays print-only). During an MCP OAuth flow, cplt checks the URL against the allowed hosts and prints a short note with the URL alone on its own line. | Copy the printed URL and open it in your browser manually. |
 
 ## Localhost blocking
 
@@ -1294,6 +1320,12 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 **A linked worktree of a repository outside `$HOME`:** cplt grants a worktree's shared git directory only when it is under `$HOME`. Otherwise git in the worktree fails inside the sandbox, and cplt says so at launch and in `cplt doctor`: `Not granting the shared git directory … (outside $HOME)`. Move the repository under `$HOME`, or grant the directory with `--allow-write <dir>` (or `allow.write`), which keeps its `hooks/` and `config` denied.
 
 **Commit signing:** `~/.ssh` and `~/.gnupg` are blocked, so GPG/SSH signing would fail. Rather than open private key directories, cplt injects `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` env vars that disable `commit.gpgsign` and `tag.gpgsign` inside the sandbox. Commits made by Copilot are unsigned, which is expected since users typically re-sign on merge or squash. Use `--allow-gpg-signing` to override this (see [GPG signing](#gpg-commit-signing)).
+
+## Standalone write grants on zsh cache files are refused
+
+`allow.write` on a zsh completion dump (`~/.zcompdump*`) or compiled rc file (`~/.zshrc.zwc`, `~/.zshenv.zwc`, `~/.zprofile.zwc`, `~/.zlogin.zwc`, `~/.zlogout.zwc`) in `$HOME` or `$ZDOTDIR` is now refused at `cplt config set` and at launch, even without a broader home write grant. A config that only listed `allow.write = ["~/.zcompdump"]` launched before and now fails to start.
+
+**Recovery:** remove the entry from `allow.write` (edit your config or run `cplt config set allow.write ~/.zcompdump --unset`, which removes only that entry). If you need writable completion dumps inside the sandbox, point `compinit -d` at a directory under `~/.cache` (or `$TMPDIR`) and grant that directory instead.
 
 ## Linux: missing host-persistence directories appear empty
 

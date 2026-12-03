@@ -895,6 +895,7 @@ fn landlock_policy_device_files_have_ioctl() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -2292,6 +2293,7 @@ fn key_file_extension_denies_are_lifted_for_read_inside_dependency_stores() {
         &SandboxConfig {
             extra_read: &home,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -2324,6 +2326,7 @@ fn a_deny_path_inside_a_dependency_store_beats_the_key_file_carve_out() {
         &SandboxConfig {
             extra_deny: &deny,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -2866,6 +2869,7 @@ fn base_profile_options() -> SandboxConfig<'static> {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -3663,6 +3667,7 @@ fn profile_denies_key_files_by_extension_when_enabled() {
             extra_write: &write,
             extra_read: &read,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -3705,6 +3710,7 @@ fn profile_key_file_extension_denies_escape_the_root() {
         &SandboxConfig {
             extra_read: &read,
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             ..base_profile_options()
         },
         &[],
@@ -3721,6 +3727,7 @@ fn profile_key_file_extension_denies_follow_allow_env_files() {
     let p = generate_profile(
         &SandboxConfig {
             deny_key_files_by_extension: true,
+            strict_macos_reads: false,
             allow_env_files: true,
             ..base_profile_options()
         },
@@ -4565,6 +4572,7 @@ fn allow_localhost_any_affects_both_backends() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -4649,6 +4657,7 @@ fn config_options_parity_across_backends() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -10377,6 +10386,7 @@ fn no_pasteboard_rule_when_deny_clipboard_is_off() {
             refuse_unenforced: false,
             proxy_enabled: false,
             deny_key_files_by_extension: false,
+            strict_macos_reads: false,
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             ..base_profile_options()
@@ -10585,6 +10595,7 @@ deny_nested_git = false
 readonly_host_tool_paths = false
 refuse_cache_exec_links = false
 refuse_unenforced = false
+strict_macos_reads = false
 deny_key_files_by_extension = false
 protect_pnpm_config = false
 refuse_invalid_repo_config = false
@@ -11086,6 +11097,7 @@ fn landlock_relocated_cargo_bin_is_exec_only_and_registry_is_precreated() {
         refuse_unenforced: false,
         proxy_enabled: false,
         deny_key_files_by_extension: false,
+        strict_macos_reads: false,
         protect_pnpm_config: false,
         deny_copilot_dir_exec: false,
         allow_copilot_host_persistence: false,
@@ -12782,7 +12794,6 @@ fn every_hinted_config_command_pastes_and_works() {
         "cplt config set --local sandbox.repo_dirs <dir>",
         "cplt config set --local sandbox.repo_dirs <DIR>",
         "cplt config set --local",
-        "cplt config set --repo {key}",
         "cplt config set --repo {key} true --force",
         "cplt config set --repo <key> true",
         "cplt config set --repo deny.env <VALUE>",
@@ -12956,6 +12967,135 @@ fn a_deny_path_inside_a_credential_dir_grant_keeps_the_grant_and_closes_the_chil
         last_deny > last_allow,
         "child deny must follow the re-allow\n{profile}"
     );
+}
+
+/// #1291: `cplt config set` refuses the `sandbox.strict_macos_reads` +
+/// personal-app cache grant pair in either order, and across global -> `--local`.
+#[cfg(target_os = "macos")]
+#[test]
+fn config_set_refuses_strict_macos_reads_with_personal_app_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = common::temp_repo("navikt/cplt-strict-reads-test");
+    let xdg_cfg = home.path().join(".config");
+    let xdg_data = home.path().join(".local/share");
+    let xdg_cache = home.path().join(".cache");
+    let xdg_state = home.path().join(".local/state");
+    let cfg = xdg_cfg.join("cplt/config.toml");
+
+    let run = |args: &[&str]| {
+        common::cplt_cmd()
+            .arg("config")
+            .arg("set")
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("CPLT_CONFIG", &cfg)
+            .current_dir(repo.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("cplt config set runs")
+    };
+
+    let cache = "~/Library/Caches/com.brave.Browser";
+
+    // Order 1: enable strict_macos_reads, then try to add personal-app cache grant.
+    let out = run(&["sandbox.strict_macos_reads", "true"]);
+    assert!(
+        out.status.success(),
+        "enabling strict_macos_reads alone must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read_to_string(&cfg).unwrap();
+
+    for key in ["allow.read", "allow.write"] {
+        let out = run(&[key, cache]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{key} must be refused: {stderr}");
+        assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
+        assert!(stderr.contains("Nothing was written."), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+    }
+
+    // Cross-layer: strict_macos_reads on globally, personal-app cache added via --local.
+    let out = run(&["--local", "allow.read", cache]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "--local allow.read must be refused when global strict_macos_reads is on: {stderr}"
+    );
+    assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
+    assert!(stderr.contains("Nothing was written."), "{stderr}");
+    assert!(
+        !xdg_cfg.join("cplt/local").exists(),
+        "local config file must not be created after refusal"
+    );
+
+    // Control: dev cache is still allowed with strict_macos_reads on.
+    let out = run(&["allow.read", "~/Library/Caches/go-build"]);
+    assert!(
+        out.status.success(),
+        "dev cache must be allowed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Order 2: fresh config with personal-app cache grant first, then enable strict_macos_reads.
+    std::fs::remove_file(&cfg).unwrap();
+    let out = run(&["allow.read", cache]);
+    assert!(
+        out.status.success(),
+        "cache grant with strict_macos_reads off must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read_to_string(&cfg).unwrap();
+
+    let out = run(&["sandbox.strict_macos_reads", "true"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "enabling strict_macos_reads with existing cache grant must be refused: {stderr}"
+    );
+    assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
+    assert!(stderr.contains("Nothing was written."), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+}
+
+/// #1269: `config set --repo` refuses zsh cache grants without tacking on an
+/// unrelated "inside the repository" hint.
+#[test]
+fn config_set_repo_refusal_omits_unrelated_repo_path_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = common::temp_repo("navikt/cplt-repo-hint-test");
+    let xdg_cfg = home.path().join(".config");
+    let xdg_data = home.path().join(".local/share");
+    let xdg_cache = home.path().join(".cache");
+    let xdg_state = home.path().join(".local/state");
+    let cfg = xdg_cfg.join("cplt/config.toml");
+
+    let out = common::cplt_cmd()
+        .args(["config", "set", "--repo", "allow.write", "~/.zcompdump"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("CPLT_CONFIG", &cfg)
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("cplt config set --repo runs");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must refuse: {stderr}");
+    assert!(stderr.contains("zsh caches"), "{stderr}");
+    assert!(stderr.contains("No changes were saved."), "{stderr}");
+    assert!(
+        !stderr.contains("inside the repository"),
+        "unrelated repo-path hint must not appear: {stderr}"
+    );
+    assert!(!repo.path().join(".cplt.toml").exists());
 }
 
 /// Canary for `hack/home-guard.sh`: writes to the real HOME so the guard must
