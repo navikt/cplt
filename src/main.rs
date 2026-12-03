@@ -15867,7 +15867,11 @@ fn trust_revoke(
             entry.accepted.key_hashes.clear();
             entry.accepted.linked = failed;
             entry.accepted.approved_at = trust::now_iso8601();
-            if let Err(e) = trust::save_trust(project_dir, &entry) {
+            // Every copy goes first: a copy left in the other config root
+            // would keep the old keys.
+            if let Err(e) = trust::revoke_trust(project_dir)
+                .and_then(|()| trust::save_trust(project_dir, &entry))
+            {
                 ui::error(&format!(
                     "Failed to save trust: {e}. Nothing was revoked: the earlier approvals \
                      may still apply. Fix the errors above and run cplt trust revoke --all again."

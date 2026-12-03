@@ -531,10 +531,9 @@ pub fn remove_repo_dir_keyed(key: &str, entry: &str) -> Result<bool, ConfigError
             table.remove(written);
         }
     }
-    super::editing::write_document_atomically(
-        &local_dir().ok_or(ConfigError::NoHome)?.join(&name),
-        &doc,
-    )?;
+    // Written back where it was read: a copy in the other config root would
+    // leave the original grant in place.
+    super::editing::write_document_atomically(&path, &doc)?;
     Ok(true)
 }
 

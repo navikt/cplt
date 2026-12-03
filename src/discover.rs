@@ -2070,9 +2070,14 @@ pub fn verified_git_dir_of(dir: &Path) -> Option<PathBuf> {
                 .filter(|o| o.status.success())
                 .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
             match top {
-                Some(top) => std::fs::symlink_metadata(top.join(".git"))
+                // And `dir` must be in that toplevel: with `core.worktree`
+                // set, a `.git` link elsewhere reports the real checkout.
+                Some(top) => (std::fs::symlink_metadata(top.join(".git"))
                     .is_ok_and(|m| m.is_dir())
-                    .then_some(common),
+                    && std::fs::canonicalize(dir).is_ok_and(|d| {
+                        std::fs::canonicalize(&top).is_ok_and(|t| d.starts_with(t))
+                    }))
+                .then_some(common),
                 // A bare repository: `dir` must be inside it. A `.git` link
                 // to a bare repository also has no toplevel.
                 None => std::fs::canonicalize(dir)
@@ -2715,6 +2720,28 @@ mod tests {
             verified_git_dir_of(&project),
             None,
             "nor at the link itself"
+        );
+
+        // A repository with `core.worktree` set reports its own checkout as
+        // the toplevel of any directory whose `.git` links to it.
+        let real = home.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir real");
+        assert!(git_in(&real, &["init", "-q"]), "git init");
+        assert!(
+            git_in(&real, &["config", "core.worktree", &real.to_string_lossy()]),
+            "git config"
+        );
+        let foreign = home.join("foreign");
+        std::fs::create_dir_all(&foreign).expect("mkdir foreign");
+        std::os::unix::fs::symlink(real.join(".git"), foreign.join(".git")).expect("symlink");
+        assert_eq!(
+            verified_git_dir_of(&foreign),
+            None,
+            "a link to a repository with core.worktree has no identity"
+        );
+        assert!(
+            verified_git_dir_of(&real).is_some(),
+            "the real checkout still does"
         );
         assert_eq!(
             verified_git_dir_of(&bare),
