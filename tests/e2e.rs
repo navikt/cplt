@@ -15410,8 +15410,17 @@ mod agent_stubs {
         for rel in [".gradle/wrapper", ".konan", ".cache/pre-commit"] {
             let target = h.join(rel);
             std::fs::create_dir_all(&target).unwrap();
+            // Full text is under --verbose (#1314).
             let out = cmd(&[("PIP_CACHE_DIR", &target)])
-                .args(["--agent", "shell", "--yes", "--no-proxy", "--", "-c"])
+                .args([
+                    "--verbose",
+                    "--agent",
+                    "shell",
+                    "--yes",
+                    "--no-proxy",
+                    "--",
+                    "-c",
+                ])
                 .arg(format!("echo x > '{}/f'", target.display()))
                 .output()
                 .unwrap();
@@ -15479,7 +15488,10 @@ mod agent_stubs {
             c
         };
         let warning = |var: &str, val: &std::path::Path| {
-            let out = cmd(var, val).arg("--print-profile").output().unwrap();
+            let out = cmd(var, val)
+                .args(["--verbose", "--print-profile"])
+                .output()
+                .unwrap();
             String::from_utf8_lossy(&out.stderr)
                 .lines()
                 .find(|l| l.contains(&format!("Ignoring {var} =")))
