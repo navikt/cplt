@@ -403,7 +403,7 @@ impl SettingsApp {
         if !confirmed_dangerous && !self.dangerous_changes().is_empty() {
             return Err("dangerous settings require confirmation".to_string());
         }
-        validate_pending_grants(&self.pending, &global, &local)?;
+        let warnings = validate_pending_grants(&self.pending, &global, &local)?;
         if write_repo {
             let text = repo.to_string();
             repo_config::parse_and_validate(&text)
@@ -446,7 +446,14 @@ impl SettingsApp {
         )?;
         let count = self.pending.len();
         self.pending.clear();
-        self.status = format!("Saved {count} change(s) atomically.");
+        self.status = if warnings.is_empty() {
+            format!("Saved {count} change(s) atomically.")
+        } else {
+            format!(
+                "Saved {count} change(s) atomically.\n{}",
+                warnings.join("\n")
+            )
+        };
         Ok(())
     }
 
@@ -496,11 +503,12 @@ fn validate_pending_grants(
     pending: &[PendingChange],
     global: &toml_edit::DocumentMut,
     local: &toml_edit::DocumentMut,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
     let mut touches_strict_cache = false;
+    let mut warnings = Vec::new();
     for change in pending {
         if !matches!(change.scope, Scope::Global | Scope::Local) {
             continue;
@@ -524,6 +532,40 @@ fn validate_pending_grants(
                 Err(_) => {}
             }
             crate::sandbox::validate_grant_path(&dotted, &path, &home)?;
+            let layer = if change.scope == Scope::Local {
+                crate::sandbox::GrantLayer::Local
+            } else {
+                crate::sandbox::GrantLayer::Global
+            };
+            if let Some(w) = crate::sandbox::state_ancestor_warning(&dotted, &path, &home, layer) {
+                warnings.push(w);
+            }
+            if dotted == "allow.exec" {
+                let writable = crate::sandbox::session_writable_roots(
+                    Path::new("/nonexistent-project"),
+                    &[],
+                    &[],
+                    None,
+                );
+                let tool_dirs: Vec<PathBuf> = crate::sandbox::HOME_TOOL_DIRS
+                    .iter()
+                    .filter(|d| d.write)
+                    .map(|d| home.join(d.path))
+                    .collect();
+                if let Some(tree) = writable
+                    .iter()
+                    .chain(tool_dirs.iter())
+                    .find(|t| path.starts_with(t) || t.starts_with(&path))
+                {
+                    return Err(format!(
+                        "allow.exec {val} overlaps {}, which is writable in every session.\n\
+                         A tree that is both writable and executable lets the agent drop a binary \
+                         and run it, and neither backend can subtract the write from the exec — so \
+                         the launch refuses the pair. Exec grants belong on read-only tool prefixes.",
+                        tree.display()
+                    ));
+                }
+            }
         }
         if matches!(
             (change.key.section, change.key.key),
@@ -554,7 +596,7 @@ fn validate_pending_grants(
             return Err(format!("{}\nNothing was written.", refusals.join("\n")));
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 fn apply_global_change(
@@ -1074,12 +1116,48 @@ fn run_loop(
 }
 
 fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
+    let status_lines: Vec<Line<'_>> = if app.status.is_empty() {
+        vec![Line::from("")]
+    } else {
+        app.status
+            .lines()
+            .map(|line| Line::from(line.to_string()))
+            .collect()
+    };
+    let detail = app.selected_key().map_or_else(
+        || "No matching settings.".to_string(),
+        |key| {
+            let danger = if key.dangerous {
+                " WARNING: security-sensitive."
+            } else {
+                ""
+            };
+            format!("{}.{}: {}{}", key.section, key.key, key.description, danger)
+        },
+    );
+    let mut footer_lines = Vec::with_capacity(status_lines.len() + 2);
+    footer_lines.push(Line::from(detail));
+    footer_lines.extend(status_lines);
+    footer_lines.push(Line::from(format!(
+        "Filter: {}{}  Pending: {}  [/] search [Tab] scope [Enter] toggle/edit [R] reset [Ctrl+S] save [Q] quit",
+        app.filter,
+        if app.editing_filter { "▌" } else { "" },
+        app.pending.len()
+    )));
+    let footer = Paragraph::new(footer_lines)
+        .block(Block::default().borders(Borders::ALL).title(" Details "))
+        .wrap(Wrap { trim: true });
+    // Count wrapped rows, not logical lines. line_count includes the block borders.
+    let footer_height = u16::try_from(footer.line_count(frame.area().width.saturating_sub(2)))
+        .unwrap_or(u16::MAX)
+        .min(frame.area().height / 2)
+        .max(5);
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(5),
+            Constraint::Length(footer_height),
         ])
         .split(frame.area());
     let tab_index = Scope::ALL
@@ -1181,30 +1259,7 @@ fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
     state.select(Some(app.selected.min(keys.len().saturating_sub(1))));
     frame.render_stateful_widget(table, layout[1], &mut state);
 
-    let detail = app.selected_key().map_or_else(
-        || "No matching settings.".to_string(),
-        |key| {
-            let danger = if key.dangerous {
-                " WARNING: security-sensitive."
-            } else {
-                ""
-            };
-            format!("{}.{}: {}{}", key.section, key.key, key.description, danger)
-        },
-    );
-    let footer = format!(
-        "{}\nFilter: {}{}  Pending: {}  [/] search [Tab] scope [Enter] toggle/edit [R] reset [Ctrl+S] save [Q] quit",
-        app.status,
-        app.filter,
-        if app.editing_filter { "▌" } else { "" },
-        app.pending.len()
-    );
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(detail), Line::from(footer)])
-            .block(Block::default().borders(Borders::ALL).title(" Details "))
-            .wrap(Wrap { trim: true }),
-        layout[2],
-    );
+    frame.render_widget(footer, layout[2]);
     if app.editing_value {
         let area = centered_rect(70, 20, frame.area());
         frame.render_widget(Clear, area);
@@ -1559,7 +1614,93 @@ mod tests {
             let err = app.save(true).expect_err("root path must be refused");
             assert!(err.contains("filesystem root"), "{err}");
             assert!(!app.global_path.exists());
+
+            // allow.exec on a session-writable tree is refused before write.
+            app.pending.clear();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.exec").unwrap(),
+                scope: Scope::Global,
+                value: Some("~/.npm".to_string()),
+            });
+            let err = app
+                .save(true)
+                .expect_err("allow.exec on writable tool dir must be refused");
+            assert!(err.contains("writable in every session"), "{err}");
+            assert!(!app.global_path.exists());
+
+            // allow.write on an ancestor of cplt's state dir warns in status on save.
+            app.pending.clear();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.write").unwrap(),
+                scope: Scope::Global,
+                value: Some("~/.config".to_string()),
+            });
+            app.save(true)
+                .expect("ancestor grant warns rather than refusing");
+            assert!(app.global_path.exists());
+            assert!(
+                app.status.contains("Saved 1 change(s) atomically."),
+                "{}",
+                app.status
+            );
+            assert!(
+                app.status.contains("cplt"),
+                "expected state ancestor warning: {}",
+                app.status
+            );
         });
+    }
+
+    #[test]
+    fn rendered_footer_preserves_newlines_in_status() {
+        let mut app = test_app("");
+        app.status = "Refused: strict_macos_reads = false.\nNothing was written.".to_string();
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            rendered.contains("strict_macos_reads = false."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Nothing was written."), "{rendered}");
+        assert!(
+            !rendered.contains("= false.Nothing was written."),
+            "newlines in status must not be dropped: {rendered}"
+        );
+    }
+
+    #[test]
+    fn rendered_footer_fits_wrapped_allow_exec_refusal_at_120x30() {
+        let mut app = test_app("");
+        app.filter = "allow.exec".to_string();
+        app.status =
+            "allow.exec ~/.npm overlaps /home/u/.npm, which is writable in every session.\n\
+             A tree that is both writable and executable lets the agent drop a binary \
+             and run it, and neither backend can subtract the write from the exec — so \
+             the launch refuses the pair. Exec grants belong on read-only tool prefixes."
+                .to_string();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("read-only tool prefixes."), "{rendered}");
+        assert!(rendered.contains("[Q] quit"), "{rendered}");
     }
 
     #[cfg(target_os = "macos")]
@@ -1624,6 +1765,7 @@ mod tests {
                 .expect_err("local cache grant with global strict_macos_reads must be refused");
             assert!(err.contains("sandbox.strict_macos_reads"), "{err}");
             assert!(!app.global_path.exists());
+            assert!(!home.path().join(".config/cplt/local").exists());
 
             // 4. dev cache grant with strict_macos_reads on is allowed.
             let dev_cache = format!("{}/Library/Caches/go-build", home.path().display());

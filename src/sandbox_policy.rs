@@ -8104,4 +8104,41 @@ mod tests {
         assert!(x.unreadable.is_empty(), "{:?}", x.unreadable);
         assert_eq!(x.failed, vec![file]);
     }
+
+    /// #1269: the canonical-path arm of `is_zsh_sibling_of_home` catches both
+    /// a symlinked `$HOME` spelling and a symlink pointing at a zsh cache file.
+    #[test]
+    fn is_zsh_sibling_of_home_matches_symlinked_spellings() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("real-home");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let zcomp = home.join(".zcompdump");
+        std::fs::write(&zcomp, "").unwrap();
+
+        let home_link = root.path().join("home-link");
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+        let file_link = other.join("cache-link");
+        std::os::unix::fs::symlink(&zcomp, &file_link).unwrap();
+        let unrelated = other.join("plain");
+        std::fs::write(&unrelated, "").unwrap();
+        let unrelated_link = other.join("plain-link");
+        std::os::unix::fs::symlink(&unrelated, &unrelated_link).unwrap();
+
+        temp_env::with_var_unset("ZDOTDIR", || {
+            assert!(
+                is_zsh_sibling_of_home(&home, &home_link.join(".zcompdump")),
+                "symlinked HOME spelling must match"
+            );
+            assert!(
+                is_zsh_sibling_of_home(&home, &file_link),
+                "symlink pointing at ~/.zcompdump must match"
+            );
+            assert!(
+                !is_zsh_sibling_of_home(&home, &unrelated_link),
+                "unrelated symlink must not match"
+            );
+        });
+    }
 }
