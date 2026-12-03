@@ -74,6 +74,56 @@ pub fn approval_file(sub: &str, name: &str) -> Option<PathBuf> {
     )
 }
 
+/// [`approval_file`] that tells a confirmed absence from a failed lookup:
+/// `Ok(None)` only when no root has the file and every lookup said "not
+/// found". For callers that must not treat an unreadable root as empty, such
+/// as `cplt trust revoke` deciding whether a record can be dropped.
+pub fn find_approval_file(sub: &str, name: &str) -> std::io::Result<Option<PathBuf>> {
+    find_in_dirs(&approval_dirs(), sub, name)
+}
+
+fn find_in_dirs(dirs: &[PathBuf], sub: &str, name: &str) -> std::io::Result<Option<PathBuf>> {
+    for d in dirs {
+        let p = d.join(sub).join(name);
+        match p.symlink_metadata() {
+            Ok(_) => return Ok(Some(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A component that is a file, not a directory: nothing can be there.
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::find_in_dirs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_unreadable_root_is_an_error_not_a_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join("local")).unwrap();
+        std::fs::create_dir_all(b.join("local")).unwrap();
+        let dirs = [a.clone(), b.clone()];
+        assert_eq!(find_in_dirs(&dirs, "local", "x.toml").unwrap(), None);
+        std::fs::write(b.join("local/x.toml"), "").unwrap();
+        assert_eq!(
+            find_in_dirs(&dirs, "local", "x.toml").unwrap(),
+            Some(b.join("local/x.toml"))
+        );
+        std::fs::set_permissions(b.join("local"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = find_in_dirs(&dirs, "local", "x.toml");
+        std::fs::set_permissions(b.join("local"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            r.is_err(),
+            "an unreadable root must not read as absent: {r:?}"
+        );
+    }
+}
+
 /// `$XDG_CONFIG_HOME/cplt` as a candidate for config and approvals: `None`
 /// when state is not moved, the path is unsafe for the profile, this process
 /// pinned state out of a grant, or an earlier launch did (the

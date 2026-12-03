@@ -484,8 +484,15 @@ pub fn remove_repo_dir(project_dir: &Path, entry: &str) -> Result<bool, ConfigEr
 /// checkout's file, and the read and the write use the same file name.
 pub fn remove_repo_dir_keyed(key: &str, entry: &str) -> Result<bool, ConfigError> {
     let name = file_name_for_key(key);
-    let Some(path) = super::approval_file(LOCAL_DIR, &name) else {
-        return Ok(false);
+    let path = match super::path::find_approval_file(LOCAL_DIR, &name) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok(false),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: local_dir().unwrap_or_default().join(&name),
+                source,
+            });
+        }
     };
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,

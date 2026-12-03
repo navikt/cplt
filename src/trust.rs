@@ -260,6 +260,23 @@ pub fn load_trust(project_dir: &Path) -> Option<TrustEntry> {
     toml::from_str(&content).ok()
 }
 
+/// [`load_trust`] that tells an absent trust file from one that cannot be
+/// looked up, read or parsed. For `cplt trust revoke`, which must not report
+/// success while an entry it could not read may still apply.
+pub fn load_trust_checked(project_dir: &Path) -> Result<Option<TrustEntry>, String> {
+    let name = format!("{}.toml", repo_fingerprint(project_dir));
+    let file = crate::config::find_approval_file(TRUST_DIR, &name)
+        .map_err(|e| format!("cannot look up the trust file {name}: {e}"))?;
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    toml::from_str(&content)
+        .map(Some)
+        .map_err(|e| format!("cannot parse {}: {e}", file.display()))
+}
+
 /// Save a trust entry for a repository.
 ///
 /// Creates the trust directory if it doesn't exist.

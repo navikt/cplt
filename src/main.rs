@@ -15832,8 +15832,21 @@ fn trust_revoke(
     // repository the approval was granted in (any worktree of it), or anyone
     // once that repository is gone, may change it: the same rule `trust accept`
     // applies before it overwrites an entry.
-    if let Some(t) = trust::load_trust(project_dir)
-        && !trust::may_change(&t, project_dir)
+    // Loaded once, for the ownership check and the cleanup. An entry that
+    // exists but cannot be read may still apply, so that is not "nothing to
+    // revoke".
+    let stored = match trust::load_trust_checked(project_dir) {
+        Ok(stored) => stored,
+        Err(e) => {
+            ui::error(&format!(
+                "Cannot revoke: the trust entry for this repository is unreadable ({e}). \
+                 Its approvals may still apply. Fix or remove the file, then run this again."
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(t) = &stored
+        && !trust::may_change(t, project_dir)
     {
         ui::error(
             "The approval on file for this origin was granted in a different repository, \
@@ -15845,7 +15858,7 @@ fn trust_revoke(
         // Read before the entry is deleted: the paths an approval created live
         // in it, and without them `repos` would be the only proposal key whose
         // grant outlives its own revocation.
-        let Some(mut entry) = trust::load_trust(project_dir) else {
+        let Some(mut entry) = stored else {
             ui::info("No trust entry exists for this repository.");
             return ExitCode::SUCCESS;
         };
@@ -15858,7 +15871,11 @@ fn trust_revoke(
             entry.accepted.linked = failed;
             entry.accepted.approved_at = trust::now_iso8601();
             if let Err(e) = trust::save_trust(project_dir, &entry) {
-                ui::error(&format!("Failed to save trust: {e}"));
+                ui::error(&format!(
+                    "Failed to save trust: {e}. Nothing was revoked: the earlier approvals \
+                     may still apply. Fix the errors above and run cplt trust revoke --all again."
+                ));
+                return ExitCode::FAILURE;
             }
             ui::error(
                 "Revoked every permission, but some linked repositories are still linked. \
@@ -15879,7 +15896,7 @@ fn trust_revoke(
     }
 
     let proposed = repo_config::proposed_keys(&loaded.config.propose);
-    let Some(mut entry) = trust::load_trust(project_dir) else {
+    let Some(mut entry) = stored else {
         ui::info("No trust entry exists for this repository.");
         return ExitCode::SUCCESS;
     };

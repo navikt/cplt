@@ -47,7 +47,7 @@ pub(crate) use path::strip_nofollow;
 pub use path::{
     CustomConfigVerdict, allow_path_credential_hop, approval_dirs, approval_file,
     classify_custom_config, collapse_tilde, config_dir, config_path, credential_hop_message,
-    default_config_contents, expand_tilde, xdg_config_root,
+    default_config_contents, expand_tilde, find_approval_file, xdg_config_root,
 };
 pub use path::{
     NOFOLLOW_LINK_MESSAGE, canonicalize_deepest, canonicalize_strict, is_display_unsafe,

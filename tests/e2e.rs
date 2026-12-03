@@ -8323,6 +8323,64 @@ paths = [
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// A trust file that exists but cannot be parsed is not "nothing to
+    /// revoke": its approvals may still apply.
+    #[test]
+    fn e2e_revoke_fails_on_an_unreadable_trust_file() {
+        let (repo, _wt, config_file) = revoke_scope_fixture("scope-badtrust");
+        run_ok(&repo, &config_file, &["trust", "accept", "repos"]);
+        let trust_dir = config_file.parent().unwrap().join("trust");
+        let file = std::fs::read_dir(&trust_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "toml"))
+            .expect("trust file");
+        std::fs::write(&file, "[[[ not toml\n").unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "revoke", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "an unreadable entry must not read as revoked"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Unlinking fails and the cleared entry cannot be saved either: revoke
+    /// must not claim it revoked anything.
+    #[cfg(unix)]
+    #[test]
+    fn e2e_revoke_does_not_claim_success_when_the_entry_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _wt, config_file) = revoke_scope_fixture("scope-nosave");
+        run_ok(&repo, &config_file, &["trust", "accept", "repos"]);
+        let cfg = config_file.parent().unwrap();
+        let local = std::fs::read_dir(cfg.join("local"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("e2e-model")))
+            .expect("local config");
+        let good = std::fs::read_to_string(&local).unwrap();
+        std::fs::write(&local, format!("{good}\n[[[ not toml\n")).unwrap();
+        let trust_dir = cfg.join("trust");
+        std::fs::set_permissions(&trust_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "revoke", "--all"])
+            .output()
+            .unwrap();
+        std::fs::set_permissions(&trust_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("Revoked every permission") && stderr.contains("may still apply"),
+            "{stderr}"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// A linked record from before `checkout` was recorded names no writer.
     /// Revoke must say where the root is still linked instead of staying quiet.
     #[test]
