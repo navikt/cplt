@@ -2541,10 +2541,7 @@ fn deny_unknown(config: &repo_config::RepoConfig) -> String {
 /// on every launch drowns the ones that need action. State lives in cplt's
 /// state dir, which the sandbox denies; a broken record only re-shows.
 fn warn_once(home: &Path, scope: &str, topic: &str, key: &str, msg: &str) {
-    if cplt::launch_state::changed_scoped(home, scope, topic, key)
-        || ui::verbose()
-        || !msg.is_empty()
-    {
+    if cplt::launch_state::changed_scoped(home, scope, topic, key) || ui::verbose() {
         ui::warn(msg);
     }
 }
