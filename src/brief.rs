@@ -352,7 +352,7 @@ pub fn generate_session_brief(facts: &BriefFacts) -> String {
     if cfg!(target_os = "macos") {
         out.push_str(
             "- `git clone` or `git init` into a new directory under the project or a \
-             writable grant fails with `Operation not permitted` on `.git/config`: a new \
+             writable grant fails with `Operation not permitted` under its `.git`: a new \
              repository's config and hooks would run outside the sandbox. Clone into the \
              session scratch dir (`$TMPDIR`) instead, or ask the user to clone outside cplt.\n",
         );
