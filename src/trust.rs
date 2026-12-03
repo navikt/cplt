@@ -16,6 +16,12 @@ const TRUST_DIR: &str = "trust";
 /// A trust entry recording which proposals have been approved for a repo.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct TrustEntry {
+    /// [`DENY_RECORD`] for an entry the launch wrote on its own to keep a
+    /// repository's committed `[deny]` (#1306): it approves nothing, and
+    /// [`load_trust`] hides it from every approval reader. Empty for an
+    /// approval written by `cplt trust accept`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
     /// Repository identification.
     pub repo: RepoIdentity,
     /// Approved proposal keys.
@@ -120,6 +126,72 @@ pub struct AcceptedProposals {
     /// `None` for entries written before this was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny: Option<ApprovedDeny>,
+
+    /// Where each recorded `deny.paths` entry resolved when it was first
+    /// recorded (#1306): `rel:<path>` inside the checkout, so worktrees share
+    /// it, `abs:<path>` otherwise. A later symlink retarget cannot move a
+    /// recorded restriction away from what it protected: the launch enforces
+    /// the pinned target as well as the current one. Never re-pinned.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deny_targets: std::collections::BTreeMap<String, String>,
+}
+
+/// [`TrustEntry::origin`] of an entry that only records `[deny]` (#1306).
+pub const DENY_RECORD: &str = "deny-record";
+
+/// Most `[deny]` entries one record holds. Past it, new entries are not
+/// recorded (and the launch says so); recorded ones are never evicted.
+pub const MAX_RECORDED_DENY: usize = 512;
+
+impl TrustEntry {
+    /// Whether this entry only records `[deny]` and approves nothing.
+    #[must_use]
+    pub fn is_deny_record(&self) -> bool {
+        self.origin == DENY_RECORD
+    }
+}
+
+/// Whether `deny.env` may name `var` in a record. A cplt-injected hardening
+/// variable is refused: denying it would remove a protection, and a record
+/// would keep that removal after the commit that asked for it is reverted.
+#[must_use]
+pub fn deny_env_recordable(var: &str) -> bool {
+    !crate::sandbox::HARDENING_ENV_VARS
+        .iter()
+        .any(|h| h.name == var)
+        && !var.starts_with("__CPLT_")
+}
+
+/// The pin [`AcceptedProposals::deny_targets`] stores for a deny path that
+/// resolves to `target` with the checkout at `root`. `None` for a target
+/// that is not valid UTF-8: it stays recorded, unpinned.
+#[must_use]
+pub fn deny_pin(entry: &str, target: &Path, root: &Path) -> Option<String> {
+    let relative = !entry.starts_with('~') && !Path::new(entry).is_absolute();
+    match target.strip_prefix(root) {
+        Ok(rel) if relative => rel.to_str().map(|r| format!("rel:{r}")),
+        _ => target.to_str().map(|t| format!("abs:{t}")),
+    }
+}
+
+/// The target a pin from [`deny_pin`] names, for the checkout at `root`.
+#[must_use]
+pub fn pinned_target(pin: &str, root: &Path) -> Option<PathBuf> {
+    if let Some(rel) = pin.strip_prefix("rel:") {
+        Some(root.join(rel))
+    } else {
+        pin.strip_prefix("abs:").map(PathBuf::from)
+    }
+}
+
+/// Hash binding a release of recorded `[deny]` entries to exactly `released`,
+/// for `cplt trust revoke --all --hash` (#1306).
+#[must_use]
+pub fn release_hash(released: &ApprovedDeny) -> String {
+    sha256_hex(&format!(
+        "cplt-release-v1\0{}",
+        serde_json::to_string(released).unwrap_or_default()
+    ))
 }
 
 /// `[deny]` entries as recorded in an approval, sorted and deduplicated.
@@ -149,6 +221,19 @@ impl ApprovedDeny {
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.env.is_empty()
     }
+
+    /// Every entry of `a` and of `b`, sorted and deduplicated.
+    #[must_use]
+    pub fn union(a: &Self, b: &Self) -> Self {
+        let mut d = a.clone();
+        d.paths.extend(b.paths.iter().cloned());
+        d.env.extend(b.env.iter().cloned());
+        for v in [&mut d.paths, &mut d.env] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        d
+    }
 }
 
 /// The `[deny]` entries `entry` recorded that `deny` no longer has: removed
@@ -174,19 +259,47 @@ pub fn lapsed_deny(
         .map(|p| crate::config::resolve_repo_path(p, deny_dir))
         .collect();
     ApprovedDeny {
+        // Also an entry still listed whose pinned target it no longer
+        // resolves to (#1306): recording the current set releases that target.
         paths: approved
             .paths
             .iter()
-            .filter(|p| !current.contains(&crate::config::resolve_repo_path(p, root)))
+            .filter(|p| {
+                let now = crate::config::resolve_repo_path(p, root);
+                !current.contains(&now)
+                    || entry
+                        .accepted
+                        .deny_targets
+                        .get(*p)
+                        .and_then(|pin| pinned_target(pin, root))
+                        .is_some_and(|t| t != now)
+            })
             .cloned()
             .collect(),
+        // A hardening variable is never enforced from a record, so dropping
+        // it releases nothing.
         env: approved
             .env
             .iter()
-            .filter(|v| !deny.env.contains(v))
+            .filter(|v| !deny.env.contains(v) && deny_env_recordable(v))
             .cloned()
             .collect(),
     }
+}
+
+/// Record `deny` as the whole `[deny]` of `a`, with fresh target pins
+/// anchored at `root`: what `cplt trust accept` writes once the user has
+/// confirmed what it releases.
+pub fn set_deny(a: &mut AcceptedProposals, deny: ApprovedDeny, root: &Path) {
+    a.deny_targets = deny
+        .paths
+        .iter()
+        .filter_map(|p| {
+            deny_pin(p, &crate::config::resolve_repo_path(p, root), root)
+                .map(|pin| (p.clone(), pin))
+        })
+        .collect();
+    a.deny = Some(deny);
 }
 
 /// One repository linked by an approval: the identity that was approved, and
@@ -332,21 +445,28 @@ pub fn trust_dir() -> Option<PathBuf> {
     Some(config_dir.join(TRUST_DIR))
 }
 
-/// Load the trust entry for a repository.
-///
-/// Returns `None` if no trust file exists (repo has never been approved).
-pub fn load_trust(project_dir: &Path) -> Option<TrustEntry> {
-    let fingerprint = repo_fingerprint(project_dir);
-    // Either root's approval counts (#851); the resolved one first.
-    let trust_file = crate::config::approval_file(TRUST_DIR, &format!("{fingerprint}.toml"))?;
+/// Largest trust entry read. The store is outside the sandbox, but a bounded,
+/// no-follow read keeps a stray symlink or FIFO in it from hanging the launch.
+const MAX_ENTRY_BYTES: u64 = 1 << 20;
 
-    let content = std::fs::read_to_string(&trust_file).ok()?;
-    toml::from_str(&content).ok()
+/// Load the approval for a repository.
+///
+/// Returns `None` if no approval exists. A [`DENY_RECORD`] entry is not an
+/// approval and reads as `None` here: every reader that asks "what is
+/// approved" goes through this, so none can mistake a record for one (#1306).
+/// [`load_trust_checked`] returns records too.
+pub fn load_trust(project_dir: &Path) -> Option<TrustEntry> {
+    load_trust_checked(project_dir)
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_deny_record())
 }
 
-/// [`load_trust`] that tells an absent trust file from one that cannot be
-/// looked up, read or parsed. For `cplt trust revoke`, which must not report
-/// success while an entry it could not read may still apply.
+/// The trust entry for a repository, approval or [`DENY_RECORD`], telling an
+/// absent file from one that cannot be looked up, read or parsed. For
+/// `cplt trust revoke` and the recorded-`[deny]` replay, which must not treat
+/// an entry they could not read as absent. A symlink, FIFO or oversized file
+/// is refused, not followed.
 pub fn load_trust_checked(project_dir: &Path) -> Result<Option<TrustEntry>, String> {
     let name = format!("{}.toml", repo_fingerprint(project_dir));
     let file = crate::config::find_approval_file(TRUST_DIR, &name)
@@ -354,11 +474,54 @@ pub fn load_trust_checked(project_dir: &Path) -> Result<Option<TrustEntry>, Stri
     let Some(file) = file else {
         return Ok(None);
     };
-    let content = std::fs::read_to_string(&file)
-        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let content = crate::untrusted::read_untrusted(&file, MAX_ENTRY_BYTES)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?
+        .ok_or_else(|| {
+            format!(
+                "cannot read {}: not a regular file of at most {MAX_ENTRY_BYTES} bytes",
+                file.display()
+            )
+        })?;
     toml::from_str(&content)
         .map(Some)
         .map_err(|e| format!("cannot parse {}: {e}", file.display()))
+}
+
+/// Holds the per-repository lock on the trust entry until dropped.
+///
+/// Every write of an entry takes it, so the launch's automatic `[deny]`
+/// record (a read-modify-write) can never interleave with `accept` or
+/// `revoke`: a stale copy cannot put back revoked keys, and two launches
+/// cannot lose each other's additions.
+pub struct EntryLock(#[allow(dead_code)] std::fs::File);
+
+/// Take [`EntryLock`] for `project_dir`, blocking until it is free.
+pub fn lock_entry(project_dir: &Path) -> Result<EntryLock, String> {
+    let dir = trust_dir().ok_or("Cannot determine trust store directory")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create trust directory: {e}"))?;
+    lock_at(&dir.join(format!(".{}.lock", repo_fingerprint(project_dir))))
+}
+
+fn lock_at(path: &Path) -> Result<EntryLock, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    // SAFETY: `file` is an open descriptor for the duration of the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!(
+            "Cannot lock {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(EntryLock(file))
 }
 
 /// Save a trust entry for a repository.
@@ -366,23 +529,132 @@ pub fn load_trust_checked(project_dir: &Path) -> Result<Option<TrustEntry>, Stri
 /// Creates the trust directory if it doesn't exist.
 /// Uses atomic write (temp file + rename) to prevent corruption on crash.
 pub fn save_trust(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
+    let _lock = lock_entry(project_dir)?;
+    save_locked(project_dir, entry)
+}
+
+fn save_locked(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
     let dir = trust_dir().ok_or("Cannot determine trust store directory")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create trust directory: {e}"))?;
-
-    let fingerprint = repo_fingerprint(project_dir);
-    let trust_file = dir.join(format!("{fingerprint}.toml"));
-    let tmp_file = dir.join(format!(".{fingerprint}.toml.tmp"));
-
     let content =
         toml::to_string_pretty(entry).map_err(|e| format!("Cannot serialize trust entry: {e}"))?;
+    write_atomic(
+        &dir,
+        &format!("{}.toml", repo_fingerprint(project_dir)),
+        &content,
+    )
+}
 
-    // Write to temp file first, then atomically rename
-    std::fs::write(&tmp_file, &content)
-        .map_err(|e| format!("Cannot write temp trust file: {e}"))?;
-    std::fs::rename(&tmp_file, &trust_file)
-        .map_err(|e| format!("Cannot rename trust file: {e}"))?;
-
+/// Write `dir/name` through a fresh temp file (never an existing one, never
+/// through a symlink), then rename it into place.
+fn write_atomic(dir: &Path, name: &str, content: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot write temp trust file: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot rename trust file: {e}"));
+    }
     Ok(())
+}
+
+/// What [`record_deny`] did with a launch's committed `[deny]`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Recorded {
+    /// The entry is bound to another checkout (or its repository is gone):
+    /// nothing was written, and its restrictions do not apply here.
+    pub foreign: bool,
+    /// `deny.env` names not recorded because they clear cplt's hardening.
+    pub refused_env: Vec<String>,
+    /// Entries not recorded because the record is full.
+    pub over_limit: usize,
+}
+
+/// Record the committed `[deny]` of the launch repository (#1306): the record
+/// becomes its union with `deny`, so an entry a later commit drops stays
+/// enforced until `cplt trust accept` releases it by name.
+///
+/// `deny` must come from `HEAD`, never the working tree, which the agent can
+/// write. `root` anchors its relative paths. Only an entry bound to this
+/// repository is changed, and only its `[deny]` part: never its keys, linked
+/// repositories or binding. With no entry, a [`DENY_RECORD`] is created.
+pub fn record_deny(
+    project_dir: &Path,
+    deny: &crate::repo_config::DenySection,
+    root: &Path,
+) -> Result<Recorded, String> {
+    let mut out = Recorded::default();
+    let mut add = ApprovedDeny::of(deny);
+    add.env.retain(|v| {
+        let ok = deny_env_recordable(v);
+        if !ok {
+            out.refused_env.push(v.clone());
+        }
+        ok
+    });
+    // Union with nothing changes nothing: no lock, no write.
+    if add.is_empty() {
+        return Ok(out);
+    }
+    let _lock = lock_entry(project_dir)?;
+    let mut entry = match load_trust_checked(project_dir)? {
+        Some(t) if approved_path_matches(&t, project_dir) => t,
+        Some(_) => {
+            out.foreign = true;
+            return Ok(out);
+        }
+        None => TrustEntry {
+            origin: DENY_RECORD.to_string(),
+            repo: approved_identity(
+                project_dir,
+                &canonical_remote(project_dir).unwrap_or_default(),
+            ),
+            accepted: AcceptedProposals::default(),
+        },
+    };
+    let before = entry.clone();
+    let a = &mut entry.accepted;
+    let mut record = a.deny.take().unwrap_or_default();
+    let mut room = MAX_RECORDED_DENY.saturating_sub(record.paths.len() + record.env.len());
+    for (list, new) in [(&mut record.paths, add.paths), (&mut record.env, add.env)] {
+        for v in new {
+            if list.contains(&v) {
+                continue;
+            }
+            if room == 0 {
+                out.over_limit += 1;
+                continue;
+            }
+            room -= 1;
+            list.push(v);
+        }
+        list.sort_unstable();
+    }
+    for p in &record.paths {
+        if !a.deny_targets.contains_key(p)
+            && let Some(pin) = deny_pin(p, &crate::config::resolve_repo_path(p, root), root)
+        {
+            a.deny_targets.insert(p.clone(), pin);
+        }
+    }
+    a.deny_targets.retain(|p, _| record.paths.contains(p));
+    a.deny = Some(record);
+    if entry != before {
+        save_locked(project_dir, &entry)?;
+    }
+    Ok(out)
 }
 
 /// Subdirectory of the trust dir holding host-opener disclosure markers.
@@ -412,6 +684,7 @@ pub fn first_disclosure(project_dir: &Path, line: &str) -> bool {
 
 /// Remove the trust entry for a repository.
 pub fn revoke_trust(project_dir: &Path) -> Result<(), String> {
+    let _lock = lock_entry(project_dir)?;
     let name = format!("{}.toml", repo_fingerprint(project_dir));
     // From every root it is read from, or the other copy would keep it trusted.
     remove_in_dirs(&crate::config::approval_dirs(), &name)
@@ -421,6 +694,7 @@ pub fn revoke_trust(project_dir: &Path) -> Result<(), String> {
 /// the resolved root first, and only then removed from the others. If the
 /// write fails, every existing copy stays, so a retry still finds it.
 pub fn replace_trust(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
+    let _lock = lock_entry(project_dir)?;
     let name = format!("{}.toml", repo_fingerprint(project_dir));
     let content =
         toml::to_string_pretty(entry).map_err(|e| format!("Cannot serialize trust entry: {e}"))?;
@@ -433,12 +707,7 @@ fn write_then_clear(dirs: &[PathBuf], name: &str, content: &str) -> Result<(), S
         .ok_or("Cannot determine trust store directory")?;
     let dir = first.join(TRUST_DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create trust directory: {e}"))?;
-    let tmp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, content).map_err(|e| format!("Cannot write temp trust file: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Cannot rename trust file: {e}"));
-    }
+    write_atomic(&dir, name, content)?;
     // A root whose `trust/` is the destination itself (a symlinked root) holds
     // the entry just written, not a stale copy.
     use std::os::unix::fs::MetadataExt;
@@ -818,8 +1087,20 @@ pub fn reviewed_hash(
     propose: &crate::repo_config::ProposeSection,
     deny: &crate::repo_config::DenySection,
     targets: &Targets,
+    released: &ApprovedDeny,
 ) -> String {
     let content = proposal_content_hash(propose);
+    // Recorded `[deny]` entries this accept stops enforcing (#1306): a
+    // hash-bound accept confirms exactly that set. Left out while empty, so
+    // every hash printed before is unchanged.
+    let content = if released.is_empty() {
+        content
+    } else {
+        sha256_hex(&format!(
+            "cplt-release-v1\0{content}\0{}",
+            serde_json::to_string(released).unwrap_or_default()
+        ))
+    };
     // Accept records the current `[deny]`, which can release a restriction,
     // so a hash-bound accept must cover it too. Left out while empty, so the
     // printed hash of a proposal with no `[deny]` and no symlink is unchanged.
@@ -1063,6 +1344,7 @@ pub fn retire_outlived(entry: TrustEntry, current_hash: &str) -> Option<TrustEnt
         return None;
     }
     Some(TrustEntry {
+        origin: String::new(),
         repo: entry.repo,
         accepted: AcceptedProposals {
             keys: Vec::new(),
@@ -1074,6 +1356,7 @@ pub fn retire_outlived(entry: TrustEntry, current_hash: &str) -> Option<TrustEnt
             key_targets: std::collections::BTreeMap::new(),
             // Cleared by the accept that retires it; that accept names what lapses.
             deny: None,
+            deny_targets: std::collections::BTreeMap::new(),
         },
     })
 }
@@ -1254,6 +1537,49 @@ pub fn approval_is_orphaned(entry: &TrustEntry) -> bool {
 mod tests {
     use super::*;
 
+    /// #1306: the entry lock serializes writers, even within one process.
+    #[test]
+    fn entry_lock_serializes_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".x.lock");
+        let held = lock_at(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        let t = std::thread::spawn(move || {
+            let _l = lock_at(&p).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a second writer got the lock while it was held"
+        );
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        t.join().unwrap();
+    }
+
+    /// #1306: a record's marker keeps it out of every approval reader, and
+    /// pins round-trip relative to the checkout.
+    #[test]
+    fn deny_pins_are_checkout_relative() {
+        let root = Path::new("/r");
+        assert_eq!(
+            deny_pin("a", Path::new("/r/a"), root).as_deref(),
+            Some("rel:a")
+        );
+        assert_eq!(
+            deny_pin("/r/a", Path::new("/r/a"), root).as_deref(),
+            Some("abs:/r/a")
+        );
+        assert_eq!(
+            pinned_target("rel:a", Path::new("/w")),
+            Some(PathBuf::from("/w/a"))
+        );
+        assert!(!deny_env_recordable("npm_config_ignore_scripts"));
+        assert!(deny_env_recordable("MY_SECRET"));
+    }
+
     /// #977: a sibling checkout is found by name; the project is not its own.
     #[test]
     fn sibling_checkout_needs_a_git_dir_beside_the_project() {
@@ -1380,6 +1706,7 @@ mod tests {
             &propose,
             &crate::repo_config::DenySection::default(),
             &Targets::take(&propose, &dir),
+            &ApprovedDeny::default(),
         );
         assert_ne!(before, proposal_content_hash(&propose));
         retarget(&dir);
@@ -1387,7 +1714,8 @@ mod tests {
             reviewed_hash(
                 &propose,
                 &crate::repo_config::DenySection::default(),
-                &Targets::take(&propose, &dir)
+                &Targets::take(&propose, &dir),
+                &ApprovedDeny::default(),
             ),
             before
         );
@@ -1402,7 +1730,8 @@ mod tests {
             reviewed_hash(
                 &plain,
                 &crate::repo_config::DenySection::default(),
-                &Targets::take(&plain, Path::new("/nonexistent"))
+                &Targets::take(&plain, Path::new("/nonexistent")),
+                &ApprovedDeny::default(),
             ),
             proposal_content_hash(&plain)
         );
@@ -1495,11 +1824,21 @@ mod tests {
         let without = cfg("[propose]\nallow_docker = true\n");
         let t = Targets::take(&with.propose, Path::new("/nonexistent"));
         assert_ne!(
-            reviewed_hash(&with.propose, &with.deny, &t),
-            reviewed_hash(&without.propose, &without.deny, &t)
+            reviewed_hash(&with.propose, &with.deny, &t, &ApprovedDeny::default()),
+            reviewed_hash(
+                &without.propose,
+                &without.deny,
+                &t,
+                &ApprovedDeny::default()
+            )
         );
         assert_eq!(
-            reviewed_hash(&without.propose, &without.deny, &t),
+            reviewed_hash(
+                &without.propose,
+                &without.deny,
+                &t,
+                &ApprovedDeny::default()
+            ),
             proposal_content_hash(&without.propose)
         );
     }
@@ -1543,12 +1882,14 @@ mod tests {
             reviewed_hash(
                 &propose,
                 &crate::repo_config::DenySection::default(),
-                &Targets::take(&propose, &d1)
+                &Targets::take(&propose, &d1),
+                &ApprovedDeny::default(),
             ),
             reviewed_hash(
                 &propose,
                 &crate::repo_config::DenySection::default(),
-                &Targets::take(&propose, &d2)
+                &Targets::take(&propose, &d2),
+                &ApprovedDeny::default(),
             )
         );
         let abs = |d: &Path| {
@@ -2163,6 +2504,7 @@ mod tests {
     #[test]
     fn trust_entry_roundtrip_serialization() {
         let entry = TrustEntry {
+            origin: DENY_RECORD.to_string(),
             repo: RepoIdentity {
                 remote: "github.com/navikt/spleis".to_string(),
                 path: "/home/user/spleis".to_string(),
@@ -2183,6 +2525,7 @@ mod tests {
                     paths: vec!["secrets".to_string()],
                     env: Vec::new(),
                 }),
+                deny_targets: [("secrets".to_string(), "rel:secrets".to_string())].into(),
             },
         };
 
