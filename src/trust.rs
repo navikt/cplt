@@ -1336,7 +1336,12 @@ mod tests {
             before
         );
 
-        let plain = smoke_proposal(&[]);
+        // No tilde: a concurrent test may move HOME between two reads.
+        let plain = toml::from_str::<crate::repo_config::RepoConfig>(
+            "[propose]\nallow_docker = true\n[propose.allow]\nread = [\"docs\"]\n",
+        )
+        .unwrap()
+        .propose;
         assert_eq!(
             reviewed_hash(&plain, &Targets::take(&plain, Path::new("/nonexistent"))),
             proposal_content_hash(&plain)

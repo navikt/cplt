@@ -21784,6 +21784,7 @@ mod tests {
 
         let (_g, dir, mut loaded) = committed_repo_config("");
         loaded.config.propose = propose;
+        loaded.targets = trust::Targets::take(&loaded.config.propose, &loaded.dir);
         let keys = repo_config::proposed_keys(&loaded.config.propose);
         for leaf in &leaves {
             let key = if leaf == "pass_env" {
