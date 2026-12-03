@@ -53,7 +53,7 @@ pub fn approved_identity(project_dir: &Path, remote: &str) -> RepoIdentity {
     RepoIdentity {
         remote: remote.to_string(),
         path: project_dir.to_string_lossy().into_owned(),
-        git_dir: crate::discover::git_dir_of(project_dir)
+        git_dir: crate::discover::verified_git_dir_of(project_dir)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
     }
@@ -116,6 +116,13 @@ pub struct AcceptedProposals {
 pub struct LinkedRepo {
     pub identity: String,
     pub path: String,
+    /// The canonical checkout whose local config the approval wrote the root
+    /// into, so `cplt trust revoke repos` from another worktree removes it
+    /// there and nowhere else. Empty for records written before this field:
+    /// revoke then uses the entry's `repo.path`, the checkout that approved
+    /// last.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout: String,
 }
 
 /// Compute a stable fingerprint for a repository.
@@ -253,6 +260,23 @@ pub fn load_trust(project_dir: &Path) -> Option<TrustEntry> {
     toml::from_str(&content).ok()
 }
 
+/// [`load_trust`] that tells an absent trust file from one that cannot be
+/// looked up, read or parsed. For `cplt trust revoke`, which must not report
+/// success while an entry it could not read may still apply.
+pub fn load_trust_checked(project_dir: &Path) -> Result<Option<TrustEntry>, String> {
+    let name = format!("{}.toml", repo_fingerprint(project_dir));
+    let file = crate::config::find_approval_file(TRUST_DIR, &name)
+        .map_err(|e| format!("cannot look up the trust file {name}: {e}"))?;
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    toml::from_str(&content)
+        .map(Some)
+        .map_err(|e| format!("cannot parse {}: {e}", file.display()))
+}
+
 /// Save a trust entry for a repository.
 ///
 /// Creates the trust directory if it doesn't exist.
@@ -304,13 +328,65 @@ pub fn first_disclosure(project_dir: &Path, line: &str) -> bool {
 
 /// Remove the trust entry for a repository.
 pub fn revoke_trust(project_dir: &Path) -> Result<(), String> {
-    let fingerprint = repo_fingerprint(project_dir);
+    let name = format!("{}.toml", repo_fingerprint(project_dir));
     // From every root it is read from, or the other copy would keep it trusted.
-    for dir in crate::config::approval_dirs() {
-        let trust_file = dir.join(TRUST_DIR).join(format!("{fingerprint}.toml"));
-        if trust_file.symlink_metadata().is_ok() {
-            std::fs::remove_file(&trust_file)
-                .map_err(|e| format!("Cannot remove trust file: {e}"))?;
+    remove_in_dirs(&crate::config::approval_dirs(), &name)
+}
+
+/// Replace the entry in every config root with `entry`: written atomically to
+/// the resolved root first, and only then removed from the others. If the
+/// write fails, every existing copy stays, so a retry still finds it.
+pub fn replace_trust(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
+    let name = format!("{}.toml", repo_fingerprint(project_dir));
+    let content =
+        toml::to_string_pretty(entry).map_err(|e| format!("Cannot serialize trust entry: {e}"))?;
+    write_then_clear(&crate::config::approval_dirs(), &name, &content)
+}
+
+fn write_then_clear(dirs: &[PathBuf], name: &str, content: &str) -> Result<(), String> {
+    let (first, rest) = dirs
+        .split_first()
+        .ok_or("Cannot determine trust store directory")?;
+    let dir = first.join(TRUST_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create trust directory: {e}"))?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, content).map_err(|e| format!("Cannot write temp trust file: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot rename trust file: {e}"));
+    }
+    // A root whose `trust/` is the destination itself (a symlinked root) holds
+    // the entry just written, not a stale copy.
+    use std::os::unix::fs::MetadataExt;
+    let id = |d: &Path| {
+        std::fs::metadata(d.join(TRUST_DIR))
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let dest = id(first);
+    let others: Vec<PathBuf> = rest
+        .iter()
+        .filter(|d| dest.is_none() || id(d) != dest)
+        .cloned()
+        .collect();
+    remove_in_dirs(&others, name)
+}
+
+/// Remove `<dir>/trust/<name>` from every root. Only a confirmed absence is
+/// skipped: any other error leaves a copy that may still apply, so it fails.
+fn remove_in_dirs(dirs: &[PathBuf], name: &str) -> Result<(), String> {
+    for dir in dirs {
+        let trust_file = dir.join(TRUST_DIR).join(name);
+        match std::fs::remove_file(&trust_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {}
+            Err(e) => {
+                return Err(format!(
+                    "Cannot remove trust file {}: {e}. Its approvals may still apply",
+                    trust_file.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -715,12 +791,15 @@ pub fn repos_diff<'a>(before: &'a [String], now: &'a [String]) -> (Vec<&'a str>,
 /// gate decides that a worktree is the launch repository. One approval
 /// therefore covers them all, and a separate clone still has to approve.
 ///
-/// Anything git itself considers the same repository is the same repository
-/// here, including a directory whose `.git` file points at one. That directory
-/// gets the victim's committed `.cplt.toml` too — `[propose]` is read from
-/// `HEAD`, not the working tree — so it can only ever inherit an approval for
-/// the exact values the user reviewed, which is the guarantee the content hash
-/// already carries.
+/// The repository is the one [`crate::discover::verified_git_dir_of`]
+/// confirms, not merely the one git reports. A `.git` pointer file or a
+/// `commondir` file sits in the checkout and can name any repository; it counts
+/// only when the named repository points back (a linked worktree git created)
+/// or the git dir lies inside the checkout. Otherwise the directory has no
+/// repository identity here, and an approval recorded with one never applies.
+/// A checkout whose own layout is not confirmed (a submodule, or a separate
+/// git dir outside the checkout) is approved by path instead: `cplt trust
+/// accept` there records no git dir.
 ///
 /// The value pinning is untouched and does the per-branch work the worktree
 /// workflow needs: a worktree on a branch that *changed* `[propose]` has a
@@ -760,14 +839,14 @@ pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
         let Ok(approved_repo) = std::fs::canonicalize(Path::new(&entry.repo.git_dir)) else {
             return false;
         };
-        return crate::discover::git_dir_of(project_dir) == Some(approved_repo);
+        return crate::discover::verified_git_dir_of(project_dir) == Some(approved_repo);
     }
     if entry.repo.path.is_empty() {
         return false;
     }
     // Legacy entry: resolve the repository from the recorded checkout path.
-    if let Some(approved_repo) = crate::discover::git_dir_of(Path::new(&entry.repo.path))
-        && crate::discover::git_dir_of(project_dir) == Some(approved_repo)
+    if let Some(approved_repo) = crate::discover::verified_git_dir_of(Path::new(&entry.repo.path))
+        && crate::discover::verified_git_dir_of(project_dir) == Some(approved_repo)
     {
         return true;
     }
@@ -779,6 +858,28 @@ pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
         return false;
     };
     stored == current
+}
+
+/// Whether `cplt trust accept` or `revoke` run at `project_dir` may change
+/// `entry`: it covers this repository, its repository is gone, or this is the
+/// exact checkout path that approved it while git still reports the recorded
+/// repository there. The last case lets a checkout whose
+/// layout no longer verifies (a submodule, a separate git dir outside the
+/// checkout) rebind its own approval by path. `accept` still carries no stored
+/// key unless [`approved_path_matches`] holds, so that case grants nothing the
+/// user does not approve again.
+#[must_use]
+pub fn may_change(entry: &TrustEntry, project_dir: &Path) -> bool {
+    approved_path_matches(entry, project_dir)
+        || approval_is_orphaned(entry)
+        || (!entry.repo.path.is_empty()
+            && std::fs::canonicalize(&entry.repo.path)
+                .is_ok_and(|p| std::fs::canonicalize(project_dir).is_ok_and(|q| p == q))
+            // Still the repository that approved, as git reports it: another
+            // repository placed at a removed worktree's path is not.
+            && (entry.repo.git_dir.is_empty()
+                || std::fs::canonicalize(&entry.repo.git_dir).ok()
+                    == crate::discover::git_dir_of(project_dir)))
 }
 
 /// Whether the repository an approval was granted in can no longer be resolved
@@ -1105,6 +1206,7 @@ mod tests {
         let (mut entry, empty) = approved_for_desktop();
         entry.accepted.keys.push("repos".to_string());
         entry.accepted.linked = vec![LinkedRepo {
+            checkout: String::new(),
             identity: "github.com/o/sib".to_string(),
             path: "/src/sib".to_string(),
         }];
@@ -1976,6 +2078,54 @@ approved_at = "2026-05-01T12:00:00Z"
             "an approval whose repository is gone is"
         );
 
+        // A `.git` pointer file naming the approved repository, written by
+        // hand rather than by `git worktree add`, is not confirmed by that
+        // repository and must not inherit its approval.
+        let pointer = base.path().join("pointer");
+        std::fs::create_dir(&pointer).expect("mkdir");
+        std::fs::write(
+            pointer.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .expect("write pointer");
+        assert!(
+            !approved_path_matches(&entry, &pointer),
+            "an unconfirmed .git pointer must not bind to the approved repository"
+        );
+        assert!(
+            approved_identity(&pointer, "github.com/navikt/repo")
+                .git_dir
+                .is_empty(),
+            "and approving there records no repository"
+        );
+
+        // A `.git` symlink to the approved repository's `.git` directory.
+        let linked = base.path().join("linked");
+        std::fs::create_dir(&linked).expect("mkdir");
+        std::os::unix::fs::symlink(repo.join(".git"), linked.join(".git")).expect("symlink");
+        assert!(
+            !approved_path_matches(&entry, &linked),
+            "a symlinked .git must not bind to the approved repository"
+        );
+        assert!(
+            may_change(&entry, &repo) && !may_change(&entry, &linked),
+            "only the approving repository may change the entry"
+        );
+
+        // A plain repository whose `commondir` file names the approved one.
+        let steered = base.path().join("steered");
+        std::fs::create_dir(&steered).expect("mkdir");
+        git(&["init", "--quiet"], &steered);
+        std::fs::write(
+            steered.join(".git/commondir"),
+            format!("{}\n", repo.join(".git").display()),
+        )
+        .expect("write commondir");
+        assert!(
+            !approved_path_matches(&entry, &steered),
+            "a steered commondir must not bind to the approved repository"
+        );
+
         // A directory that is not a repository at all resolves to nothing, and
         // the gate has to fail closed on that.
         let plain = base.path().join("plain");
@@ -1983,6 +2133,67 @@ approved_at = "2026-05-01T12:00:00Z"
         assert!(
             !approved_path_matches(&entry, &plain),
             "an unresolvable repository must fail closed"
+        );
+    }
+
+    #[test]
+    fn revoke_fails_when_a_root_cannot_be_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join(TRUST_DIR)).unwrap();
+        // A directory where the file should be: `remove_file` fails whatever
+        // the process's privileges.
+        std::fs::create_dir_all(b.join(TRUST_DIR).join("x.toml")).unwrap();
+        let dirs = [a.clone(), b.clone(), tmp.path().join("missing")];
+        let r = remove_in_dirs(&dirs, "x.toml");
+        assert!(
+            r.is_err(),
+            "a copy that could not be removed must fail: {r:?}"
+        );
+        std::fs::remove_dir(b.join(TRUST_DIR).join("x.toml")).unwrap();
+        std::fs::write(b.join(TRUST_DIR).join("x.toml"), "").unwrap();
+        assert!(remove_in_dirs(&dirs, "x.toml").is_ok());
+        assert!(!b.join(TRUST_DIR).join("x.toml").exists());
+        assert!(
+            remove_in_dirs(&dirs, "x.toml").is_ok(),
+            "absent everywhere is fine"
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_every_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join(TRUST_DIR).join("x.toml")).unwrap();
+        std::fs::create_dir_all(b.join(TRUST_DIR)).unwrap();
+        std::fs::write(b.join(TRUST_DIR).join("x.toml"), "old").unwrap();
+        let dirs = [a.clone(), b.clone()];
+        assert!(write_then_clear(&dirs, "x.toml", "new").is_err());
+        assert_eq!(
+            std::fs::read_to_string(b.join(TRUST_DIR).join("x.toml")).unwrap(),
+            "old",
+            "the other copy stays for a retry"
+        );
+        std::fs::remove_dir(a.join(TRUST_DIR).join("x.toml")).unwrap();
+        write_then_clear(&dirs, "x.toml", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.join(TRUST_DIR).join("x.toml")).unwrap(),
+            "new"
+        );
+        assert!(!b.join(TRUST_DIR).join("x.toml").exists(), "and then goes");
+    }
+
+    #[test]
+    fn a_replacement_survives_a_root_that_is_a_symlink_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join(TRUST_DIR)).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        write_then_clear(&[a.clone(), b], "x.toml", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.join(TRUST_DIR).join("x.toml")).unwrap(),
+            "new",
+            "the entry just written must survive"
         );
     }
 

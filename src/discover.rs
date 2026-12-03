@@ -2037,6 +2037,57 @@ pub fn git_common_dir(
     (None, Some(problem))
 }
 
+/// The repository behind `dir`, as [`git_dir_of`] reports it, but only when
+/// the layout that names it is one git itself wrote: a plain `.git` directory,
+/// or a `.git` pointer that [`worktree_common_dir`] confirms (inside the
+/// checkout, or a linked worktree whose admin dir points back at it).
+///
+/// `None` for a pointer file or link the target repository does not confirm,
+/// and for a `commondir` steered at another repository. Both are files in the
+/// checkout the agent can write, so anything that binds to a repository
+/// identity (the trust store) must not take their word for it.
+#[must_use]
+pub fn verified_git_dir_of(dir: &Path) -> Option<PathBuf> {
+    match worktree_common_dir(dir) {
+        Err(_) => None,
+        Ok(Some(common)) => Some(common),
+        Ok(None) => {
+            let common = git_dir_of(dir)?;
+            // A plain repository: git dir and common dir are the same place.
+            // A steered `commondir` makes them differ and is refused.
+            let git_dir = crate::git::output(dir, &["rev-parse", "--absolute-git-dir"])
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+                .and_then(|p| std::fs::canonicalize(p).ok())?;
+            if git_dir != common {
+                return None;
+            }
+            // `worktree_common_dir` follows a `.git` symlink before it asks
+            // anything, so a link to another repository's `.git` looks like a
+            // plain repository. Only a real `.git` directory counts; a bare
+            // repository has no toplevel and no `.git` entry to check.
+            let top = crate::git::output(dir, &["rev-parse", "--show-toplevel"])
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+            match top {
+                // And `dir` must be in that toplevel: with `core.worktree`
+                // set, a `.git` link elsewhere reports the real checkout.
+                Some(top) => (std::fs::symlink_metadata(top.join(".git"))
+                    .is_ok_and(|m| m.is_dir())
+                    && std::fs::canonicalize(dir).is_ok_and(|d| {
+                        std::fs::canonicalize(&top).is_ok_and(|t| d.starts_with(t))
+                    }))
+                .then_some(common),
+                // A bare repository: `dir` must be inside it. A `.git` link
+                // to a bare repository also has no toplevel.
+                None => std::fs::canonicalize(dir)
+                    .is_ok_and(|d| d.starts_with(&common))
+                    .then_some(common),
+            }
+        }
+    }
+}
+
 /// The shared git dir of a linked worktree or separate gitdir, with a steered
 /// `commondir` rejected. `None` for a plain repo, whose `.git` the project grant
 /// already covers. `Err` when the project's `.git` file points outside the
@@ -2091,10 +2142,15 @@ fn worktree_common_dir(project_dir: &Path) -> Result<Option<PathBuf>, PathBuf> {
     let top = crate::git::output(project_dir, &["rev-parse", "--show-toplevel"])
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .unwrap_or_else(|| {
-            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
-        });
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let project = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    // No toplevel means a bare repository. The project must then be inside it;
+    // a `.git` link in an ancestor naming a bare repository has no toplevel
+    // either, and would otherwise be granted from here.
+    if top.is_none() && !project.starts_with(&resolved) {
+        return Err(git_dir);
+    }
+    let top = top.unwrap_or(project);
     let entry = top.join(".git");
     let meta = std::fs::symlink_metadata(&entry);
     let is_link = meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
@@ -2632,6 +2688,66 @@ mod tests {
         let (grant, problem) = git_common_dir(home, &linked, &[]);
         assert_eq!(grant, None, "a linked .git must not grant a foreign repo");
         assert!(problem.is_some(), "link refusal must be reported");
+    }
+
+    /// A `.git` link in a parent naming a bare repository has no toplevel, so
+    /// a launch from a subdirectory must not be taken for a bare repository.
+    #[test]
+    fn git_common_dir_refuses_a_bare_link_from_a_subdir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = &std::fs::canonicalize(tmp.path()).expect("canonicalize tmp");
+        let home = home.as_path();
+        let bare = home.join("bare.git");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        if !git_in(&bare, &["init", "-q", "--bare"]) {
+            eprintln!("SKIPPED: git unavailable");
+            return;
+        }
+        let project = home.join("project");
+        std::fs::create_dir_all(project.join("sub")).expect("mkdir sub");
+        std::os::unix::fs::symlink(&bare, project.join(".git")).expect("symlink");
+        let (grant, _) = git_common_dir(home, &project.join("sub"), &[]);
+        assert_eq!(
+            grant, None,
+            "a bare repository behind a link must not be granted"
+        );
+        assert_eq!(
+            verified_git_dir_of(&project.join("sub")),
+            None,
+            "and has no verified identity"
+        );
+        assert_eq!(
+            verified_git_dir_of(&project),
+            None,
+            "nor at the link itself"
+        );
+
+        // A repository with `core.worktree` set reports its own checkout as
+        // the toplevel of any directory whose `.git` links to it.
+        let real = home.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir real");
+        assert!(git_in(&real, &["init", "-q"]), "git init");
+        assert!(
+            git_in(&real, &["config", "core.worktree", &real.to_string_lossy()]),
+            "git config"
+        );
+        let foreign = home.join("foreign");
+        std::fs::create_dir_all(&foreign).expect("mkdir foreign");
+        std::os::unix::fs::symlink(real.join(".git"), foreign.join(".git")).expect("symlink");
+        assert_eq!(
+            verified_git_dir_of(&foreign),
+            None,
+            "a link to a repository with core.worktree has no identity"
+        );
+        assert!(
+            verified_git_dir_of(&real).is_some(),
+            "the real checkout still does"
+        );
+        assert_eq!(
+            verified_git_dir_of(&bare),
+            std::fs::canonicalize(&bare).ok(),
+            "a bare repository is still itself"
+        );
     }
 
     /// The layout check must not break the case it exists to allow: a real
