@@ -2196,8 +2196,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             let out = cmd
                 .current_dir(fake_dir.path())
                 .env("HOME", home.path())
-                // The checkout's .cplt.toml is untrusted in this HOME, and
-                // pending keys always force the full table.
+                // The checkout's .cplt.toml is untrusted in this HOME unless
+                // accepted for the run.
                 .args([
                     "--yes",
                     "--no-validate",
@@ -2226,6 +2226,51 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             third.contains("Sandbox Configuration") && third.contains("Extra read"),
             "a new --allow-read must print the full table:\n{third}"
         );
+    }
+
+    /// #1316: unapproved `.cplt.toml` keys no longer force the table on every
+    /// launch. The warning about them stays; a changed profile and `--verbose`
+    /// still print the table; a forged state file only brings it back.
+    #[test]
+    fn e2e_pending_repo_config_does_not_repeat_the_table() {
+        require_sandbox!();
+        let (_, fake_dir) = cplt_cmd_with_fake_copilot();
+        let home = tempfile::tempdir().unwrap();
+        let launch = |extra: &[&str]| {
+            let (mut cmd, _keep) = cplt_cmd_with_fake_copilot();
+            let out = cmd
+                .current_dir(fake_dir.path())
+                .env("HOME", home.path())
+                .args(["--yes", "--no-validate", "--no-proxy"])
+                .args(extra)
+                .args(["--", "--version"])
+                .output()
+                .expect("binary should run");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let first = launch(&[]);
+        assert!(first.contains("Sandbox Configuration"), "{first}");
+        assert!(first.contains("Untrusted .cplt.toml"), "{first}");
+        let second = launch(&[]);
+        assert!(!second.contains("Sandbox Configuration"), "{second}");
+        assert!(second.contains("unchanged since last launch"), "{second}");
+        assert!(second.contains("Untrusted .cplt.toml"), "{second}");
+        let verbose = launch(&["--verbose"]);
+        assert!(verbose.contains("Sandbox Configuration"), "{verbose}");
+        let changed = launch(&["--allow-read", "/usr/share"]);
+        assert!(changed.contains("Sandbox Configuration"), "{changed}");
+        // Forged state (a symlink in the record's place) only shows the table
+        // again and is never written through.
+        let victim = home.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let dir = home.path().join(".config/cplt/launch");
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            std::fs::remove_file(e.path()).unwrap();
+            std::os::unix::fs::symlink(&victim, e.path()).unwrap();
+        }
+        let forged = launch(&[]);
+        assert!(forged.contains("Sandbox Configuration"), "{forged}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 
     /// Launched in a yarn 1 project, the child gets yarn 1's own switch.
