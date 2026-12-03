@@ -3939,7 +3939,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                                     ""
                                 } else {
                                     " To approve the rest here, run `cplt trust revoke --all` \
-                                     first; that also removes the approval in that repository."
+                                     in that checkout first."
                                 };
                                 format!("{link}{rest}")
                             } else if status != trust::ApprovalStatus::Current
@@ -14265,8 +14265,8 @@ fn trust_state(
                     if trust::approval_is_orphaned(t) {
                         ""
                     } else {
-                        " To approve here instead, run `cplt trust revoke --all` first; \
-                         that also removes the approval in that repository."
+                        " To approve here instead, run `cplt trust revoke --all` in that \
+                         checkout first."
                     }
                 ),
             ),
@@ -14891,6 +14891,10 @@ fn link_proposed_repos(
         out.linked.push(trust::LinkedRepo {
             identity: identity.clone(),
             path,
+            checkout: std::fs::canonicalize(project_dir)
+                .unwrap_or_else(|_| project_dir.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
         });
     }
     out
@@ -15060,7 +15064,10 @@ fn merge_linked(
 ) -> Vec<trust::LinkedRepo> {
     let mut out = prior;
     for repo in fresh {
-        if !out.iter().any(|existing| existing.path == repo.path) {
+        if !out
+            .iter()
+            .any(|existing| existing.path == repo.path && existing.checkout == repo.checkout)
+        {
             out.push(repo);
         }
     }
@@ -15073,36 +15080,47 @@ fn merge_linked(
 /// is theirs, and revoking a repository's proposal must not take it away. That
 /// is why the approval records what it wrote rather than re-deriving it from
 /// the proposal, which may since have changed.
-fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo]) {
-    let checkouts = repo_checkouts(project_dir);
+fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo], approved_at: &str) {
     for repo in linked {
-        let mut found = false;
-        for checkout in &checkouts {
-            match config::remove_repo_dir(checkout, &repo.path) {
-                Ok(true) => {
-                    found = true;
-                    println!(
-                        "  • unlinking {} ({}) in {}",
-                        repo.identity,
-                        cplt::audit::escape_path(&repo.path),
-                        cplt::audit::escape_path(&checkout.display().to_string())
-                    );
-                }
-                Ok(false) => {}
-                Err(e) => ui::warn(&format!(
+        // The checkout the approval wrote into (#516: accept in one worktree,
+        // revoke from another). Only there: the same path linked by hand in a
+        // different checkout is that user's grant, not this approval's.
+        let recorded = if repo.checkout.is_empty() {
+            approved_at
+        } else {
+            &repo.checkout
+        };
+        let checkout = same_repo_checkout(project_dir, Path::new(recorded));
+        let removed = match checkout
+            .as_deref()
+            .map(|c| (c, config::remove_repo_dir(c, &repo.path)))
+        {
+            Some((c, Ok(true))) => {
+                println!(
+                    "  • unlinking {} ({}) in {}",
+                    repo.identity,
+                    cplt::audit::escape_path(&repo.path),
+                    cplt::audit::escape_path(&c.display().to_string())
+                );
+                true
+            }
+            Some((c, Err(e))) => {
+                ui::warn(&format!(
                     "Could not unlink {} in {}: {e}",
                     cplt::audit::escape_path(&repo.path),
-                    cplt::audit::escape_path(&checkout.display().to_string())
-                )),
+                    cplt::audit::escape_path(&c.display().to_string())
+                ));
+                true
             }
-        }
-        if !found {
+            _ => false,
+        };
+        if !removed {
             // Not "already gone" — revoke cannot tell removed from renamed, and
             // asserting the safe reading is how a live grant gets reported as
             // withdrawn.
             ui::warn(&format!(
-                "{} is recorded as linked for {} but is not in the config of any checkout \
-                 of this repository. If it is still in scope, remove it by path.",
+                "{} is recorded as linked for {} but is not in the config of the checkout \
+                 that approved it. If it is still in scope, remove it by path.",
                 cplt::audit::escape_path(&repo.path),
                 repo.identity
             ));
@@ -15110,27 +15128,18 @@ fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo]) {
     }
 }
 
-/// `project_dir` and every other checkout of the same repository that has a
-/// local config (#516: one approval covers every worktree, so `accept` in one
-/// may have written the roots into another's config). A checkout counts only
-/// when [`cplt::discover::verified_git_dir_of`] confirms the same repository,
-/// so a revoke never edits an unrelated checkout's config.
-fn repo_checkouts(project_dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![project_dir.to_path_buf()];
-    let Some(repo) = cplt::discover::verified_git_dir_of(project_dir) else {
-        return out;
-    };
+/// `recorded` when it is `project_dir` itself or another checkout of the same
+/// repository, as [`cplt::discover::verified_git_dir_of`] confirms. A revoke
+/// never edits an unrelated checkout's config.
+fn same_repo_checkout(project_dir: &Path, recorded: &Path) -> Option<PathBuf> {
     let here = std::fs::canonicalize(project_dir).ok();
-    for (_, recorded) in config::list_local() {
-        let dir = PathBuf::from(&recorded);
-        if recorded.is_empty() || std::fs::canonicalize(&dir).ok() == here {
-            continue;
-        }
-        if cplt::discover::verified_git_dir_of(&dir).as_ref() == Some(&repo) {
-            out.push(dir);
-        }
+    let there = std::fs::canonicalize(recorded).ok();
+    if recorded.as_os_str().is_empty() || there.is_none() || there == here {
+        return Some(project_dir.to_path_buf());
     }
-    out
+    let repo = cplt::discover::verified_git_dir_of(project_dir)?;
+    (cplt::discover::verified_git_dir_of(recorded).as_ref() == Some(&repo))
+        .then(|| recorded.to_path_buf())
 }
 
 /// `cplt trust accept` when the committed `.cplt.toml` proposes nothing.
@@ -15355,22 +15364,18 @@ fn trust_accept(
     // only the keys the user approves right now. That is denial of service plus a
     // forced re-approval for the owner, never an inherited grant.
     //
-    // The recovery advice depends on `trust_revoke` having NO such check: revoking
-    // here deletes this origin's entry whatever checkout it was granted at. Adding
-    // one there would strand the user, so don't. Unconditional revoke is safe in
-    // its own right — it only ever de-escalates, and the owner re-approves against
-    // their own current proposal.
+    // `trust_revoke` applies the same rule (`trust::may_change`), so the only
+    // recovery is to revoke in the approving checkout. The same-path case lets a
+    // checkout whose layout no longer verifies rebind its own approval here.
     if let Some(t) = &stored
-        && !trust::approved_path_matches(t, project_dir)
-        && !trust::approval_is_orphaned(t)
+        && !trust::may_change(t, project_dir)
     {
         ui::error(&format!(
             "This origin is already trusted for a different repository, checked out at {}.\n  \
              Approvals are stored per origin, so approving here would overwrite that one.\n  \
              Worktrees of the approved repository do not need this — they are already\n  \
              covered. To approve here instead, drop that approval first: run\n  \
-             `cplt trust revoke --all` here, or in that checkout if it is still the\n  \
-             repository you approved.",
+             `cplt trust revoke --all` in that checkout.",
             cplt::audit::escape_path(&t.repo.path)
         ));
         return ExitCode::FAILURE;
@@ -15755,16 +15760,11 @@ fn trust_revoke(
     // once that repository is gone, may change it: the same rule `trust accept`
     // applies before it overwrites an entry.
     if let Some(t) = trust::load_trust(project_dir)
-        && !trust::approved_path_matches(&t, project_dir)
-        && !trust::approval_is_orphaned(&t)
-        // The checkout that approved can always withdraw it, even where its
-        // own layout no longer verifies (a submodule approved before #1190).
-        && std::fs::canonicalize(&t.repo.path).ok() != std::fs::canonicalize(project_dir).ok()
+        && !trust::may_change(&t, project_dir)
     {
         ui::error(
             "The approval on file for this origin was granted in a different repository, \
-             so it cannot be changed from here. Run cplt trust revoke from a checkout of that \
-             repository.",
+             so it cannot be changed from here. Run cplt trust revoke --all in that checkout.",
         );
         return ExitCode::FAILURE;
     }
@@ -15772,14 +15772,14 @@ fn trust_revoke(
         // Read before the entry is deleted: the paths an approval created live
         // in it, and without them `repos` would be the only proposal key whose
         // grant outlives its own revocation.
-        let linked = trust::load_trust(project_dir)
-            .map(|t| t.accepted.linked)
+        let (linked, approved_at) = trust::load_trust(project_dir)
+            .map(|t| (t.accepted.linked, t.repo.path))
             .unwrap_or_default();
         if let Err(e) = trust::revoke_trust(project_dir) {
             ui::error(&format!("Failed to revoke trust: {e}"));
             return ExitCode::FAILURE;
         }
-        unlink_approved_repos(project_dir, &linked);
+        unlink_approved_repos(project_dir, &linked, &approved_at);
         println!(
             "{}✓{} Revoked all trust for this repository.",
             ui::stdout_color(ui::GREEN),
@@ -15825,7 +15825,8 @@ fn trust_revoke(
     // without saving leaves the roots gone from the config and still recorded
     // as linked, so the next `trust accept` puts them back (#496 review).
     if unlink {
-        unlink_approved_repos(project_dir, &std::mem::take(&mut entry.accepted.linked));
+        let linked = std::mem::take(&mut entry.accepted.linked);
+        unlink_approved_repos(project_dir, &linked, &entry.repo.path);
     }
 
     if entry.accepted.keys.is_empty() && entry.accepted.linked.is_empty() {
@@ -17090,6 +17091,7 @@ mod tests {
         let linked = |identity: &str, path: &str| super::trust::LinkedRepo {
             identity: identity.to_string(),
             path: path.to_string(),
+            checkout: String::new(),
         };
 
         let prior = vec![linked("navikt/a", "/src/a"), linked("navikt/b", "/src/b")];

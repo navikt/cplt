@@ -116,6 +116,13 @@ pub struct AcceptedProposals {
 pub struct LinkedRepo {
     pub identity: String,
     pub path: String,
+    /// The canonical checkout whose local config the approval wrote the root
+    /// into, so `cplt trust revoke repos` from another worktree removes it
+    /// there and nowhere else. Empty for records written before this field:
+    /// revoke then uses the entry's `repo.path`, the checkout that approved
+    /// last.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout: String,
 }
 
 /// Compute a stable fingerprint for a repository.
@@ -784,6 +791,22 @@ pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
     stored == current
 }
 
+/// Whether `cplt trust accept` or `revoke` run at `project_dir` may change
+/// `entry`: it covers this repository, its repository is gone, or this is the
+/// exact checkout path that approved it. The last case lets a checkout whose
+/// layout no longer verifies (a submodule, a separate git dir outside the
+/// checkout) rebind its own approval by path. `accept` still carries no stored
+/// key unless [`approved_path_matches`] holds, so that case grants nothing the
+/// user does not approve again.
+#[must_use]
+pub fn may_change(entry: &TrustEntry, project_dir: &Path) -> bool {
+    approved_path_matches(entry, project_dir)
+        || approval_is_orphaned(entry)
+        || (!entry.repo.path.is_empty()
+            && std::fs::canonicalize(&entry.repo.path)
+                .is_ok_and(|p| std::fs::canonicalize(project_dir).is_ok_and(|q| p == q)))
+}
+
 /// Whether the repository an approval was granted in can no longer be resolved
 /// on disk, so the entry is orphaned and another checkout may take it over.
 ///
@@ -1108,6 +1131,7 @@ mod tests {
         let (mut entry, empty) = approved_for_desktop();
         entry.accepted.keys.push("repos".to_string());
         entry.accepted.linked = vec![LinkedRepo {
+            checkout: String::new(),
             identity: "github.com/o/sib".to_string(),
             path: "/src/sib".to_string(),
         }];
@@ -1998,6 +2022,19 @@ approved_at = "2026-05-01T12:00:00Z"
                 .git_dir
                 .is_empty(),
             "and approving there records no repository"
+        );
+
+        // A `.git` symlink to the approved repository's `.git` directory.
+        let linked = base.path().join("linked");
+        std::fs::create_dir(&linked).expect("mkdir");
+        std::os::unix::fs::symlink(repo.join(".git"), linked.join(".git")).expect("symlink");
+        assert!(
+            !approved_path_matches(&entry, &linked),
+            "a symlinked .git must not bind to the approved repository"
+        );
+        assert!(
+            may_change(&entry, &repo) && !may_change(&entry, &linked),
+            "only the approving repository may change the entry"
         );
 
         // A plain repository whose `commondir` file names the approved one.

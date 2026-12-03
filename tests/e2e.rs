@@ -7875,6 +7875,16 @@ paths = [
             .output()
             .expect("git runs");
         assert!(out.status.success(), "worktree add failed");
+        // The same root linked by hand in the worktree is the user's own grant.
+        let out = trust_cmd(&wt, &config_file)
+            .args(["link", "navikt/e2e-model"])
+            .output()
+            .expect("link runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let out = trust_cmd(&wt, &config_file)
             .args(["trust", "revoke", "repos"])
             .output()
@@ -7888,6 +7898,15 @@ paths = [
         assert!(
             !after.contains("e2e-model"),
             "revoking from a worktree must remove the grant in the main checkout: {after}"
+        );
+        let out = trust_cmd(&wt, &config_file)
+            .args(["config", "get", "sandbox.repo_dirs"])
+            .output()
+            .expect("config get runs");
+        let mine = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            mine.contains("e2e-model"),
+            "and must leave the worktree's hand-linked root alone: {mine}"
         );
 
         let _ = std::fs::remove_dir_all(&parent);
@@ -7966,13 +7985,113 @@ paths = [
             .args(["trust", "show", "--json"])
             .output()
             .expect("show runs");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("\"approved\""),
-            "approval survives: {stdout}"
-        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(v["state"], "approved", "approval survives: {v}");
 
         let _ = std::fs::remove_dir_all(repo.parent().expect("parent"));
+    }
+
+    /// A checkout whose `.git` pointer git does not confirm (here a separate
+    /// git dir outside the checkout) has no repository identity. An approval
+    /// recorded there with a git dir no longer matches, and one
+    /// `cplt trust accept` at the same path must rebind it.
+    #[test]
+    fn e2e_reaccept_rebinds_an_approval_whose_git_dir_no_longer_verifies() {
+        let (repo, config_file) = make_trust_repo("rebind", "");
+        let parent = repo.parent().expect("parent").to_path_buf();
+        let sep = parent.join("sep");
+        let gitdir = parent.join("sep-git");
+        let out = git_cmd(&parent)
+            .arg("init")
+            .arg("--quiet")
+            .arg(format!("--separate-git-dir={}", gitdir.display()))
+            .arg(&sep)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::write(
+            sep.join(".cplt.toml"),
+            "[propose]\nallow_localhost_any = true\n",
+        )
+        .unwrap();
+        for args in [
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/navikt/e2e-rebind",
+            ],
+            vec!["add", ".cplt.toml"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "x",
+            ],
+        ] {
+            let out = git_cmd(&sep).args(&args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let accept = || {
+            trust_cmd(&sep, &config_file)
+                .args(["trust", "accept", "--all"])
+                .output()
+                .expect("accept runs")
+        };
+        let out = accept();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // What an earlier cplt recorded: the git dir behind the pointer.
+        let trust_dir = config_file.parent().unwrap().join("trust");
+        let file = std::fs::read_dir(&trust_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "toml"))
+            .expect("trust file");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let canon = std::fs::canonicalize(&gitdir).unwrap();
+        let text = text.replace(
+            "git_dir = \"\"",
+            &format!("git_dir = {:?}", canon.display().to_string()),
+        );
+        assert!(
+            text.contains("sep-git"),
+            "fixture recorded the git dir: {text}"
+        );
+        std::fs::write(&file, text).unwrap();
+
+        let approved = || {
+            let out = trust_cmd(&sep, &config_file)
+                .args(["trust", "show", "--json"])
+                .output()
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("json")["state"]
+                == "approved"
+        };
+        assert!(!approved(), "an unverified git dir must not match");
+        let out = accept();
+        assert!(
+            out.status.success(),
+            "one accept at the same path must rebind: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(approved(), "and the approval applies again");
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     /// #978/#979: approving a repository that is not on this machine, without

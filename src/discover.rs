@@ -2059,7 +2059,22 @@ pub fn verified_git_dir_of(dir: &Path) -> Option<PathBuf> {
                 .filter(|o| o.status.success())
                 .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
                 .and_then(|p| std::fs::canonicalize(p).ok())?;
-            (git_dir == common).then_some(common)
+            if git_dir != common {
+                return None;
+            }
+            // `worktree_common_dir` follows a `.git` symlink before it asks
+            // anything, so a link to another repository's `.git` looks like a
+            // plain repository. Only a real `.git` directory counts; a bare
+            // repository has no toplevel and no `.git` entry to check.
+            let top = crate::git::output(dir, &["rev-parse", "--show-toplevel"])
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+            match top {
+                Some(top) => std::fs::symlink_metadata(top.join(".git"))
+                    .is_ok_and(|m| m.is_dir())
+                    .then_some(common),
+                None => Some(common),
+            }
         }
     }
 }
