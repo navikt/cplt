@@ -4034,7 +4034,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 // approval is bound to updates the record, with the
                 // checkout-relative pin so worktrees agree; an empty set is
                 // recorded too, so a lapse that returns shows again.
-                if !cli.doctor && entry.is_some() && matches!(verdict, trust::Verdict::Status(_)) {
+                if !cli.doctor && entry.is_some() {
                     warn_once("lapsed", "", "", "");
                     for key in &lapsed_keys {
                         let short = lapsed_key_notice(key);
