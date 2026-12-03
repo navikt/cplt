@@ -2570,7 +2570,7 @@ fn warn_once(topic: &str, key: &str, short: &str, full: &str) {
 /// checkout and worktree of one repository shares the record, and another
 /// repository's first showing is its own.
 fn flush_notices(home: &Path, project_dir: &Path, validated: bool) {
-    let scope = format!("repo:{}", project_dir.as_os_str().len().min(0));
+    let scope = format!("repo:{}", trust::repo_fingerprint(project_dir));
     let queued = PENDING_NOTICES
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
