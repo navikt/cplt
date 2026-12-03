@@ -21929,21 +21929,18 @@ mod tests {
     /// moved snapshot instead of reporting success.
     #[test]
     fn accept_of_approved_keys_refuses_a_snapshot_whose_target_moved() {
-        with_moved_target(|dir, stale| {
-            // Approve what the stale snapshot saw (`a`), then ask again with it.
-            let mut first = trust::TrustEntry {
-                repo: trust::approved_identity(dir, "https://github.com/acme/moved.git"),
-                accepted: trust::AcceptedProposals::default(),
+        with_moved_target(|dir, _| {
+            let point = |to: &str| {
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink(to, dir.join("link")).unwrap();
             };
-            trust::pin_keys(
-                &mut first.accepted,
-                vec!["allow.read".to_string()],
-                &stale.config.propose,
-                &stale.targets,
-            );
-            trust::save_trust(dir, &first).unwrap();
+            // Approve at `a`, then ask again with that snapshot after the move to `b`.
+            point("a");
+            let snapshot = repo_config::load_repo_config(dir).unwrap().unwrap();
             let keys = ["allow.read".to_string()];
-            assert!(failed(trust_accept(dir, stale, &keys, false, None)));
+            assert!(!failed(trust_accept(dir, &snapshot, &keys, false, None)));
+            point("b");
+            assert!(failed(trust_accept(dir, &snapshot, &keys, false, None)));
         });
     }
 
