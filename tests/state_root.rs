@@ -6,7 +6,9 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use cplt::config::{approval_dirs, config_dir, config_path, local_path, local_write_path};
+use cplt::config::{
+    approval_dirs, config_dir, config_path, local_path, local_write_path, remove_repo_dir_keyed,
+};
 use cplt::trust::{TrustEntry, load_trust, repo_fingerprint, revoke_trust, save_trust};
 
 /// `(home, legacy root, xdg root)` with `f` run under that HOME and XDG.
@@ -134,5 +136,36 @@ fn cplt_config_keeps_one_root() {
             assert_eq!(config_dir(), Some(home.join("custom")));
             assert_eq!(approval_dirs(), vec![home.join("custom")]);
         });
+    });
+}
+
+/// #1304: `trust revoke` unlinks a root in the local config where it lives. A
+/// copy written to the preferred root would leave the original grant in force.
+#[test]
+fn revoke_edits_a_local_config_found_only_in_the_alternate_root() {
+    with_roots("root-revoke-local", |home, legacy, xdg| {
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // XDG is the preferred root; the local config exists only in legacy.
+        std::fs::create_dir_all(xdg).unwrap();
+        std::fs::write(xdg.join("config.toml"), "").unwrap();
+        let preferred = local_write_path(&project).unwrap();
+        assert!(preferred.starts_with(xdg));
+        let alternate = legacy.join("local").join(preferred.file_name().unwrap());
+        std::fs::create_dir_all(alternate.parent().unwrap()).unwrap();
+        std::fs::write(
+            &alternate,
+            "[sandbox]\nrepo_dirs = [\"/work/other\", \"/work/keep\"]\n",
+        )
+        .unwrap();
+
+        let key = std::fs::canonicalize(&project).unwrap();
+        let removed = remove_repo_dir_keyed(&key.to_string_lossy(), "/work/other").unwrap();
+
+        assert!(removed);
+        let after = std::fs::read_to_string(&alternate).unwrap();
+        assert!(!after.contains("/work/other"), "grant stays: {after}");
+        assert!(after.contains("/work/keep"), "unrelated root lost: {after}");
+        assert!(!preferred.exists(), "copy created in the preferred root");
     });
 }
