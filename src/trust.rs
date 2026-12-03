@@ -1005,8 +1005,9 @@ pub fn granted_keys_targets(
 /// What `cplt trust accept` saves after linking repositories. Normally
 /// `candidate`. If a proposed path moved meanwhile, nothing is approved: the
 /// prior entry (keys, pins, recorded `[deny]`) is kept as it was, and only
-/// `linked` takes the candidate's value, so `cplt trust revoke` can find the
-/// roots just created.
+/// the candidate's new `linked` records are added, so `cplt trust revoke` can
+/// find the roots just created. `prior` is the stored entry, whether bound
+/// here or orphaned (the takeover case), never a default in its place.
 #[must_use]
 pub fn entry_after_link(
     prior: Option<&TrustEntry>,
@@ -1020,7 +1021,18 @@ pub fn entry_after_link(
         repo: candidate.repo.clone(),
         ..Default::default()
     });
-    kept.accepted.linked = candidate.accepted.linked;
+    // Merged, never replaced: the stored records are how revoke finds roots
+    // made earlier, including an orphaned entry's.
+    for repo in candidate.accepted.linked {
+        if !kept
+            .accepted
+            .linked
+            .iter()
+            .any(|l| l.path == repo.path && l.checkout == repo.checkout)
+        {
+            kept.accepted.linked.push(repo);
+        }
+    }
     kept
 }
 
@@ -1417,6 +1429,37 @@ mod tests {
             entry_after_link(Some(&prior), candidate.clone(), false),
             candidate
         );
+    }
+
+    /// An orphaned stored entry (bound elsewhere, its repository gone) is
+    /// kept as it was, with its own link records, when a path moves during
+    /// linking; the new link is added.
+    #[test]
+    fn a_move_during_linking_keeps_an_orphaned_entry() {
+        let mut prior = pinned(&smoke_proposal(&["acme/lib"]));
+        prior.repo.path = "/nonexistent/gone".into();
+        prior.repo.git_dir = "/nonexistent/gone/.git".into();
+        prior.accepted.deny = Some(ApprovedDeny {
+            paths: vec!["secrets".into()],
+            env: Vec::new(),
+        });
+        let old = LinkedRepo {
+            identity: "acme/lib".into(),
+            path: "/nonexistent/lib".into(),
+            checkout: "/nonexistent/gone".into(),
+        };
+        prior.accepted.linked = vec![old.clone()];
+        let new = LinkedRepo {
+            identity: "acme/other".into(),
+            path: "/nonexistent/other".into(),
+            checkout: String::new(),
+        };
+        let mut candidate = TrustEntry::default();
+        candidate.accepted.linked = vec![new.clone()];
+        let saved = entry_after_link(Some(&prior), candidate, true);
+        let mut want = prior.clone();
+        want.accepted.linked = vec![old, new];
+        assert_eq!(saved, want);
     }
 
     /// A recorded root-relative deny is not satisfied by the same text in a

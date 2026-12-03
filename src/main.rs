@@ -15769,7 +15769,8 @@ fn trust_accept(
                 // Linking can wait on a clone prompt: check again after it,
                 // before deciding what to save.
                 let moved = targets_moved(loaded);
-                let entry = trust::entry_after_link(stored_for_repo, entry, moved);
+                let entry = // The stored entry, bound here or orphaned: either way it is what stays.
+    trust::entry_after_link(stored.as_ref(), entry, moved);
                 if let Err(e) = trust::save_trust(project_dir, &entry) {
                     ui::error(&format!("Failed to save trust: {e}"));
                     return ExitCode::FAILURE;
@@ -15984,7 +15985,8 @@ fn trust_accept(
     // Linking can wait on a clone prompt: check again after it, before
     // deciding what to save. On movement only the links are recorded.
     let moved = targets_moved(loaded);
-    let entry = trust::entry_after_link(stored_for_repo, entry, moved);
+    let entry = // The stored entry, bound here or orphaned: either way it is what stays.
+    trust::entry_after_link(stored.as_ref(), entry, moved);
     if let Err(e) = trust::save_trust(project_dir, &entry) {
         ui::error(&format!("Failed to save trust: {e}"));
         return ExitCode::FAILURE;
