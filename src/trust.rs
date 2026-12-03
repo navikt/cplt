@@ -333,6 +333,31 @@ pub fn revoke_trust(project_dir: &Path) -> Result<(), String> {
     remove_in_dirs(&crate::config::approval_dirs(), &name)
 }
 
+/// Replace the entry in every config root with `entry`: written atomically to
+/// the resolved root first, and only then removed from the others. If the
+/// write fails, every existing copy stays, so a retry still finds it.
+pub fn replace_trust(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
+    let name = format!("{}.toml", repo_fingerprint(project_dir));
+    let content =
+        toml::to_string_pretty(entry).map_err(|e| format!("Cannot serialize trust entry: {e}"))?;
+    write_then_clear(&crate::config::approval_dirs(), &name, &content)
+}
+
+fn write_then_clear(dirs: &[PathBuf], name: &str, content: &str) -> Result<(), String> {
+    let (first, rest) = dirs
+        .split_first()
+        .ok_or("Cannot determine trust store directory")?;
+    let dir = first.join(TRUST_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create trust directory: {e}"))?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, content).map_err(|e| format!("Cannot write temp trust file: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot rename trust file: {e}"));
+    }
+    remove_in_dirs(rest, name)
+}
+
 /// Remove `<dir>/trust/<name>` from every root. Only a confirmed absence is
 /// skipped: any other error leaves a copy that may still apply, so it fails.
 fn remove_in_dirs(dirs: &[PathBuf], name: &str) -> Result<(), String> {
@@ -2119,6 +2144,29 @@ approved_at = "2026-05-01T12:00:00Z"
             remove_in_dirs(&dirs, "x.toml").is_ok(),
             "absent everywhere is fine"
         );
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_every_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join(TRUST_DIR).join("x.toml")).unwrap();
+        std::fs::create_dir_all(b.join(TRUST_DIR)).unwrap();
+        std::fs::write(b.join(TRUST_DIR).join("x.toml"), "old").unwrap();
+        let dirs = [a.clone(), b.clone()];
+        assert!(write_then_clear(&dirs, "x.toml", "new").is_err());
+        assert_eq!(
+            std::fs::read_to_string(b.join(TRUST_DIR).join("x.toml")).unwrap(),
+            "old",
+            "the other copy stays for a retry"
+        );
+        std::fs::remove_dir(a.join(TRUST_DIR).join("x.toml")).unwrap();
+        write_then_clear(&dirs, "x.toml", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.join(TRUST_DIR).join("x.toml")).unwrap(),
+            "new"
+        );
+        assert!(!b.join(TRUST_DIR).join("x.toml").exists(), "and then goes");
     }
 
     #[test]
