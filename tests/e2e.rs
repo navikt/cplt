@@ -9996,6 +9996,29 @@ paths = [
         );
         assert!(err.contains("no longer has these [deny] entries"), "{err}");
 
+        // #1309: `trust show` still lists what the store records.
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show"])
+            .output()
+            .expect("show runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Recorded for this repository")
+                && err.contains("still enforced at launch")
+                && err.contains("secrets-dir")
+                && err.contains("allow_localhost_any")
+                && err.contains("then run `cplt trust accept`"),
+            "{err}"
+        );
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(v["recorded"]["deny"]["paths"][0], "secrets-dir", "{v}");
+        assert_eq!(v["recorded"]["deny_enforced"], true, "{v}");
+        assert_eq!(v["recorded"]["keys"][0], "allow_localhost_any", "{v}");
+
         for (path, _) in trust_store_files(&config_file) {
             std::fs::write(path, "not = [toml").unwrap();
         }
@@ -10003,6 +10026,124 @@ paths = [
         assert!(err.contains("cannot be read"), "{err}");
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #1309: an unparsable `.cplt.toml` still lets `trust show` list the
+    /// recorded approval, with one line on what to fix.
+    #[test]
+    fn e2e_trust_show_lists_records_for_an_invalid_config() {
+        let (repo, config_file) = make_trust_repo(
+            "show-invalid",
+            "[propose]\nallow_localhost_any = true\n\n[deny]\nenv = [\"SECRET_X\"]\n",
+        );
+        let ok = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(ok.status.success(), "{ok:?}");
+        std::fs::write(repo.join(".cplt.toml"), "[propose\n").unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qam", "break"])
+            .output()
+            .unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show"])
+            .output()
+            .expect("show runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            err.contains("env SECRET_X") && err.contains("Failed to load .cplt.toml"),
+            "{err}"
+        );
+        assert_eq!(err.matches("Failed to load .cplt.toml").count(), 1, "{err}");
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(v["state"], "invalid", "{v}");
+        assert_eq!(v["recorded"]["deny"]["env"][0], "SECRET_X", "{v}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #1314: a lapsed approval gets one line naming the key and its command,
+    /// once per change, and the key stays unapplied on every launch.
+    #[test]
+    fn e2e_lapsed_approval_one_line_once_per_change() {
+        let (repo, config_file) =
+            make_trust_repo("lapse-once", "[propose.allow]\nread = [\"link\"]\n");
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir(repo.join(d)).unwrap();
+        }
+        let point = |to: &str| {
+            let _ = std::fs::remove_file(repo.join("link"));
+            std::os::unix::fs::symlink(to, repo.join("link")).unwrap();
+        };
+        point("a");
+        let ok = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(ok.status.success(), "{ok:?}");
+        let launch = |extra: &[&str]| {
+            let out = trust_cmd(&repo, &config_file)
+                .args(["--agent", "shell", "--print-profile"])
+                .args(extra)
+                .output()
+                .expect("profile runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let line = "cplt trust accept allow.read`";
+        point("b");
+        let b = std::fs::canonicalize(repo.join("b")).unwrap();
+        let (out, err) = launch(&[]);
+        assert_eq!(err.matches(line).count(), 1, "{err}");
+        assert!(!err.contains("Untrusted .cplt.toml"), "{err}");
+        assert!(
+            !out.contains(b.to_str().unwrap()),
+            "lapsed grant applied: {out}"
+        );
+        let (out, err) = launch(&[]);
+        assert!(!err.contains(line), "second launch repeats: {err}");
+        assert!(
+            !out.contains(b.to_str().unwrap()),
+            "lapsed grant applied: {out}"
+        );
+        assert!(launch(&["--verbose"]).1.contains(line));
+        point("c");
+        assert!(launch(&[]).1.contains(line), "a new target must show again");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #1314: an ignored tool-dir variable is named once per value.
+    #[test]
+    fn e2e_ignored_tool_dir_notice_once_per_value() {
+        let dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-1314-")
+            .tempdir_in(scratch_home())
+            .unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let run = |gopath: &Path, extra: &[&str]| {
+            let out = cplt_cmd()
+                .args(["--agent", "shell", "--print-profile"])
+                .args(extra)
+                .env("GOPATH", gopath)
+                .current_dir(project_dir())
+                .output()
+                .expect("cplt runs");
+            String::from_utf8_lossy(&out.stderr).contains("Ignoring GOPATH")
+        };
+        let (one, two) = (base.join("one"), base.join("two"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        assert!(run(&one, &[]), "first launch must name it");
+        assert!(!run(&one, &[]), "same value must stay silent");
+        assert!(run(&one, &["--verbose"]), "--verbose shows it again");
+        assert!(run(&two, &[]), "a new value must show");
     }
 
     /// The `--hash` printed by `cplt trust` covers where a proposed symlink
@@ -11387,12 +11528,18 @@ paths = [
             .prefix(".cplt-e2e-1128-")
             .tempdir_in(scratch_home())
             .unwrap();
-        let gopath = std::fs::canonicalize(dir.path()).unwrap().join("gopath");
-        std::fs::create_dir(&gopath).unwrap();
-        for args in [
+        for (n, args) in [
             vec!["--no-validate", "exec", "--", "/usr/bin/true"],
             vec!["--agent", "shell", "doctor"],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A fresh value each: the notice prints once per value (#1314).
+            let gopath = std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join(format!("gopath{n}"));
+            std::fs::create_dir(&gopath).unwrap();
             let output = cplt_cmd()
                 .args(&args)
                 .env("GOPATH", &gopath)

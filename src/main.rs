@@ -2012,11 +2012,18 @@ fn merge_tool_path_env_overrides(
         // so this is the single choke point where the effective grant is vetted.
         // Applies to read grants too (read access to `/` or `$HOME` over-grants).
         if !cplt::sandbox::tool_override_path_is_safe(&path, home) {
-            ui::warn(&format!(
-                "Ignoring {} = {}: resolves to an unsafe root or HOME and would defeat the sandbox",
-                ovr.name,
-                path.to_string_lossy().escape_debug()
-            ));
+            let key = format!("{}\0unsafe", path.display());
+            warn_once(
+                home,
+                "tool-dirs",
+                &format!("tooldir-{}", ovr.name),
+                &key,
+                &format!(
+                    "Ignoring {} = {}: resolves to an unsafe root or HOME and would defeat the sandbox",
+                    ovr.name,
+                    path.to_string_lossy().escape_debug()
+                ),
+            );
             continue;
         }
         // The same tree as the default, reached through a link
@@ -2057,32 +2064,46 @@ fn merge_tool_path_env_overrides(
                     .chain(repo_dirs.iter().map(PathBuf::as_path))
                     .collect();
                 let fix = tool_dir_grant_fix(home, &path, kind, ovr.name, &hint_roots);
-                ui::warn(&format!(
-                    "Ignoring {} = {}: an env-set tool dir is granted only when it is a directory \
+                let key = format!("{}\0outside-{kind}", path.display());
+                warn_once(
+                    home,
+                    "tool-dirs",
+                    &format!("tooldir-{}", ovr.name),
+                    &key,
+                    &format!(
+                        "Ignoring {} = {}: an env-set tool dir is granted only when it is a directory \
                  under ~/.cache, ~/Library/Caches (not a personal-app cache), another cplt \
                  tool cache, {}the project or /tmp, so no grant is added. {fix}",
-                    ovr.name,
-                    path.to_string_lossy().escape_debug(),
-                    if ovr.write {
-                        ""
-                    } else {
-                        "a known SDK root (~/.jdks, ~/.dotnet, /usr/lib/jvm, mise, ...), "
-                    },
-                ));
+                        ovr.name,
+                        path.to_string_lossy().escape_debug(),
+                        if ovr.write {
+                            ""
+                        } else {
+                            "a known SDK root (~/.jdks, ~/.dotnet, /usr/lib/jvm, mise, ...), "
+                        },
+                    ),
+                );
             }
             continue;
         }
         // Second layer: never open a protected path.
         if let Some(prot) = protected {
-            ui::warn(&format!(
-                "Ignoring {} = {}: it reaches {}, which the sandbox protects, so no grant is \
+            let key = format!("{}\0protected", path.display());
+            warn_once(
+                home,
+                "tool-dirs",
+                &format!("tooldir-{}", ovr.name),
+                &key,
+                &format!(
+                    "Ignoring {} = {}: it reaches {}, which the sandbox protects, so no grant is \
              added and writes there stay denied. Point {} at a directory outside it: {}",
-                ovr.name,
-                path.to_string_lossy().escape_debug(),
-                prot.to_string_lossy().escape_debug(),
-                ovr.name,
-                cplt::sandbox::env_dir_move_fix(ovr.name)
-            ));
+                    ovr.name,
+                    path.to_string_lossy().escape_debug(),
+                    prot.to_string_lossy().escape_debug(),
+                    ovr.name,
+                    cplt::sandbox::env_dir_move_fix(ovr.name)
+                ),
+            );
             continue;
         }
         // Third layer: with `sandbox.readonly_host_tool_paths` on, an env var
@@ -2091,14 +2112,21 @@ fn merge_tool_path_env_overrides(
             && resolved.readonly_host_tool_paths
             && let Some(ro) = cplt::sandbox::env_tool_path_readonly_host(home, &path)
         {
-            ui::warn(&format!(
-                "Ignoring {var} = {}: it overlaps {ro}, which sandbox.readonly_host_tool_paths \
+            let key = format!("{}\0readonly", path.display());
+            warn_once(
+                home,
+                "tool-dirs",
+                &format!("tooldir-{}", ovr.name),
+                &key,
+                &format!(
+                    "Ignoring {var} = {}: it overlaps {ro}, which sandbox.readonly_host_tool_paths \
              keeps read-only, so no grant is added. Point {var} at a directory that is not \
              {ro}, inside it or above it (for example a sibling of it), or turn the key off.",
-                path.to_string_lossy().escape_debug(),
-                var = ovr.name,
-                ro = ro.to_string_lossy().escape_debug(),
-            ));
+                    path.to_string_lossy().escape_debug(),
+                    var = ovr.name,
+                    ro = ro.to_string_lossy().escape_debug(),
+                ),
+            );
             continue;
         }
         // One root per default tree: a second segment of a list var
@@ -2227,6 +2255,9 @@ struct ResolvedContext {
     worktree_root: Option<PathBuf>,
     active_agent: agent::Agent,
     unapproved_proposals: Vec<String>,
+    /// Approved keys whose paths now resolve elsewhere (#1314), already named
+    /// on their own line, so the quiet launch notice does not count them again.
+    lapsed_keys: Vec<String>,
     /// The launch approved this repository's `.cplt.toml`: a current
     /// `cplt trust` approval bound to it, or `--accept-repo-config` (#732).
     repo_trusted: bool,
@@ -2502,6 +2533,27 @@ fn deny_unknown(config: &repo_config::RepoConfig) -> String {
         .cloned()
         .collect::<Vec<_>>()
         .join(", deny.")
+}
+
+/// Print `msg` once per change (#1314): only when `key` differs from what was
+/// last shown for `topic` in `scope`, and on every launch under `--verbose`.
+/// nav-pilot passes these lines through unchanged, so a notice that repeats
+/// on every launch drowns the ones that need action. State lives in cplt's
+/// state dir, which the sandbox denies; a broken record only re-shows.
+fn warn_once(home: &Path, scope: &str, topic: &str, key: &str, msg: &str) {
+    if cplt::launch_state::changed_scoped(home, scope, topic, key) || ui::verbose() {
+        ui::warn(msg);
+    }
+}
+
+/// The one line for an approved `.cplt.toml` key whose path now resolves
+/// somewhere else (#1314): the grant is not applied, and the exact command
+/// re-approves that key alone.
+fn lapsed_key_notice(key: &str) -> String {
+    format!(
+        ".cplt.toml {key}: a path now resolves somewhere other than when it was approved, \
+         so it is not applied. Review with `cplt trust`, re-approve with `cplt trust accept {key}`"
+    )
 }
 
 /// The one line that says a repo's `[propose]` is waiting for approval. Also
@@ -3786,6 +3838,10 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
 
     // ── Load and apply per-repo config (.cplt.toml) ──────────────
     let mut unapproved_proposals: Vec<String> = Vec::new();
+    // Approved keys whose paths now resolve elsewhere (#1314). They stay in
+    // `unapproved_proposals` (not applied); this only keeps them out of the
+    // generic "Untrusted .cplt.toml" notice, which they already have a line for.
+    let mut lapsed_keys: Vec<String> = Vec::new();
     // Kept for the warning below, which names what each unapproved key would
     // grant. `repos` in particular is opaque as a bare key name.
     let mut repo_propose = repo_config::ProposeSection::default();
@@ -3892,6 +3948,37 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                         "untrusted"
                     },
                 );
+                if let (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Current)) =
+                    (&entry, verdict)
+                {
+                    let granted = trust::approved_for_targets(t, &loaded.config.propose, targets);
+                    lapsed_keys = t
+                        .accepted
+                        .keys
+                        .iter()
+                        .filter(|k| !granted.contains(k))
+                        .cloned()
+                        .collect();
+                }
+                // Once per change, keyed by repository identity so every
+                // checkout and worktree shares it. Not behind `quiet`: the
+                // key is not applied, and the line says how to restore it.
+                // Recorded empty too, so a lapse that returns shows again.
+                if !cli.doctor {
+                    let state = format!(
+                        "{}\0{}",
+                        lapsed_keys.join(","),
+                        trust::reviewed_hash(&loaded.config.propose, &loaded.config.deny, targets)
+                    );
+                    let scope = format!("repo:{}", trust::repo_fingerprint(&project_dir));
+                    let changed =
+                        cplt::launch_state::changed_scoped(&home_dir, &scope, "lapsed", &state);
+                    if changed || ui::verbose() {
+                        for key in &lapsed_keys {
+                            ui::warn(&lapsed_key_notice(key));
+                        }
+                    }
+                }
                 let proposes_nothing =
                     repo_config::proposed_keys(&loaded.config.propose).is_empty();
                 let nothing_proposed = !loaded.propose_dropped && proposes_nothing;
@@ -3991,27 +4078,8 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                                 ));
                             }
                         }
-                        // Same text, but an approved path now resolves
-                        // somewhere else (a symlink was retargeted).
-                        (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Current)) => {
-                            let granted =
-                                trust::approved_for_targets(t, &loaded.config.propose, targets);
-                            let moved: Vec<&str> = t
-                                .accepted
-                                .keys
-                                .iter()
-                                .map(String::as_str)
-                                .filter(|k| !granted.iter().any(|g| g == k))
-                                .collect();
-                            if !moved.is_empty() {
-                                ui::warn(&format!(
-                                    ".cplt.toml paths now resolve somewhere other than when they \
-                                     were approved: {}. Review with `cplt trust`, then re-approve \
-                                     with `cplt trust accept`",
-                                    moved.join(", ")
-                                ));
-                            }
-                        }
+                        // An approved path that now resolves somewhere else
+                        // got its own line above (`lapsed_keys`).
                         // No trust entry: the "Untrusted .cplt.toml" notice
                         // below lists what is pending, so nothing to add here.
                         _ => {}
@@ -4263,9 +4331,13 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
     }
 
     // Show unapproved permissions warning (non-fatal — deny-default keeps us safe)
-    if !unapproved_proposals.is_empty() && !resolved.quiet {
-        ui::warn(&untrusted_repo_config_notice(unapproved_proposals.len()));
-        for key in &unapproved_proposals {
+    let pending: Vec<&String> = unapproved_proposals
+        .iter()
+        .filter(|k| !lapsed_keys.contains(k))
+        .collect();
+    if !pending.is_empty() && !resolved.quiet {
+        ui::warn(&untrusted_repo_config_notice(pending.len()));
+        for key in pending {
             match repo_config::propose_key_detail(&repo_propose, key, Some(5)) {
                 Some(detail) => eprintln!(
                     "  {}○{} {key}: {detail}",
@@ -4477,6 +4549,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         worktree_root,
         active_agent,
         unapproved_proposals,
+        lapsed_keys,
         repo_trusted,
         configured_quiet,
     })
@@ -5731,6 +5804,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         worktree_root,
         active_agent,
         unapproved_proposals,
+        lapsed_keys,
         repo_trusted,
         configured_quiet: _,
     } = resolve_context(&cli, false)?;
@@ -6284,10 +6358,14 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
 
     // Print comprehensive summary and confirm before launching Copilot
     let confirm = if resolved.quiet {
-        if !unapproved_proposals.is_empty() {
+        let pending = unapproved_proposals
+            .iter()
+            .filter(|k| !lapsed_keys.contains(k))
+            .count();
+        if pending > 0 {
             ui::warn_id(
                 "hint.untrusted-repo-config",
-                &untrusted_repo_config_notice(unapproved_proposals.len()),
+                &untrusted_repo_config_notice(pending),
             );
         }
         None
@@ -8107,11 +8185,18 @@ fn accept_tool_dir(
     }
     if let Some(prot) = cplt::sandbox::env_tool_path_protected(home_dir, &path) {
         if !quiet {
-            ui::warn(&format!(
-                "Ignoring {var} = {}: it resolves into protected path {}.",
-                path.to_string_lossy().escape_debug(),
-                prot.to_string_lossy().escape_debug()
-            ));
+            let key = format!("{}\0protected", path.display());
+            warn_once(
+                home_dir,
+                "tool-dirs",
+                &format!("tooldir-{var}"),
+                &key,
+                &format!(
+                    "Ignoring {var} = {}: it resolves into protected path {}.",
+                    path.to_string_lossy().escape_debug(),
+                    prot.to_string_lossy().escape_debug()
+                ),
+            );
         }
         return None;
     }
@@ -8122,12 +8207,19 @@ fn accept_tool_dir(
             .iter()
             .any(|g| std::fs::canonicalize(g).is_ok_and(|g| path.starts_with(g)));
         if !quiet && !covered {
-            ui::warn(&format!(
-                "Ignoring {var} = {}: an env-set SDK dir is granted read only under a known SDK or tool \
+            let key = format!("{}\0outside-sdk", path.display());
+            warn_once(
+                home_dir,
+                "tool-dirs",
+                &format!("tooldir-{var}"),
+                &key,
+                &format!(
+                    "Ignoring {var} = {}: an env-set SDK dir is granted read only under a known SDK or tool \
              root (~/.sdkman, ~/.jdks, /usr/lib/jvm, /Library/Java, mise, asdf, ...). {}",
-                path.to_string_lossy().escape_debug(),
-                tool_dir_grant_fix(home_dir, &path, "read", var, roots)
-            ));
+                    path.to_string_lossy().escape_debug(),
+                    tool_dir_grant_fix(home_dir, &path, "read", var, roots)
+                ),
+            );
         }
         return None;
     }
@@ -9419,6 +9511,7 @@ fn run_exec_command(
         repo_roots,
         worktree_root,
         unapproved_proposals,
+        lapsed_keys: _,
         repo_trusted: _,
         configured_quiet: _,
         // active_agent from resolve_context is ignored — exec always uses Shell
@@ -9986,6 +10079,7 @@ fn run_check_command(
         worktree_root,
         active_agent,
         unapproved_proposals: _,
+        lapsed_keys: _,
         repo_trusted: _,
         configured_quiet: _,
         launch_dir: _,
@@ -11044,6 +11138,7 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
         worktree_root,
         active_agent,
         unapproved_proposals,
+        lapsed_keys: _,
         repo_trusted: _,
         launch_dir,
         configured_quiet,
@@ -14214,22 +14309,35 @@ fn run_trust_command(action: Option<TrustAction>) -> ExitCode {
             // different on-disk situations this actually is (#183).
             let state = repo_config::repo_config_state(&project_dir);
             let msg = state.explain().unwrap_or_default();
+            // Shown once, inside the next-step line, when records exist.
+            let shown = matches!(action, None | Some(TrustAction::Show { .. }))
+                && print_recorded_trust(&project_dir, &msg);
             return match state {
                 repo_config::RepoConfigState::Missing
                 | repo_config::RepoConfigState::NotAGitRepo { has_file: false } => {
-                    ui::info(&msg);
+                    if !shown {
+                        ui::info(&msg);
+                    }
                     ExitCode::SUCCESS
                 }
                 // A file is there but cplt cannot use it — the user asked for
                 // something that did not happen, so this is a failure.
                 _ => {
-                    ui::error(&msg);
+                    if !shown {
+                        ui::error(&msg);
+                    }
                     ExitCode::FAILURE
                 }
             };
         }
         Err(e) => {
-            ui::error(&format!("Failed to load .cplt.toml: {e}"));
+            let msg = format!("Failed to load .cplt.toml: {e}");
+            if matches!(action, None | Some(TrustAction::Show { .. }))
+                && print_recorded_trust(&project_dir, &msg)
+            {
+                return ExitCode::FAILURE;
+            }
+            ui::error(&msg);
             return ExitCode::FAILURE;
         }
     };
@@ -14410,6 +14518,86 @@ fn proposed_repo_lines(
 
 /// `cplt trust show --json`. `version` lets a consumer refuse a shape it does
 /// not know.
+/// What the trust store still records for this repository when `.cplt.toml`
+/// is missing or does not load (#1309): the launch keeps enforcing a recorded
+/// `[deny]` and keeps linked roots, so `cplt trust show` must still name them.
+/// Read-only: releasing them without the file is not offered here.
+struct RecordedTrust {
+    keys: Vec<String>,
+    deny: trust::ApprovedDeny,
+    linked: Vec<trust::LinkedRepo>,
+    /// The approval is bound to this checkout, so its recorded `[deny]` applies.
+    bound_here: bool,
+}
+
+fn recorded_trust(project_dir: &Path) -> Result<Option<RecordedTrust>, String> {
+    Ok(
+        trust::load_trust_checked(project_dir)?.map(|t| RecordedTrust {
+            bound_here: trust::approved_path_matches(&t, project_dir),
+            keys: t.accepted.keys,
+            deny: t.accepted.deny.unwrap_or_default(),
+            linked: t.accepted.linked,
+        }),
+    )
+}
+
+/// The one line for a repository whose `.cplt.toml` cannot be used while the
+/// trust store still holds records for it.
+fn stranded_next_step(problem: &str) -> String {
+    format!(
+        "{problem} Recorded approvals stay as listed: fix or restore .cplt.toml, then run \
+         `cplt trust accept`."
+    )
+}
+
+fn print_recorded_trust(project_dir: &Path, problem: &str) -> bool {
+    let r = match recorded_trust(project_dir) {
+        Ok(Some(r)) => r,
+        Ok(None) => return false,
+        Err(e) => {
+            ui::warn(&format!(
+                "The approval for this repository cannot be read ({e}). Fix or remove the file, \
+                 then run `cplt trust accept`."
+            ));
+            return true;
+        }
+    };
+    eprintln!("Recorded for this repository:");
+    let none = || "none".to_string();
+    let list = |v: &[String]| if v.is_empty() { none() } else { v.join(", ") };
+    eprintln!(
+        "  approved keys (not applied without the file): {}",
+        list(&r.keys)
+    );
+    let applies = if r.bound_here {
+        "still enforced at launch"
+    } else {
+        "approved in another checkout, not applied here"
+    };
+    if !r.deny.is_empty() {
+        eprintln!(
+            "  [deny] ({applies}): {}",
+            list(
+                &r.deny
+                    .paths
+                    .iter()
+                    .map(|p| format!("paths {}", cplt::audit::escape_path(p)))
+                    .chain(r.deny.env.iter().map(|e| format!("env {e}")))
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
+    for l in &r.linked {
+        eprintln!(
+            "  linked: {} -> {}",
+            l.identity.escape_debug(),
+            cplt::audit::escape_path(&l.path)
+        );
+    }
+    ui::warn(&stranded_next_step(problem));
+    true
+}
+
 fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
     // The launch warns from the same state, so the two cannot disagree.
     let config_state = repo_config::repo_config_state(project_dir);
@@ -14423,7 +14611,21 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
             | repo_config::RepoConfigState::CommittedButNotAFile
     );
     let bare = |state: &str, message: String| {
+        let recorded = match recorded_trust(project_dir) {
+            Ok(Some(r)) => serde_json::json!({
+                "keys": r.keys,
+                "deny": { "paths": r.deny.paths, "env": r.deny.env },
+                "deny_enforced": r.bound_here && !r.deny.is_empty(),
+                "linked": r.linked.iter().map(|l| serde_json::json!({
+                    "identity": l.identity, "path": l.path,
+                })).collect::<Vec<_>>(),
+                "next": stranded_next_step(&message),
+            }),
+            Ok(None) => serde_json::Value::Null,
+            Err(e) => serde_json::json!({ "error": e }),
+        };
         serde_json::json!({
+            "recorded": recorded,
             "version": 1,
             "state": state,
             "project_dir": project_dir.display().to_string(),
