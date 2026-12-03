@@ -191,6 +191,11 @@ jobs:
         run: |
           which sandbox-exec
           sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          # /usr/bin/python3 is the Xcode shim. Run it once outside the sandbox
+          # so xcrun's lookup cache exists before tests call it sandboxed
+          # (e2e_launcher_procargs_hold_no_exported_value). In one serial job an
+          # earlier suite did this by accident; the e2e shard has no such suite.
+          /usr/bin/python3 -c pass
 
       - name: Run offline probe checks
         run: python3 --version && python3 -B hack/test-probe-copilot-no-auth.py && python3 -B hack/test-probe-copilot-auth-contract.py && python3 -B hack/test-probe-linux-secret-service.py && python3 -B hack/test-check-pr-body.py
