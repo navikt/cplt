@@ -14625,7 +14625,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
             Err(e) => serde_json::json!({ "error": e }),
         };
         serde_json::json!({
-            "recorded": recorded,
+            "recorded": recorded.get("none"),
             "version": 1,
             "state": state,
             "project_dir": project_dir.display().to_string(),
