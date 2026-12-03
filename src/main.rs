@@ -21885,25 +21885,40 @@ mod tests {
     /// A committed repo whose `link` points at `a`, plus a stale snapshot of it
     /// and a scratch trust store; `link` is retargeted to `b` after the load.
     fn with_moved_target(f: impl FnOnce(&Path, &repo_config::LoadedRepoConfig)) {
-        let (_g, dir, _) = committed_repo_config("[propose.allow]\nread = [\"link\"]\n");
-        git_in(
-            &dir,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/acme/moved.git",
+        // Scratch HOME and XDG_* around the fixture too: its git and config
+        // reads must not see the machine's.
+        let scratch = tempfile::tempdir().unwrap();
+        let s = scratch.path();
+        let cfg = s.join("cfg").join("config.toml");
+        temp_env::with_vars(
+            [
+                ("HOME", Some(s.join("home"))),
+                ("XDG_CONFIG_HOME", Some(s.join("xc"))),
+                ("XDG_DATA_HOME", Some(s.join("xd"))),
+                ("XDG_STATE_HOME", Some(s.join("xs"))),
+                ("XDG_CACHE_HOME", Some(s.join("xk"))),
+                ("CPLT_CONFIG", Some(cfg)),
             ],
+            || {
+                let (_g, dir, _) = committed_repo_config("[propose.allow]\nread = [\"link\"]\n");
+                git_in(
+                    &dir,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/acme/moved.git",
+                    ],
+                );
+                std::fs::create_dir(dir.join("a")).unwrap();
+                std::fs::create_dir(dir.join("b")).unwrap();
+                std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+                let stale = repo_config::load_repo_config(&dir).unwrap().unwrap();
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink("b", dir.join("link")).unwrap();
+                f(&dir, &stale);
+            },
         );
-        std::fs::create_dir(dir.join("a")).unwrap();
-        std::fs::create_dir(dir.join("b")).unwrap();
-        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
-        let stale = repo_config::load_repo_config(&dir).unwrap().unwrap();
-        std::fs::remove_file(dir.join("link")).unwrap();
-        std::os::unix::fs::symlink("b", dir.join("link")).unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let cfg = store.path().join("config.toml");
-        temp_env::with_vars([("CPLT_CONFIG", Some(cfg.as_os_str()))], || f(&dir, &stale));
     }
 
     fn failed(code: ExitCode) -> bool {

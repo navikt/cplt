@@ -10072,6 +10072,7 @@ paths = [
                 .args(["--print-profile"])
                 .output()
                 .expect("profile runs");
+            assert!(out.status.success(), "{out:?}");
             String::from_utf8_lossy(&out.stderr).to_string()
         };
         let before = launch(&repo);
@@ -10119,6 +10120,7 @@ paths = [
             .args(["--print-profile"])
             .output()
             .expect("profile runs");
+        assert!(out.status.success(), "{out:?}");
         let (stdout, stderr) = (
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
@@ -10173,6 +10175,7 @@ paths = [
             .args(["--print-profile"])
             .output()
             .expect("profile runs");
+        assert!(out.status.success(), "{out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         let line = |needle: &str| {
             err.lines()
