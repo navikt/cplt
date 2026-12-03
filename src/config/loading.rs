@@ -1753,7 +1753,7 @@ impl Resolved {
         // The full table once per change since the last accepted launch
         // (TTY or headless), and whenever there is a prompt.
         let changed = confirm.display_changed(home_dir, project_dir);
-        if full || (!self.yes && !confirm.confirmed) {
+        if full || changed || (!self.yes && !confirm.confirmed) {
             confirm.shown = tty;
             if changed {
                 // #1007: "table" is the whole table, printed in full right below.
