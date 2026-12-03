@@ -1801,7 +1801,7 @@ const CONFIRM_PROMPT: &str =
 /// summary shows the full table in exactly that case, so the user never
 /// confirms a profile they were not shown (#1316).
 fn prompt_forced(yes: bool, pending_or_no_yes: bool) -> bool {
-    yes && pending_or_no_yes
+    !yes && pending_or_no_yes
 }
 
 /// Whether a controlling terminal is there to prompt on.
