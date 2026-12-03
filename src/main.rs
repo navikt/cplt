@@ -1566,26 +1566,6 @@ struct RepoRoot {
     source: RepoDirSource,
 }
 
-/// Validate the named repository roots against the launch repository.
-///
-/// The roots are the union of `--repo-dir` flags and `sandbox.repo_dirs` from
-/// the per-repo local config (#340), deduped, flags first, order preserved. A
-/// flag *adds to* the persisted set; it never replaces it.
-///
-/// A named root is a first-class repository the agent works in, not a grant:
-/// stage 1 accepts only roots *nested* in the project directory, which already
-/// carries the filesystem access as one subtree, so naming one declares its
-/// identity and changes no file rule.
-///
-/// Every rule below reapplies to the persisted entries on every launch, not
-/// only when they are written. The file may be weeks old and the tree it names
-/// is agent-writable, so a root that was a real repository when it was written
-/// may since have become a symlink, moved, or stopped being one. Validating at
-/// write time only would be a grant that outlives its own evidence.
-///
-/// Every refusal here is a launch-time refusal on purpose. The set decides what
-/// `gh` may target and what `GH_REPO` is pinned to, so a root that is not the
-/// repository the user thinks it is would misdirect writes — the #213 shape.
 /// The first symlink met while resolving `path` hop by hop whose own location
 /// lies in `tree`, following every link's target, so `/a -> <tree>/b -> /c`
 /// is caught too. A chain over 40 links counts as a hit (fail closed).
@@ -1629,6 +1609,26 @@ fn symlink_hop_inside(path: &Path, tree: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Validate the named repository roots against the launch repository.
+///
+/// The roots are the union of `--repo-dir` flags and `sandbox.repo_dirs` from
+/// the per-repo local config (#340), deduped, flags first, order preserved. A
+/// flag *adds to* the persisted set; it never replaces it.
+///
+/// A named root is a first-class repository the agent works in, not a grant:
+/// stage 1 accepts only roots *nested* in the project directory, which already
+/// carries the filesystem access as one subtree, so naming one declares its
+/// identity and changes no file rule.
+///
+/// Every rule below reapplies to the persisted entries on every launch, not
+/// only when they are written. The file may be weeks old and the tree it names
+/// is agent-writable, so a root that was a real repository when it was written
+/// may since have become a symlink, moved, or stopped being one. Validating at
+/// write time only would be a grant that outlives its own evidence.
+///
+/// Every refusal here is a launch-time refusal on purpose. The set decides what
+/// `gh` may target and what `GH_REPO` is pinned to, so a root that is not the
+/// repository the user thinks it is would misdirect writes — the #213 shape.
 fn validate_repo_dirs(
     cli_dirs: &[PathBuf],
     local_dirs: &[String],
@@ -20041,6 +20041,50 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("passes through a symlink"), "{err}");
+    }
+
+    /// #1260: `symlink_hop_inside` fails closed on a symlink loop and resolves
+    /// relative links accurately (both outside and hopping into the tree).
+    #[test]
+    fn symlink_hop_inside_handles_loops_and_relative_links() {
+        let (_guard, root) = canonical_tempdir();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        let target = outside.join("target");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        // Symlink loop outside the tree hits the 40-hop limit and returns Some.
+        std::os::unix::fs::symlink(outside.join("loop_b"), outside.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink(outside.join("loop_a"), outside.join("loop_b")).unwrap();
+        assert!(
+            symlink_hop_inside(&outside.join("loop_a/leaf"), &project).is_some(),
+            "symlink loop must fail closed"
+        );
+
+        // Relative link wholly outside the tree is allowed.
+        std::os::unix::fs::symlink("../target", outside.join("sub/rel_ok")).unwrap();
+        assert_eq!(
+            symlink_hop_inside(&outside.join("sub/rel_ok/leaf"), &project),
+            None
+        );
+
+        // Relative link outside the tree that hops into a link inside the tree.
+        std::os::unix::fs::symlink(&target, project.join("hop")).unwrap();
+        std::os::unix::fs::symlink("../../project/hop", outside.join("sub/rel_in")).unwrap();
+        assert_eq!(
+            symlink_hop_inside(&outside.join("sub/rel_in/leaf"), &project),
+            Some(project.join("hop"))
+        );
+
+        // Relative link directly inside the tree is caught.
+        std::fs::create_dir_all(project.join("nested")).unwrap();
+        std::os::unix::fs::symlink("../../outside/target", project.join("nested/rel")).unwrap();
+        assert_eq!(
+            symlink_hop_inside(&project.join("nested/rel/leaf"), &project),
+            Some(project.join("nested/rel"))
+        );
     }
 
     #[test]

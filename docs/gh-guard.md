@@ -128,9 +128,12 @@ gh's built-in aliases are resolved before the policy lookup, so `gh pr new` is
 decided as `gh pr create` and `gh cs delete` as `gh codespace delete`.
 
 Any other word after `gh` is refused, whatever `unknown_command` says. It is
-either a user alias, defined in gh config that the agent can write, so the
-guard cannot know what it runs, or an extension. `gh co` is gh's default alias
-for `gh pr checkout` and is refused too: run `gh pr checkout`.
+either a user alias (the guard does not resolve user aliases, so it cannot know
+what they run) or an extension. `gh co` is gh's default alias for
+`gh pr checkout` and is refused too: run `gh pr checkout`. Two-word user aliases
+under a built-in command (for example `attestation xx`) are also not resolved
+by the guard; because `GH_CONFIG_DIR` is pinned to the launch-time read-only
+config, they can come only from your own gh config, not from the sandbox.
 
 To let an extension run, name it in your global config:
 
