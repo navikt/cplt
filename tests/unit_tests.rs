@@ -13029,6 +13029,10 @@ fn config_set_refuses_strict_macos_reads_with_personal_app_cache() {
     );
     assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
     assert!(stderr.contains("Nothing was written."), "{stderr}");
+    assert!(
+        !xdg_cfg.join("cplt/local").exists(),
+        "local config file must not be created after refusal"
+    );
 
     // Control: dev cache is still allowed with strict_macos_reads on.
     let out = run(&["allow.read", "~/Library/Caches/go-build"]);
