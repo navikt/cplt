@@ -33,7 +33,7 @@ pub use error::{ConfigError, IN_SANDBOX_HINT, is_absent};
 pub use loading::{exec_tool_dir_warning, repo_proposal_refusals};
 pub use local::{
     is_local_path_key, linked_identities, list_local, load_local, local_dir, local_path,
-    local_write_path, parse_local_doc, remove_repo_dir, resolve_path_entry,
+    local_write_path, parse_local_doc, remove_repo_dir, remove_repo_dir_keyed, resolve_path_entry,
     resolve_path_entry_for_removal, set_linked_identity, stamp_local_header,
     validate_local_document,
 };

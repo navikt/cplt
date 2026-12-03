@@ -8266,6 +8266,63 @@ paths = [
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// The recorded checkout path now resolves, through a symlink, to another
+    /// checkout of the same repository. Revoke must edit the config recorded at
+    /// approval time, not the one the link leads to.
+    #[test]
+    fn e2e_revoke_does_not_follow_a_redirected_checkout_path() {
+        let (repo, wt, config_file) = revoke_scope_fixture("scope-redirect");
+        run_ok(&wt, &config_file, &["trust", "accept", "repos"]);
+        run_ok(&repo, &config_file, &["link", "navikt/e2e-model"]);
+        let moved = wt.with_file_name("wt-moved");
+        let out = git_cmd(&repo)
+            .args(["worktree", "move"])
+            .arg(&wt)
+            .arg(&moved)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree move failed");
+        std::os::unix::fs::symlink(&repo, &wt).unwrap();
+        run_ok(&repo, &config_file, &["trust", "revoke", "repos"]);
+        assert!(
+            roots_in(&repo, &config_file).contains("e2e-model"),
+            "the hand-linked root in the link's target stays"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A local config that cannot be edited must not cost the record revoke
+    /// needs to retry: revoke fails, and succeeds once the file is fixed.
+    #[test]
+    fn e2e_revoke_keeps_the_linked_record_when_unlinking_fails() {
+        let (repo, _wt, config_file) = revoke_scope_fixture("scope-fail");
+        run_ok(&repo, &config_file, &["trust", "accept", "repos"]);
+        let local_dir = config_file.parent().unwrap().join("local");
+        let file = std::fs::read_dir(&local_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("e2e-model")))
+            .expect("local config");
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\n[[[ not toml\n")).unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "revoke", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "revoke must fail while the root stays linked"
+        );
+        std::fs::write(&file, &good).unwrap();
+        run_ok(&repo, &config_file, &["trust", "revoke", "--all"]);
+        assert!(
+            !roots_in(&repo, &config_file).contains("e2e-model"),
+            "the retry removes the root"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// A linked record from before `checkout` was recorded names no writer.
     /// Revoke must say where the root is still linked instead of staying quiet.
     #[test]

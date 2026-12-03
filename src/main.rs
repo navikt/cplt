@@ -15080,7 +15080,15 @@ fn merge_linked(
 /// is theirs, and revoking a repository's proposal must not take it away. That
 /// is why the approval records what it wrote rather than re-deriving it from
 /// the proposal, which may since have changed.
-fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo], approved_at: &str) {
+/// Returns the records whose root could not be removed because a local config
+/// could not be read or written, so the caller keeps them for a retry.
+#[must_use]
+fn unlink_approved_repos(
+    project_dir: &Path,
+    linked: &[trust::LinkedRepo],
+    approved_at: &str,
+) -> Vec<trust::LinkedRepo> {
+    let mut failed = Vec::new();
     for repo in linked {
         // The checkout the approval wrote into (#516: accept in one worktree,
         // revoke from another). Only there: the same path linked by hand in a
@@ -15091,10 +15099,16 @@ fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo], appro
         let recorded = if legacy { approved_at } else { &repo.checkout };
         let target = approval_checkout(project_dir, Path::new(recorded));
         let shown_root = cplt::audit::escape_path(&repo.path);
-        let removed = match target
-            .as_deref()
-            .map(|c| (c, config::remove_repo_dir(c, &repo.path)))
-        {
+        let removed = match target.as_deref().map(|c| {
+            // The key recorded at approval, verbatim: re-resolving the
+            // path could follow a symlink to another checkout's file.
+            let result = if legacy {
+                config::remove_repo_dir(c, &repo.path)
+            } else {
+                config::remove_repo_dir_keyed(&repo.checkout, &repo.path)
+            };
+            (c, result)
+        }) {
             Some((c, Ok(true))) => {
                 println!(
                     "  • unlinking {} ({shown_root}) in {}",
@@ -15104,11 +15118,12 @@ fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo], appro
                 true
             }
             Some((c, Err(e))) => {
-                ui::warn(&format!(
+                ui::error(&format!(
                     "Could not unlink {shown_root} in {}: {e}",
                     cplt::audit::escape_path(&c.display().to_string())
                 ));
-                true
+                failed.push(repo.clone());
+                continue;
             }
             _ => false,
         };
@@ -15142,6 +15157,7 @@ fn unlink_approved_repos(project_dir: &Path, linked: &[trust::LinkedRepo], appro
             ));
         }
     }
+    failed
 }
 
 /// The checkout whose local config an approval wrote a root into. `None` when
@@ -15829,14 +15845,31 @@ fn trust_revoke(
         // Read before the entry is deleted: the paths an approval created live
         // in it, and without them `repos` would be the only proposal key whose
         // grant outlives its own revocation.
-        let (linked, approved_at) = trust::load_trust(project_dir)
-            .map(|t| (t.accepted.linked, t.repo.path))
-            .unwrap_or_default();
+        let Some(mut entry) = trust::load_trust(project_dir) else {
+            ui::info("No trust entry exists for this repository.");
+            return ExitCode::SUCCESS;
+        };
+        // Unlink first: a root that could not be removed keeps its record, in
+        // an entry that approves nothing, so a retry can still remove it.
+        let failed = unlink_approved_repos(project_dir, &entry.accepted.linked, &entry.repo.path);
+        if !failed.is_empty() {
+            entry.accepted.keys.clear();
+            entry.accepted.key_hashes.clear();
+            entry.accepted.linked = failed;
+            entry.accepted.approved_at = trust::now_iso8601();
+            if let Err(e) = trust::save_trust(project_dir, &entry) {
+                ui::error(&format!("Failed to save trust: {e}"));
+            }
+            ui::error(
+                "Revoked every permission, but some linked repositories are still linked. \
+                 Fix the error above and run cplt trust revoke --all again.",
+            );
+            return ExitCode::FAILURE;
+        }
         if let Err(e) = trust::revoke_trust(project_dir) {
             ui::error(&format!("Failed to revoke trust: {e}"));
             return ExitCode::FAILURE;
         }
-        unlink_approved_repos(project_dir, &linked, &approved_at);
         println!(
             "{}✓{} Revoked all trust for this repository.",
             ui::stdout_color(ui::GREEN),
@@ -15883,8 +15916,9 @@ fn trust_revoke(
     // as linked, so the next `trust accept` puts them back (#496 review).
     if unlink {
         let linked = std::mem::take(&mut entry.accepted.linked);
-        unlink_approved_repos(project_dir, &linked, &entry.repo.path);
+        entry.accepted.linked = unlink_approved_repos(project_dir, &linked, &entry.repo.path);
     }
+    let unlink_failed = unlink && !entry.accepted.linked.is_empty();
 
     if entry.accepted.keys.is_empty() && entry.accepted.linked.is_empty() {
         // Nothing left — remove the file entirely
@@ -15900,6 +15934,13 @@ fn trust_revoke(
         }
     }
 
+    if unlink_failed {
+        ui::error(
+            "Some linked repositories are still linked. Fix the error above and run \
+             cplt trust revoke repos again.",
+        );
+        return ExitCode::FAILURE;
+    }
     let what = if removed == 0 {
         "Unlinked the repositories this approval linked.".to_string()
     } else {

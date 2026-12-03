@@ -101,8 +101,12 @@ pub fn local_dir() -> Option<PathBuf> {
 }
 
 fn local_file_name(project_dir: &Path) -> String {
+    file_name_for_key(&canonical_key(project_dir))
+}
+
+fn file_name_for_key(key: &str) -> String {
     use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(canonical_key(project_dir).as_bytes());
+    let hash = Sha256::digest(key.as_bytes());
     let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     format!("{name}.toml")
 }
@@ -471,7 +475,16 @@ pub fn set_linked_identity(
 /// [`set_linked_identity`], so `cplt trust revoke` can withdraw a root from
 /// another checkout of the same repository without adopting its file.
 pub fn remove_repo_dir(project_dir: &Path, entry: &str) -> Result<bool, ConfigError> {
-    let Some(path) = local_path(project_dir) else {
+    remove_repo_dir_keyed(&canonical_key(project_dir), entry)
+}
+
+/// [`remove_repo_dir`] for the local config keyed on `key`, a canonical
+/// checkout path recorded earlier, used verbatim. Not re-resolved: a path that
+/// now leads somewhere else through a symlink must not pick another
+/// checkout's file, and the read and the write use the same file name.
+pub fn remove_repo_dir_keyed(key: &str, entry: &str) -> Result<bool, ConfigError> {
+    let name = file_name_for_key(key);
+    let Some(path) = super::approval_file(LOCAL_DIR, &name) else {
         return Ok(false);
     };
     let raw = match std::fs::read_to_string(&path) {
@@ -512,7 +525,7 @@ pub fn remove_repo_dir(project_dir: &Path, entry: &str) -> Result<bool, ConfigEr
         }
     }
     super::editing::write_document_atomically(
-        &local_write_path(project_dir).ok_or(ConfigError::NoHome)?,
+        &local_dir().ok_or(ConfigError::NoHome)?.join(&name),
         &doc,
     )?;
     Ok(true)
