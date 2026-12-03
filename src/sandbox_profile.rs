@@ -8226,14 +8226,15 @@ mod tests {
         });
     }
 
-    /// The personal-app caches added to the default list are denied without
-    /// the key.
+    /// The personal-app caches in `STRICT_CACHE_PREFIXES` are denied only with
+    /// `sandbox.strict_macos_reads` on (staged, #264).
     #[test]
-    fn default_cache_denies_cover_more_personal_apps() {
-        let p = generate_profile(
-            &test_options(Path::new("/Users/test/repo"), Path::new("/Users/test")),
-            &[],
-        );
+    fn strict_cache_denies_follow_the_key() {
+        let home = Path::new("/Users/test");
+        let off = generate_profile(&test_options(Path::new("/Users/test/repo"), home), &[]);
+        let mut opts = test_options(Path::new("/Users/test/repo"), home);
+        opts.strict_macos_reads = true;
+        let p = generate_profile(&opts, &[]);
         for pre in [
             "com\\.microsoft\\.edgemac",
             "com\\.brave\\.",
@@ -8243,12 +8244,9 @@ mod tests {
             "Microsoft Edge",
             "BraveSoftware",
         ] {
-            assert!(
-                p.contains(&format!(
-                    "(deny file-read* (regex #\"^/Users/test/Library/Caches/{pre}\"))"
-                )),
-                "{pre}"
-            );
+            let rule = format!("(deny file-read* (regex #\"^/Users/test/Library/Caches/{pre}\"))");
+            assert!(p.contains(&rule), "on: {pre}");
+            assert!(!off.contains(&rule), "off: {pre}");
         }
     }
 }
