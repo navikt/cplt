@@ -30,7 +30,7 @@ pub use editing::{
     write_repo_document_atomically,
 };
 pub use error::{ConfigError, IN_SANDBOX_HINT, is_absent};
-pub use loading::{exec_tool_dir_warning, repo_proposal_refusals};
+pub use loading::{exec_tool_dir_warning, repo_proposal_refusals, repo_proposal_refusals_targets};
 pub use local::{
     is_local_path_key, linked_identities, list_local, load_local, local_dir, local_path,
     local_write_path, parse_local_doc, remove_repo_dir, remove_repo_dir_keyed, resolve_path_entry,
@@ -51,7 +51,7 @@ pub use path::{
 };
 pub use path::{
     NOFOLLOW_LINK_MESSAGE, canonicalize_deepest, canonicalize_strict, is_display_unsafe,
-    nofollow_names_symlink,
+    nofollow_names_symlink, repo_path_spelled, resolve_repo_path,
 };
 pub use registry::{
     BOOL_KEYS, BoolKeyRow, ConfigKeyInfo, ConfigLayer, ConfigValueType, all_config_keys, bool_key,

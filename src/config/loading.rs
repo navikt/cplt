@@ -1910,6 +1910,20 @@ impl Resolved {
         config_dir: &std::path::Path,
         approved_keys: &[&str],
     ) -> Vec<String> {
+        let targets = crate::trust::Targets::take(&repo_config.propose, config_dir);
+        self.apply_repo_config_resolved(repo_config, config_dir, approved_keys, &targets)
+    }
+
+    /// [`Self::apply_repo_config`], granting path proposals from `targets`:
+    /// the snapshot the approval was checked against, never a second
+    /// resolution that a symlink retargeted in between could change.
+    pub fn apply_repo_config_resolved(
+        &mut self,
+        repo_config: &crate::repo_config::RepoConfig,
+        config_dir: &std::path::Path,
+        approved_keys: &[&str],
+        targets: &crate::trust::Targets,
+    ) -> Vec<String> {
         self.apply_repo_deny(repo_config, config_dir);
 
         // ── Propose section: only approved keys ──────────────────
@@ -1973,10 +1987,13 @@ impl Resolved {
 
         // Path proposals
         if is_approved("allow.read") {
-            for path_str in &repo_config.propose.allow.read {
-                let Some(path) =
-                    resolve_repo_allow_path(path_str, config_dir, "propose.allow.read")
-                else {
+            for (path_str, resolved) in targets.entries("allow.read") {
+                let Some(path) = checked_repo_allow_path(
+                    path_str,
+                    resolved.to_path_buf(),
+                    config_dir,
+                    "propose.allow.read",
+                ) else {
                     continue;
                 };
                 if !self.allow_read.contains(&path) {
@@ -1985,10 +2002,13 @@ impl Resolved {
             }
         }
         if is_approved("allow.write") {
-            for path_str in &repo_config.propose.allow.write {
-                let Some(path) =
-                    resolve_repo_allow_path(path_str, config_dir, "propose.allow.write")
-                else {
+            for (path_str, resolved) in targets.entries("allow.write") {
+                let Some(path) = checked_repo_allow_path(
+                    path_str,
+                    resolved.to_path_buf(),
+                    config_dir,
+                    "propose.allow.write",
+                ) else {
                     continue;
                 };
                 self.allow_write_layers
@@ -1999,10 +2019,13 @@ impl Resolved {
             }
         }
         if is_approved("allow.socket") {
-            for path_str in &repo_config.propose.allow.socket {
-                let Some(path) =
-                    resolve_repo_allow_path(path_str, config_dir, "propose.allow.socket")
-                else {
+            for (path_str, resolved) in targets.entries("allow.socket") {
+                let Some(path) = checked_repo_allow_path(
+                    path_str,
+                    resolved.to_path_buf(),
+                    config_dir,
+                    "propose.allow.socket",
+                ) else {
                     continue;
                 };
                 if !self.allow_socket.contains(&path) {
@@ -2134,14 +2157,24 @@ fn repo_deny_root_source(path_str: &str, path: &Path, config_dir: &Path) -> Opti
         })
 }
 
-fn resolve_repo_allow_path(path_str: &str, config_dir: &Path, key: &str) -> Option<PathBuf> {
-    repo_allow_path(path_str, config_dir, key)
+fn checked_repo_allow_path(
+    path_str: &str,
+    resolved: PathBuf,
+    config_dir: &Path,
+    key: &str,
+) -> Option<PathBuf> {
+    check_repo_allow_path(path_str, resolved, config_dir, key)
         .map_err(|e| ui::warn(&e))
         .ok()
 }
 
-fn repo_allow_path(path_str: &str, config_dir: &Path, key: &str) -> Result<PathBuf, String> {
-    let resolved = resolve_repo_path(path_str, config_dir);
+/// Validate an already-resolved proposal target.
+fn check_repo_allow_path(
+    path_str: &str,
+    resolved: PathBuf,
+    config_dir: &Path,
+    key: &str,
+) -> Result<PathBuf, String> {
     // A committed symlink chooses the resolved name, and every message below
     // prints it: escape sequences or bidi overrides in it would rewrite the
     // trust display. Refused here, escaped, so no caller ever renders it raw.
@@ -2193,29 +2226,39 @@ fn repo_allow_path(path_str: &str, config_dir: &Path, key: &str) -> Result<PathB
 /// Every `[propose.allow]` path entry a launch would refuse, as
 /// `(key, entry, reason)`. The one question `cplt config set --repo`,
 /// `cplt trust` and the launch all ask (#1116): the launch drops an entry
-/// [`resolve_repo_allow_path`] refuses and refuses to start on one
+/// [`checked_repo_allow_path`] refuses and refuses to start on one
 /// [`crate::sandbox::validate_grant_path`] refuses, so a proposal either
 /// check fails must never be written or approved.
+/// [`repo_proposal_refusals`] over an already-resolved snapshot, so what is
+/// validated is what is shown, pinned and granted.
+pub fn repo_proposal_refusals_targets(
+    targets: &crate::trust::Targets,
+    home: &Path,
+) -> Vec<(&'static str, String, String)> {
+    let mut out = Vec::new();
+    for key in crate::trust::PATH_KEYS {
+        for (entry, resolved) in targets.entries(key) {
+            let checked = check_repo_allow_path(
+                entry,
+                resolved.to_path_buf(),
+                targets.dir(),
+                &format!("propose.{key}"),
+            )
+            .and_then(|p| crate::sandbox::validate_grant_path(key, &p, home));
+            if let Err(reason) = checked {
+                out.push((key, entry.to_string(), reason));
+            }
+        }
+    }
+    out
+}
+
 pub fn repo_proposal_refusals(
     propose: &crate::repo_config::ProposeSection,
     config_dir: &Path,
     home: &Path,
 ) -> Vec<(&'static str, String, String)> {
-    let mut out = Vec::new();
-    for (key, entries) in [
-        ("allow.read", &propose.allow.read),
-        ("allow.write", &propose.allow.write),
-        ("allow.socket", &propose.allow.socket),
-    ] {
-        for entry in entries {
-            let checked = repo_allow_path(entry, config_dir, &format!("propose.{key}"))
-                .and_then(|p| crate::sandbox::validate_grant_path(key, &p, home));
-            if let Err(reason) = checked {
-                out.push((key, entry.clone(), reason));
-            }
-        }
-    }
-    out
+    repo_proposal_refusals_targets(&crate::trust::Targets::take(propose, config_dir), home)
 }
 
 /// Drop ANSI SGR sequences (`ESC [ ... m`), the only ones `ui` emits.
@@ -3712,6 +3755,30 @@ validate = false
             resolved.allow_read.contains(&outside),
             "a literally-named absolute path must still be granted"
         );
+    }
+
+    /// The launch grants the targets its approval check saw: a symlink
+    /// retargeted after the snapshot does not change what is granted.
+    #[test]
+    fn apply_repo_config_resolved_grants_the_checked_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+        let repo_config: crate::repo_config::RepoConfig =
+            toml::from_str("[propose.allow]\nread = [\"link\"]\n").unwrap();
+        let targets = crate::trust::Targets::take(&repo_config.propose, &root);
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", root.join("link")).unwrap();
+        let mut resolved = Config::default().merge(CliFlags::default()).unwrap();
+        resolved.apply_repo_config_resolved(&repo_config, &root, &["allow.read"], &targets);
+        assert!(
+            resolved.allow_read.contains(&root.join("a")),
+            "{:?}",
+            resolved.allow_read
+        );
+        assert!(!resolved.allow_read.contains(&root.join("b")));
     }
 
     #[test]

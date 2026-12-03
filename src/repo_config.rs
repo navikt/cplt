@@ -235,6 +235,11 @@ pub enum RepoConfigSource {
 #[derive(Debug)]
 pub struct LoadedRepoConfig {
     pub config: RepoConfig,
+    /// Where the proposed paths resolved, taken once at load. Every consumer
+    /// (display, status, validation, printed hash, pin, grant) reads this
+    /// snapshot, so none can see a different target than another; a caller
+    /// that saves re-takes it and refuses if the paths moved.
+    pub targets: crate::trust::Targets,
     pub source: RepoConfigSource,
     /// The directory the `.cplt.toml` was read from — the anchor for its
     /// relative paths. This is NOT always `project_dir`: `git cat-file blob
@@ -304,10 +309,12 @@ pub fn load_repo_config(project_dir: &Path) -> Result<Option<LoadedRepoConfig>, 
     if let Some(content) = read_from_git_head(project_dir)? {
         let config = parse_repo_config(&content)?;
         validate_repo_config(&config)?;
+        let dir = canonical(git_toplevel(project_dir).unwrap_or_else(|| project_dir.to_path_buf()));
         return Ok(Some(LoadedRepoConfig {
+            targets: crate::trust::Targets::take(&config.propose, &dir),
             config,
             source: RepoConfigSource::GitHead,
-            dir: canonical(git_toplevel(project_dir).unwrap_or_else(|| project_dir.to_path_buf())),
+            dir,
             propose_dropped: false,
         }));
     }
@@ -340,12 +347,14 @@ pub fn load_repo_config(project_dir: &Path) -> Result<Option<LoadedRepoConfig>, 
     // approved by a caller that forgets (#206).
     let propose_dropped = !proposed_keys(&config.propose).is_empty();
     config.propose = config.propose.tightenings_only();
+    // The working-tree fallback reads `<project_dir>/.cplt.toml`
+    // literally, so here the project dir *is* the config's directory.
+    let dir = canonical(project_dir.to_path_buf());
     Ok(Some(LoadedRepoConfig {
+        targets: crate::trust::Targets::take(&config.propose, &dir),
         config,
         source: RepoConfigSource::WorkingTree,
-        // The working-tree fallback reads `<project_dir>/.cplt.toml`
-        // literally, so here the project dir *is* the config's directory.
-        dir: canonical(project_dir.to_path_buf()),
+        dir,
         propose_dropped,
     }))
 }
@@ -360,6 +369,13 @@ pub fn load_repo_config(project_dir: &Path) -> Result<Option<LoadedRepoConfig>, 
 /// belt-and-braces for the ones that may not.
 fn canonical(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
+}
+
+/// The directory a `.cplt.toml` for `project_dir` anchors its paths to, as
+/// [`load_repo_config`] sets [`LoadedRepoConfig::dir`]; for when no file loaded.
+#[must_use]
+pub fn config_anchor(project_dir: &Path) -> PathBuf {
+    canonical(git_toplevel(project_dir).unwrap_or_else(|| project_dir.to_path_buf()))
 }
 
 /// The git toplevel for `project_dir` — the directory `HEAD:.cplt.toml`
@@ -539,6 +555,44 @@ pub fn repo_config_state(project_dir: &Path) -> RepoConfigState {
             has_file: in_working_tree,
         }
     }
+}
+
+/// For a [`RepoConfigState::Drifted`] file, the `[deny]` entries only the
+/// working-tree copy has (not enforced) and only the committed copy has
+/// (enforced), so the drift warning can say which way the change runs. Empty
+/// when either side cannot be read or parsed.
+#[must_use]
+pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let parse = |c: &str| parse_repo_config(c).ok().map(|c| c.deny);
+    let head = read_from_git_head(project_dir).ok().flatten();
+    let tree = crate::untrusted::read_untrusted(
+        &project_dir.join(REPO_CONFIG_FILE),
+        MAX_REPO_CONFIG_BYTES,
+    )
+    .ok()
+    .flatten();
+    let (Some(head), Some(tree)) = (
+        head.as_deref().and_then(parse),
+        tree.as_deref().and_then(parse),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let names = |d: &DenySection| -> Vec<String> {
+        d.paths
+            .iter()
+            .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
+            .chain(
+                d.env
+                    .iter()
+                    .map(|v| format!("deny.env {}", v.escape_debug())),
+            )
+            .collect()
+    };
+    let (h, t) = (names(&head), names(&tree));
+    (
+        t.iter().filter(|x| !h.contains(x)).cloned().collect(),
+        h.iter().filter(|x| !t.contains(x)).cloned().collect(),
+    )
 }
 
 /// Run a hardened `git` in `project_dir` and report whether it exited 0.
@@ -1229,6 +1283,30 @@ preset = \"full-trust\"\n",
             .expect("git runs")
             .success();
         assert!(ok, "git {args:?} failed");
+    }
+
+    /// The drift warning names which copy has a `[deny]` entry: here HEAD
+    /// dropped one the working tree still has, so it is not enforced.
+    #[test]
+    fn deny_drift_names_the_direction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        git_in(&path, &["init", "-q"]);
+        std::fs::write(path.join(REPO_CONFIG_FILE), "[deny]\npaths = [\"keep\"]\n").unwrap();
+        git_in(&path, &["add", REPO_CONFIG_FILE]);
+        git_in(&path, &["commit", "-qm", "init"]);
+        std::fs::write(
+            path.join(REPO_CONFIG_FILE),
+            "[deny]\npaths = [\"secrets\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            deny_drift(&path),
+            (
+                vec!["deny.paths \"secrets\"".to_string()],
+                vec!["deny.paths \"keep\"".to_string()]
+            )
+        );
     }
 
     /// #206: an uncommitted `.cplt.toml` keeps its restrictions and loses its
