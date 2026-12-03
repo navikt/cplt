@@ -771,7 +771,9 @@ impl Targets {
         let mut parts: Vec<Vec<u8>> = self
             .entries(key)
             .map(|(e, t)| {
-                let relative_entry = shared && !crate::config::expand_tilde(e).is_absolute();
+                // Classified by the written entry: `~` stays home-relative
+                // even when HOME is unset and expansion leaves it relative.
+                let relative_entry = shared && !e.starts_with('~') && !Path::new(e).is_absolute();
                 let (tag, p): (&[u8], &Path) = match t.strip_prefix(&self.dir) {
                     Ok(rel) if relative_entry => (b"rel:", rel),
                     _ => (b"abs:", t),
@@ -1346,6 +1348,24 @@ mod tests {
             reviewed_hash(&plain, &Targets::take(&plain, Path::new("/nonexistent"))),
             proposal_content_hash(&plain)
         );
+    }
+
+    /// A `~` entry is home-relative by how it is written: with HOME unset,
+    /// expansion leaves it relative and its target lands in the checkout, but
+    /// it must not get a worktree-shared pin.
+    #[test]
+    fn tilde_entries_never_pin_checkout_relative() {
+        let propose =
+            toml::from_str::<crate::repo_config::RepoConfig>("[propose.allow]\nread = [\"~/a\"]\n")
+                .unwrap()
+                .propose;
+        let (one, two) = (Path::new("/nonexistent/one"), Path::new("/nonexistent/two"));
+        temp_env::with_var_unset("HOME", || {
+            assert_ne!(
+                Targets::take(&propose, one).hash("allow.read"),
+                Targets::take(&propose, two).hash("allow.read")
+            );
+        });
     }
 
     /// A recorded root-relative deny is not satisfied by the same text in a

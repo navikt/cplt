@@ -3793,9 +3793,6 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
     // Set when `cplt trust accept` would refuse here (a live approval bound to
     // another checkout), so the launch must not point at it (#980).
     let mut approve_hint: Option<String> = Some("cplt trust accept --all".to_string());
-    // The launch repository's `[deny]` as loaded; `None` when no file loaded
-    // (absent, or unparseable on the warning path).
-    let mut current_deny: Option<(repo_config::DenySection, PathBuf)> = None;
     match repo_config::load_repo_config(&project_dir) {
         Ok(Some(loaded)) => {
             if !resolved.quiet {
@@ -4051,7 +4048,6 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 &approved_refs,
                 targets,
             );
-            current_deny = Some((loaded.config.deny.clone(), loaded.dir.clone()));
             // A satisfied `repos` is not pending. This only edits the warning
             // list: the grant was decided above and the roots come from the
             // local config either way, so it can never widen access.
@@ -4081,7 +4077,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         }
     }
 
-    apply_recorded_deny(&mut resolved, &project_dir, current_deny.as_ref());
+    apply_recorded_deny(&mut resolved, &project_dir);
 
     // ── `[deny]` from every named repository ─────────────────────
     //
@@ -14475,7 +14471,10 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         // Approvals pin the committed proposal. An uncommitted file has none
         // (its proposals are dropped), so any hash here would name a proposal
         // nothing can approve.
-        "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead)
+        // Withheld like the text view's when the paths resolve differently
+        // now than in the snapshot every other field here describes.
+        "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead
+            && !targets_moved(&loaded))
             .then(|| trust::reviewed_hash(propose, &loaded.targets)),
         "drifted": drifted,
         "message": st.message,
@@ -15348,18 +15347,14 @@ fn trust_accept_nothing_proposed(
 
 /// `[deny]` entries the approval recorded that the launch repository's
 /// current `.cplt.toml` lacks: removed by a commit, the file deleted, or the
-/// file unparseable (`current` is `None`). They stay enforced until
+/// file unparseable. They stay enforced until
 /// `cplt trust accept` records the smaller set, so a restriction never lapses
 /// without the user seeing it named. Loaded independently of the current file
 /// for that reason. An approval bound to another checkout grants nothing here
 /// and is not applied, but its recorded restrictions are named so their
 /// absence is not silent; an unreadable approval is reported, not treated as
 /// absent.
-fn apply_recorded_deny(
-    resolved: &mut config::Resolved,
-    project_dir: &Path,
-    current: Option<&(repo_config::DenySection, PathBuf)>,
-) {
+fn apply_recorded_deny(resolved: &mut config::Resolved, project_dir: &Path) {
     let entry = match trust::load_trust_checked(project_dir) {
         Ok(Some(t)) => t,
         Ok(None) => return,
@@ -15373,9 +15368,27 @@ fn apply_recorded_deny(
     };
     // Recorded entries anchor at the repository root, whatever loaded now.
     let root = repo_config::config_anchor(project_dir);
-    let empty = (repo_config::DenySection::default(), root.clone());
-    let (deny, deny_dir) = current.unwrap_or(&empty);
-    let lapsed = trust::lapsed_deny(&entry, deny, deny_dir, &root);
+    // Compared against what the policy actually holds, not a second read of
+    // the current file: each recorded path resolves once, and that target is
+    // what is checked and, if missing, applied.
+    let Some(recorded) = &entry.accepted.deny else {
+        return;
+    };
+    let missing: Vec<(&String, PathBuf)> = recorded
+        .paths
+        .iter()
+        .map(|p| (p, config::resolve_repo_path(p, &root)))
+        .filter(|(_, t)| !resolved.deny_paths.contains(t))
+        .collect();
+    let lapsed = trust::ApprovedDeny {
+        paths: missing.iter().map(|(p, _)| (*p).clone()).collect(),
+        env: recorded
+            .env
+            .iter()
+            .filter(|v| !resolved.deny_env.contains(v))
+            .cloned()
+            .collect(),
+    };
     if lapsed.is_empty() {
         return;
     }
@@ -15390,15 +15403,12 @@ fn apply_recorded_deny(
         }
         return;
     }
-    let kept = repo_config::RepoConfig {
-        deny: repo_config::DenySection {
-            paths: lapsed.paths.clone(),
-            env: lapsed.env.clone(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    resolved.apply_repo_deny(&kept, &root);
+    for (_, target) in missing {
+        resolved.deny_paths.push(target);
+    }
+    resolved.deny_env.extend(lapsed.env.iter().cloned());
+    resolved.deny_env.sort_unstable();
+    resolved.deny_env.dedup();
     if !resolved.quiet {
         ui::warn(&deny_removed_notice(&lapsed, true));
     }
@@ -15760,6 +15770,16 @@ fn trust_accept(
                     ui::error(&format!("Failed to save trust: {e}"));
                     return ExitCode::FAILURE;
                 }
+                // Linking can wait on a clone prompt: check again after it.
+                if targets_moved(loaded) {
+                    ui::error(
+                        "A proposed path resolved somewhere else during linking. The linked repositories \
+                 are recorded so `cplt trust revoke` can find them, but the approval names the \
+                 reviewed targets, so the moved path stays pending.\n  Run `cplt trust` again and \
+                 review what it shows now.",
+                    );
+                    return ExitCode::FAILURE;
+                }
                 return ExitCode::SUCCESS;
             }
             // A legacy entry still matching as a whole migrates to per-key
@@ -15960,6 +15980,17 @@ fn trust_accept(
     // Save
     if let Err(e) = trust::save_trust(project_dir, &entry) {
         ui::error(&format!("Failed to save trust: {e}"));
+        return ExitCode::FAILURE;
+    }
+    // Linking can wait on a clone prompt: check again after it. Saved first,
+    // so the links it made are recorded either way.
+    if targets_moved(loaded) {
+        ui::error(
+            "A proposed path resolved somewhere else during linking. The linked repositories \
+                 are recorded so `cplt trust revoke` can find them, but the approval names the \
+                 reviewed targets, so the moved path stays pending.\n  Run `cplt trust` again and \
+                 review what it shows now.",
+        );
         return ExitCode::FAILURE;
     }
 
