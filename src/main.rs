@@ -1796,6 +1796,14 @@ use cplt::ui;
 const CONFIRM_PROMPT: &str =
     "Proceed? (skip once with --yes, or always with `cplt config set sandbox.yes true`) [y/N] ";
 
+/// The launch asks `Proceed?` whatever was confirmed before (pending
+/// `.cplt.toml` keys, `--no-yes`) unless `--yes` skips the question. The
+/// summary shows the full table in exactly that case, so the user never
+/// confirms a profile they were not shown (#1316).
+fn prompt_forced(yes: bool, pending_or_no_yes: bool) -> bool {
+    !yes && pending_or_no_yes
+}
+
 /// Whether a controlling terminal is there to prompt on.
 fn has_tty() -> bool {
     std::fs::OpenOptions::new()
@@ -6451,7 +6459,9 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             prepared.keychain_substitute(),
             &repo_rows,
             worktree_root.as_deref(),
-            cli.verbose || cli.print_profile,
+            cli.verbose
+                || cli.print_profile
+                || prompt_forced(resolved.yes, !unapproved_proposals.is_empty() || cli.no_yes),
             has_tty(),
         ))
     };
@@ -9799,7 +9809,9 @@ fn run_exec_command(
             prepared.keychain_substitute(),
             &repo_rows,
             worktree_root.as_deref(),
-            cli.verbose || cli.print_profile,
+            cli.verbose
+                || cli.print_profile
+                || prompt_forced(resolved.yes, !unapproved_proposals.is_empty() || cli.no_yes),
             has_tty(),
         )
     });
@@ -17319,6 +17331,13 @@ mod pnpm_doctor_tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
+    #[test]
+    fn prompt_forced_shows_the_table_unless_yes() {
+        assert!(super::prompt_forced(false, true));
+        assert!(!super::prompt_forced(true, true));
+        assert!(!super::prompt_forced(false, false));
+    }
+
     /// #1227: check names the dirs it probed without, and stays quiet otherwise.
     #[test]
     fn check_names_dirs_a_launch_creates() {
