@@ -2099,22 +2099,20 @@ approved_at = "2026-05-01T12:00:00Z"
 
     #[test]
     fn revoke_fails_when_a_root_cannot_be_cleared() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
         std::fs::create_dir_all(a.join(TRUST_DIR)).unwrap();
-        std::fs::create_dir_all(b.join(TRUST_DIR)).unwrap();
-        std::fs::write(b.join(TRUST_DIR).join("x.toml"), "").unwrap();
+        // A directory where the file should be: `remove_file` fails whatever
+        // the process's privileges.
+        std::fs::create_dir_all(b.join(TRUST_DIR).join("x.toml")).unwrap();
         let dirs = [a.clone(), b.clone(), tmp.path().join("missing")];
-        std::fs::set_permissions(b.join(TRUST_DIR), std::fs::Permissions::from_mode(0o500))
-            .unwrap();
         let r = remove_in_dirs(&dirs, "x.toml");
-        std::fs::set_permissions(b.join(TRUST_DIR), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
         assert!(
             r.is_err(),
             "a copy that could not be removed must fail: {r:?}"
         );
+        std::fs::remove_dir(b.join(TRUST_DIR).join("x.toml")).unwrap();
+        std::fs::write(b.join(TRUST_DIR).join("x.toml"), "").unwrap();
         assert!(remove_in_dirs(&dirs, "x.toml").is_ok());
         assert!(!b.join(TRUST_DIR).join("x.toml").exists());
         assert!(
