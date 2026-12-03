@@ -6048,7 +6048,11 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     )?;
     // Inspect-only runs skip the state-dir check: they print every notice
     // and touch no state (#1314).
-    flush_notices(&home_dir, &project_dir, mcp_status.is_none());
+    flush_notices(
+        &home_dir,
+        &project_dir,
+        !cli.print_profile && mcp_status.is_none(),
+    );
     // Only after `prepare` validated the state dir: no launch-state read or
     // write before that. Inspect-only runs skip that check, so no hint there.
     if !resolved.quiet && !cli.print_profile && mcp_status.is_none() {
