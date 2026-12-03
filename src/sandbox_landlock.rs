@@ -1654,6 +1654,12 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
             })
             .map(|rule| rule.path.clone()),
     );
+    // Never create under another HOME (the passwd one, when this launch was
+    // given a different HOME): its tool dirs belong to that account (#1273).
+    // A relocated dir outside every HOME (GOPATH=/opt/go) is still created.
+    let other_home = crate::config::account_home().filter(|a| a != home);
+    precreate_dirs
+        .retain(|d| d.starts_with(home) || other_home.as_ref().is_none_or(|a| !d.starts_with(a)));
     precreate_dirs.sort();
     precreate_dirs.dedup();
 
@@ -3410,6 +3416,42 @@ mod tests {
         }
     }
 
+    /// Pre-create skips another HOME's dirs, not a relocated dir outside every HOME (#1273).
+    #[test]
+    fn precreate_dirs_stay_under_home() {
+        let home = Path::new("/home/scratch");
+        let dir = crate::sandbox::HOME_TOOL_DIRS
+            .iter()
+            .find(|d| d.write)
+            .unwrap();
+        let tool_dirs = [
+            crate::sandbox::ResolvedToolDir {
+                path: PathBuf::from("/account/.gradle"),
+                target: None,
+                dir,
+            },
+            crate::sandbox::ResolvedToolDir {
+                path: PathBuf::from("/opt/go"),
+                target: None,
+                dir,
+            },
+            crate::sandbox::ResolvedToolDir {
+                path: home.join(".inside"),
+                target: None,
+                dir,
+            },
+        ];
+        let mut config = test_config(Path::new("/project"), home);
+        config.existing_home_tool_dirs = Some(&tool_dirs);
+        let policy = temp_env::with_var("CPLT_TEST_ACCOUNT_HOME", Some("/account"), || {
+            generate_policy(&config)
+        });
+        let got = &policy.precreate_dirs;
+        assert!(got.contains(&home.join(".inside")), "{got:?}");
+        assert!(got.contains(&PathBuf::from("/opt/go")), "{got:?}");
+        assert!(!got.contains(&PathBuf::from("/account/.gradle")), "{got:?}");
+    }
+
     /// Build a minimal SandboxConfig for testing.
     fn test_config<'a>(
         project_dir: &'a Path,
@@ -3460,6 +3502,7 @@ mod tests {
             refuse_unenforced: false,
             proxy_enabled: false,
             deny_key_files_by_extension: false,
+            strict_macos_reads: false,
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
@@ -3484,7 +3527,7 @@ mod tests {
     /// policy, keeps the v2 GitHub MCP config dir usable despite cplt's own
     /// `auth.json` file rule there. A user file grant inside still refuses.
     #[test]
-    fn opencode_config_dir_check_exempts_only_cplts_own_auth_json() {
+    fn opencode_config_dir_check_exempts_only_cplts_own_plain_files() {
         let tmp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
         let t = std::fs::canonicalize(tmp.path()).unwrap();
         let (home, project) = (t.join("home"), t.join("proj"));
@@ -3501,6 +3544,9 @@ mod tests {
             ("OPENCODE_CONFIG_DIR", None),
         ];
         temp_env::with_vars(vars, || {
+            // #1282: cplt's own `opencode.json` rule is exempt while it is a
+            // plain file (the proxy it can switch on is fixed and read-only);
+            // a link planted there could redirect the read, so it counts.
             let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
             let mut config = test_config(&project, &home);
             config.agent = crate::agent::Agent::OpenCode;
@@ -3553,8 +3599,14 @@ mod tests {
             assert_eq!(check(), Some(auth.clone()), "fifo");
             std::fs::remove_file(&auth).unwrap();
             std::fs::write(&auth, "{}").unwrap();
+            let oj = oc.join("opencode.json");
+            std::fs::remove_file(&oj).unwrap();
+            std::os::unix::fs::symlink(oc.join("elsewhere.json"), &oj).unwrap();
+            assert_eq!(check(), Some(oj.clone()), "linked opencode.json");
+            std::fs::remove_file(&oj).unwrap();
+            std::fs::write(&oj, "{}").unwrap();
 
-            let extra = [oc.join("opencode.json")];
+            let extra = [oc.join("plugins")];
             let mut config = test_config(&project, &home);
             config.agent = crate::agent::Agent::OpenCode;
             config.agent_dirs = &dirs;
@@ -3562,7 +3614,7 @@ mod tests {
             let policy = generate_policy(&config);
             assert_eq!(
                 crate::opencode_v2::config_dir_writable(&policy, &home, &oc),
-                Some(oc.join("opencode.json"))
+                Some(oc.join("plugins"))
             );
         });
     }
@@ -7154,7 +7206,12 @@ mod tests {
     /// A fake HOME with both host service files next to other entries, and
     /// the policy an OpenCode launch from `home/proj` builds.
     fn opencode_v2_policy(home: &Path, project: &Path) -> (LandlockPolicy, Vec<PathBuf>) {
-        for d in [".config/opencode/agent", ".local/state/opencode", "proj"] {
+        for d in [
+            ".config/opencode/agent",
+            ".config/opencode/plugins",
+            ".local/state/opencode",
+            "proj",
+        ] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         for f in [
@@ -7216,10 +7273,15 @@ mod tests {
             assert!(rule_on(&policy, dir).is_none(), "{}", dir.display());
             assert!(rule_on(&policy, &dir.join("service.json")).is_none());
         }
-        for (i, e) in [(0, "agent"), (0, "opencode.json"), (1, "kv.json")] {
+        for (i, e) in [(0, "plugins"), (1, "kv.json")] {
             let r = rule_on(&policy, &dirs[i].join(e)).unwrap_or_else(|| panic!("{e}"));
             assert_eq!(r.access, access[i], "{e}");
             assert!(r.nofollow, "{e}: a swapped-in link must not move the grant");
+        }
+        // #1282: agent/ and opencode.json have their own writable rules.
+        for e in ["agent", "opencode.json"] {
+            let r = rule_on(&policy, &dirs[0].join(e)).unwrap_or_else(|| panic!("{e}"));
+            assert!(r.access.read && r.access.write, "{e} stays writable");
         }
     }
 
@@ -7334,5 +7396,177 @@ mod tests {
             assert!(msg.contains("open-file limit"), "got: {msg}");
             assert!(msg.contains("ulimit -n"), "got: {msg}");
         }
+    }
+
+    /// #1282: Linux policy allows Copilot settings (`config.json`, `settings*`)
+    /// and `agents/` while keeping hooks, plugins, MCP/LSP, extensions, pkg,
+    /// skills, permissions-config.json, and credentials protected.
+    #[test]
+    fn linux_policy_copilot_settings_and_agents_writable_and_protected_paths_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(home.join(".copilot")).unwrap();
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+            ],
+            || {
+                let dirs = crate::agent::Agent::Copilot.config_dirs(&home);
+                let mut config = test_config(&project, &home);
+                config.agent = crate::agent::Agent::Copilot;
+                config.agent_dirs = &dirs;
+                let mut policy = generate_policy(&config);
+                // The temp HOME sits under /tmp or /var/folders, which is granted: not under test.
+                policy
+                    .fs_rules
+                    .retain(|r| !(home.starts_with(&r.path) && r.path != home));
+                let copilot = home.join(".copilot");
+
+                assert!(
+                    policy
+                        .fs_rules
+                        .iter()
+                        .any(|r| r.path == copilot && r.access.write),
+                    "~/.copilot must be writable in Linux policy"
+                );
+                let denied = crate::agent::Agent::Copilot.host_persistence_paths_with(&dirs, false);
+                for writable_sub in ["config.json", "settings.json", "agents"] {
+                    assert!(
+                        !denied.contains(&copilot.join(writable_sub)),
+                        "{writable_sub} must not be in Linux read-only persistence overlay"
+                    );
+                }
+                for protected_sub in [
+                    "hooks",
+                    "mcp-config.json",
+                    "lsp-config.json",
+                    "extensions",
+                    "installed-plugins",
+                    "pkg",
+                    "skills",
+                    "permissions-config.json",
+                ] {
+                    assert!(
+                        denied.contains(&copilot.join(protected_sub)),
+                        "{protected_sub} must remain in Linux read-only persistence overlay"
+                    );
+                }
+                for cred in [".ssh", ".aws", ".netrc"] {
+                    let cred_path = home.join(cred);
+                    assert!(
+                        !policy.fs_rules.iter().any(|r| {
+                            r.access.write
+                                && (r.path == cred_path || cred_path.starts_with(&r.path))
+                        }),
+                        "credential path {cred} must not be writable"
+                    );
+                }
+            },
+        );
+    }
+
+    /// #1282: Linux policy grants write on OpenCode's `opencode.json`,
+    /// `opencode.jsonc`, `cli.json` (when present as a regular file), and
+    /// `agent/`/`agents/`, while keeping the config dir itself (hooks, plugins,
+    /// MCP, commands/scripts, skills) and credentials non-writable.
+    #[test]
+    fn linux_policy_opencode_config_and_agent_dirs_writable_and_rest_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = home.join("project");
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+        let xdg_state = home.join("xdg-state");
+        let xdg_cache = home.join("xdg-cache");
+        let oc = xdg_cfg.join("opencode");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&oc).unwrap();
+
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+                ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+                ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+                ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+                ("OPENCODE_CONFIG_DIR", None),
+            ],
+            || {
+                let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
+                let mut config = test_config(&project, &home);
+                config.agent = crate::agent::Agent::OpenCode;
+                config.agent_dirs = &dirs;
+                let mut policy = generate_policy(&config);
+                // The temp HOME sits under /tmp or /var/folders, which is granted: not under test.
+                policy
+                    .fs_rules
+                    .retain(|r| !(home.starts_with(&r.path) && r.path != home));
+
+                assert!(
+                    policy
+                        .fs_rules
+                        .iter()
+                        .any(|r| r.path == oc && r.access.read && !r.access.write),
+                    "OpenCode config dir itself must stay read-only"
+                );
+                for sub in ["opencode.json", "opencode.jsonc", "agent", "agents"] {
+                    let target = oc.join(sub);
+                    assert!(
+                        policy
+                            .fs_rules
+                            .iter()
+                            .any(|r| r.path == target && r.access.write && !r.access.execute),
+                        "{sub} must be writable and non-executable"
+                    );
+                }
+                assert!(
+                    !policy
+                        .fs_rules
+                        .iter()
+                        .any(|r| r.path == oc.join("cli.json") && r.access.write),
+                    "absent cli.json must not be writable"
+                );
+                for ro_sub in ["hooks", "plugins", "plugin", "commands", "tools", "skills"] {
+                    let p = oc.join(ro_sub);
+                    assert!(
+                        !policy
+                            .fs_rules
+                            .iter()
+                            .any(|r| r.access.write && (r.path == p || p.starts_with(&r.path))),
+                        "{ro_sub} must not be writable"
+                    );
+                }
+                for cred in [".ssh", ".aws", ".netrc"] {
+                    let cred_path = home.join(cred);
+                    assert!(
+                        !policy.fs_rules.iter().any(|r| {
+                            r.access.write
+                                && (r.path == cred_path || cred_path.starts_with(&r.path))
+                        }),
+                        "credential path {cred} must not be writable"
+                    );
+                }
+
+                // Present regular cli.json becomes writable.
+                std::fs::write(oc.join("cli.json"), "{}").unwrap();
+                let dirs = crate::agent::Agent::OpenCode.config_dirs(&home);
+                config.agent_dirs = &dirs;
+                let policy_with_cli = generate_policy(&config);
+                assert!(policy_with_cli.fs_rules.iter().any(|r| {
+                    r.path == oc.join("cli.json") && r.access.write && !r.access.execute
+                }));
+            },
+        );
     }
 }

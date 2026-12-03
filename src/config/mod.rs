@@ -66,4 +66,6 @@ pub use types::{
     Preset, ProxyConfig, RepoGrant, RepoSummaryRow, Resolved, ResolvedPushRule, SandboxConfig,
     SubscriptionsConfig, UnknownCommandPolicy,
 };
-pub use validation::{ConfigDiagnostic, DiagnosticLevel, validate_config};
+pub use validation::{
+    ConfigDiagnostic, DiagnosticLevel, strict_cache_grant_refusals, validate_config,
+};
