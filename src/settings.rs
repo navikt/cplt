@@ -1124,9 +1124,33 @@ fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
             .map(|line| Line::from(line.to_string()))
             .collect()
     };
-    let footer_height = u16::try_from(status_lines.len())
+    let detail = app.selected_key().map_or_else(
+        || "No matching settings.".to_string(),
+        |key| {
+            let danger = if key.dangerous {
+                " WARNING: security-sensitive."
+            } else {
+                ""
+            };
+            format!("{}.{}: {}{}", key.section, key.key, key.description, danger)
+        },
+    );
+    let mut footer_lines = Vec::with_capacity(status_lines.len() + 2);
+    footer_lines.push(Line::from(detail));
+    footer_lines.extend(status_lines);
+    footer_lines.push(Line::from(format!(
+        "Filter: {}{}  Pending: {}  [/] search [Tab] scope [Enter] toggle/edit [R] reset [Ctrl+S] save [Q] quit",
+        app.filter,
+        if app.editing_filter { "▌" } else { "" },
+        app.pending.len()
+    )));
+    let footer = Paragraph::new(footer_lines)
+        .block(Block::default().borders(Borders::ALL).title(" Details "))
+        .wrap(Wrap { trim: true });
+    // Count wrapped rows at the inner width (minus borders), not logical lines.
+    let footer_height = u16::try_from(footer.line_count(frame.area().width.saturating_sub(2)))
         .unwrap_or(u16::MAX)
-        .saturating_add(4)
+        .saturating_add(2)
         .min(frame.area().height / 2)
         .max(5);
     let layout = Layout::default()
@@ -1236,32 +1260,7 @@ fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
     state.select(Some(app.selected.min(keys.len().saturating_sub(1))));
     frame.render_stateful_widget(table, layout[1], &mut state);
 
-    let detail = app.selected_key().map_or_else(
-        || "No matching settings.".to_string(),
-        |key| {
-            let danger = if key.dangerous {
-                " WARNING: security-sensitive."
-            } else {
-                ""
-            };
-            format!("{}.{}: {}{}", key.section, key.key, key.description, danger)
-        },
-    );
-    let mut footer_lines = Vec::with_capacity(status_lines.len() + 2);
-    footer_lines.push(Line::from(detail));
-    footer_lines.extend(status_lines);
-    footer_lines.push(Line::from(format!(
-        "Filter: {}{}  Pending: {}  [/] search [Tab] scope [Enter] toggle/edit [R] reset [Ctrl+S] save [Q] quit",
-        app.filter,
-        if app.editing_filter { "▌" } else { "" },
-        app.pending.len()
-    )));
-    frame.render_widget(
-        Paragraph::new(footer_lines)
-            .block(Block::default().borders(Borders::ALL).title(" Details "))
-            .wrap(Wrap { trim: true }),
-        layout[2],
-    );
+    frame.render_widget(footer, layout[2]);
     if app.editing_value {
         let area = centered_rect(70, 20, frame.area());
         frame.render_widget(Clear, area);
@@ -1678,6 +1677,31 @@ mod tests {
             !rendered.contains("= false.Nothing was written."),
             "newlines in status must not be dropped: {rendered}"
         );
+    }
+
+    #[test]
+    fn rendered_footer_fits_wrapped_allow_exec_refusal_at_120x30() {
+        let mut app = test_app("");
+        app.filter = "allow.exec".to_string();
+        app.status =
+            "allow.exec ~/.npm overlaps /home/u/.npm, which is writable in every session.\n\
+             A tree that is both writable and executable lets the agent drop a binary \
+             and run it, and neither backend can subtract the write from the exec — so \
+             the launch refuses the pair. Exec grants belong on read-only tool prefixes."
+                .to_string();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("read-only tool prefixes."), "{rendered}");
+        assert!(rendered.contains("[Q] quit"), "{rendered}");
     }
 
     #[cfg(target_os = "macos")]

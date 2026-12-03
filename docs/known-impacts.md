@@ -1325,7 +1325,7 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 
 `allow.write` on a zsh completion dump (`~/.zcompdump*`) or compiled rc file (`~/.zshrc.zwc`, `~/.zshenv.zwc`, `~/.zprofile.zwc`, `~/.zlogin.zwc`, `~/.zlogout.zwc`) in `$HOME` or `$ZDOTDIR` is now refused at `cplt config set` and at launch, even without a broader home write grant. A config that only listed `allow.write = ["~/.zcompdump"]` launched before and now fails to start.
 
-**Recovery:** remove the entry from `allow.write` (edit your config or run `cplt config set --unset allow.write`). If you need writable completion dumps inside the sandbox, point `compinit -d` at a directory under `~/.cache` (or `$TMPDIR`) and grant that directory instead.
+**Recovery:** remove the entry from `allow.write` (edit your config or run `cplt config set allow.write ~/.zcompdump --unset`, which removes only that entry). If you need writable completion dumps inside the sandbox, point `compinit -d` at a directory under `~/.cache` (or `$TMPDIR`) and grant that directory instead.
 
 ## Linux: missing host-persistence directories appear empty
 
