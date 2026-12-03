@@ -2586,6 +2586,7 @@ fn flush_notices(home: &Path, project_dir: &Path, validated: bool) {
         let mut keys: Vec<&str> = notices.iter().map(|n| n.key.as_str()).collect();
         keys.sort_unstable();
         keys.retain(|k| !k.is_empty());
+        keys.truncate(1);
         let changed =
             !validated || cplt::launch_state::changed_scoped(home, &scope, topic, &keys.join("\n"));
         if changed || ui::verbose() {
