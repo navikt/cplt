@@ -12970,6 +12970,95 @@ fn a_deny_path_inside_a_credential_dir_grant_keeps_the_grant_and_closes_the_chil
     );
 }
 
+/// #1291: `cplt config set` refuses the `sandbox.strict_macos_reads` +
+/// personal-app cache grant pair in either order, and across global -> `--local`.
+#[cfg(target_os = "macos")]
+#[test]
+fn config_set_refuses_strict_macos_reads_with_personal_app_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = common::temp_repo("navikt/cplt-strict-reads-test");
+    let xdg_cfg = home.path().join(".config");
+    let xdg_data = home.path().join(".local/share");
+    let xdg_cache = home.path().join(".cache");
+    let xdg_state = home.path().join(".local/state");
+    let cfg = xdg_cfg.join("cplt/config.toml");
+
+    let run = |args: &[&str]| {
+        common::cplt_cmd()
+            .arg("config")
+            .arg("set")
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("CPLT_CONFIG", &cfg)
+            .current_dir(repo.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("cplt config set runs")
+    };
+
+    let cache = "~/Library/Caches/com.brave.Browser";
+
+    // Order 1: enable strict_macos_reads, then try to add personal-app cache grant.
+    let out = run(&["sandbox.strict_macos_reads", "true"]);
+    assert!(
+        out.status.success(),
+        "enabling strict_macos_reads alone must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read_to_string(&cfg).unwrap();
+
+    for key in ["allow.read", "allow.write"] {
+        let out = run(&[key, cache]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{key} must be refused: {stderr}");
+        assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
+        assert!(stderr.contains("Nothing was written."), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+    }
+
+    // Cross-layer: strict_macos_reads on globally, personal-app cache added via --local.
+    let out = run(&["--local", "allow.read", cache]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "--local allow.read must be refused when global strict_macos_reads is on: {stderr}"
+    );
+    assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
+    assert!(stderr.contains("Nothing was written."), "{stderr}");
+
+    // Control: dev cache is still allowed with strict_macos_reads on.
+    let out = run(&["allow.read", "~/Library/Caches/go-build"]);
+    assert!(
+        out.status.success(),
+        "dev cache must be allowed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Order 2: fresh config with personal-app cache grant first, then enable strict_macos_reads.
+    std::fs::remove_file(&cfg).unwrap();
+    let out = run(&["allow.read", cache]);
+    assert!(
+        out.status.success(),
+        "cache grant with strict_macos_reads off must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read_to_string(&cfg).unwrap();
+
+    let out = run(&["sandbox.strict_macos_reads", "true"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "enabling strict_macos_reads with existing cache grant must be refused: {stderr}"
+    );
+    assert!(stderr.contains("sandbox.strict_macos_reads"), "{stderr}");
+    assert!(stderr.contains("Nothing was written."), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+}
+
 /// Canary for `hack/home-guard.sh`: writes to the real HOME so the guard must
 /// fail. Off unless `CPLT_HOME_GUARD_CANARY=1`; remove the canary afterwards.
 #[test]

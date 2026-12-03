@@ -403,6 +403,7 @@ impl SettingsApp {
         if !confirmed_dangerous && !self.dangerous_changes().is_empty() {
             return Err("dangerous settings require confirmation".to_string());
         }
+        validate_pending_grants(&self.pending, &global, &local)?;
         if write_repo {
             let text = repo.to_string();
             repo_config::parse_and_validate(&text)
@@ -486,6 +487,74 @@ impl SettingsApp {
         }
         doc
     }
+}
+
+/// Run the same grant-path and `sandbox.strict_macos_reads` checks that
+/// `cplt config set` applies, so the TUI cannot write a grant the next launch
+/// refuses (#306, #1291).
+fn validate_pending_grants(
+    pending: &[PendingChange],
+    global: &toml_edit::DocumentMut,
+    local: &toml_edit::DocumentMut,
+) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let mut touches_strict_cache = false;
+    for change in pending {
+        if !matches!(change.scope, Scope::Global | Scope::Local) {
+            continue;
+        }
+        let Some(val) = change.value.as_deref() else {
+            continue;
+        };
+        if change.key.section == "allow"
+            && matches!(change.key.key, "read" | "write" | "exec" | "socket")
+        {
+            let dotted = format!("{}.{}", change.key.section, change.key.key);
+            let mut path = config::expand_tilde(val);
+            match config::canonicalize_strict(&path) {
+                Ok(c) => path = c,
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(format!(
+                        "{dotted} {val} resolves to the filesystem root, which cplt refuses. \
+                         Name a specific path instead."
+                    ));
+                }
+                Err(_) => {}
+            }
+            crate::sandbox::validate_grant_path(&dotted, &path, &home)?;
+        }
+        if matches!(
+            (change.key.section, change.key.key),
+            ("allow", "read" | "write") | ("sandbox", "strict_macos_reads")
+        ) {
+            touches_strict_cache = true;
+        }
+    }
+    if touches_strict_cache {
+        let global_table: toml::Table = global.to_string().parse().unwrap_or_default();
+        let local_table: toml::Table = local.to_string().parse().unwrap_or_default();
+        let strict_in_global = global_table
+            .get("sandbox")
+            .and_then(|s| s.get("strict_macos_reads"))
+            .and_then(toml::Value::as_bool);
+        let strict_in_local = local_table
+            .get("sandbox")
+            .and_then(|s| s.get("strict_macos_reads"))
+            .and_then(toml::Value::as_bool);
+        let effective_strict = strict_in_local.or(strict_in_global).unwrap_or(false);
+        let mut refusals =
+            config::strict_cache_grant_refusals(&global_table, strict_in_local == Some(true));
+        refusals.extend(config::strict_cache_grant_refusals(
+            &local_table,
+            effective_strict,
+        ));
+        if !refusals.is_empty() {
+            return Err(format!("{}\nNothing was written.", refusals.join("\n")));
+        }
+    }
+    Ok(())
 }
 
 fn apply_global_change(
@@ -1450,6 +1519,125 @@ mod tests {
 
         assert!(error.contains("invalid global config"));
         assert!(!app.global_path.exists());
+    }
+
+    #[test]
+    fn save_refuses_hard_denied_and_root_grant_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg_cfg = home.path().join(".config");
+        let xdg_data = home.path().join(".local/share");
+        let xdg_cache = home.path().join(".cache");
+        let xdg_state = home.path().join(".local/state");
+        let vars = [
+            ("HOME", Some(home.path().as_os_str())),
+            ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+            ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+            ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+            ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+        ];
+        temp_env::with_vars(vars, || {
+            let mut app = test_app("");
+            app.global_path = home.path().join(".config/cplt/config.toml");
+            app.project_dir = home.path().to_path_buf();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.read").unwrap(),
+                scope: Scope::Global,
+                value: Some("~/.netrc".to_string()),
+            });
+            let err = app
+                .save(true)
+                .expect_err("hard-denied path must be refused");
+            assert!(err.contains("hard-deny"), "{err}");
+            assert!(!app.global_path.exists());
+
+            app.pending.clear();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.read").unwrap(),
+                scope: Scope::Global,
+                value: Some("/".to_string()),
+            });
+            let err = app.save(true).expect_err("root path must be refused");
+            assert!(err.contains("filesystem root"), "{err}");
+            assert!(!app.global_path.exists());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_refuses_strict_macos_reads_with_personal_app_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg_cfg = home.path().join(".config");
+        let xdg_data = home.path().join(".local/share");
+        let xdg_cache = home.path().join(".cache");
+        let xdg_state = home.path().join(".local/state");
+        let vars = [
+            ("HOME", Some(home.path().as_os_str())),
+            ("XDG_CONFIG_HOME", Some(xdg_cfg.as_os_str())),
+            ("XDG_DATA_HOME", Some(xdg_data.as_os_str())),
+            ("XDG_CACHE_HOME", Some(xdg_cache.as_os_str())),
+            ("XDG_STATE_HOME", Some(xdg_state.as_os_str())),
+        ];
+        temp_env::with_vars(vars, || {
+            let cache_grant = format!("{}/Library/Caches/com.brave.Browser", home.path().display());
+
+            // 1. strict_macos_reads already on -> staging personal-app cache grant refuses.
+            let mut app = test_app("[sandbox]\nstrict_macos_reads = true\n");
+            app.global_path = home.path().join(".config/cplt/config.toml");
+            app.project_dir = home.path().to_path_buf();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.read").unwrap(),
+                scope: Scope::Global,
+                value: Some(cache_grant.clone()),
+            });
+            let err = app
+                .save(true)
+                .expect_err("cache grant with strict_macos_reads on must be refused");
+            assert!(err.contains("sandbox.strict_macos_reads"), "{err}");
+            assert!(!app.global_path.exists());
+
+            // 2. personal-app cache grant already present -> enabling strict_macos_reads refuses.
+            let mut app = test_app(&format!("[allow]\nread = [\"{cache_grant}\"]\n"));
+            app.global_path = home.path().join(".config/cplt/config.toml");
+            app.project_dir = home.path().to_path_buf();
+            app.pending.push(PendingChange {
+                key: lookup_key("sandbox.strict_macos_reads").unwrap(),
+                scope: Scope::Global,
+                value: Some("true".to_string()),
+            });
+            let err = app
+                .save(true)
+                .expect_err("enabling strict_macos_reads with cache grant must be refused");
+            assert!(err.contains("sandbox.strict_macos_reads"), "{err}");
+            assert!(!app.global_path.exists());
+
+            // 3. strict_macos_reads on globally -> staging local personal-app cache grant refuses.
+            let mut app = test_app("[sandbox]\nstrict_macos_reads = true\n");
+            app.global_path = home.path().join(".config/cplt/config.toml");
+            app.project_dir = home.path().to_path_buf();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.write").unwrap(),
+                scope: Scope::Local,
+                value: Some(cache_grant),
+            });
+            let err = app
+                .save(true)
+                .expect_err("local cache grant with global strict_macos_reads must be refused");
+            assert!(err.contains("sandbox.strict_macos_reads"), "{err}");
+            assert!(!app.global_path.exists());
+
+            // 4. dev cache grant with strict_macos_reads on is allowed.
+            let dev_cache = format!("{}/Library/Caches/go-build", home.path().display());
+            let mut app = test_app("[sandbox]\nstrict_macos_reads = true\n");
+            app.global_path = home.path().join(".config/cplt/config.toml");
+            app.project_dir = home.path().to_path_buf();
+            app.pending.push(PendingChange {
+                key: lookup_key("allow.read").unwrap(),
+                scope: Scope::Global,
+                value: Some(dev_cache),
+            });
+            app.save(true).expect("dev cache grant must be allowed");
+            assert!(app.global_path.exists());
+        });
     }
 
     #[test]

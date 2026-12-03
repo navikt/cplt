@@ -5963,13 +5963,21 @@ fn prepare_impl(
 /// Linux uses Landlock's fd-based API which is immune to path injection.
 #[cfg(target_os = "macos")]
 fn validate_config_paths(config: &SandboxConfig) -> Result<(), String> {
+    validate_config_paths_with(config, profile::darwin_user_dirs)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_config_paths_with(
+    config: &SandboxConfig,
+    darwin_dirs: impl FnOnce() -> Option<Vec<String>>,
+) -> Result<(), String> {
     // With the key on, the personal-app cache denies follow the user's
     // grants. A grant naming such a cache would do nothing, so refuse it.
     if config.strict_macos_reads {
         // Fail closed: without this user's temp and cache dirs the profile
         // would keep all of /private/var/folders open, a restriction the user
         // asked for that would not apply.
-        if profile::darwin_user_dirs().is_none() {
+        if darwin_dirs().is_none() {
             return Err(
                 "sandbox.strict_macos_reads: could not resolve this user's temp and \
                  cache dirs (confstr), so /private/var/folders cannot be narrowed. Set \
@@ -8166,6 +8174,32 @@ mod tests {
                 1
             );
         });
+    }
+
+    /// With `sandbox.strict_macos_reads` on, a `confstr` failure must fail
+    /// closed rather than silently leaving `/private/var/folders` open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_macos_reads_refuses_when_confstr_fails() {
+        let home = Path::new("/Users/test");
+        let mut config = test_config(home, &[]);
+        assert!(
+            super::validate_config_paths_with(&config, || None).is_ok(),
+            "off: confstr is not consulted"
+        );
+        config.strict_macos_reads = true;
+        let err = super::validate_config_paths_with(&config, || None)
+            .expect_err("must refuse when confstr returns None");
+        assert!(err.contains("confstr"), "{err}");
+        assert!(err.contains("sandbox.strict_macos_reads = false"), "{err}");
+        assert!(
+            super::validate_config_paths_with(&config, || Some(vec![
+                "/private/var/folders/aa/bb/T".to_string(),
+                "/private/var/folders/aa/bb/C".to_string(),
+            ]))
+            .is_ok(),
+            "resolving both dirs passes"
+        );
     }
 
     /// A target the profile cannot name inside a writable tree would get no
