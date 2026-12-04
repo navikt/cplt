@@ -379,6 +379,7 @@ fn gh_auth_token_with_state(
         }
         bounded_run(cmd, timeout, grace, true).map_err(|error| match error {
             RunError::SpawnFailed => "could not start gh".to_string(),
+            RunError::WaitFailed => "could not wait for gh to exit".to_string(),
             RunError::Timeout => format!("gh did not exit within {}s", timeout.as_secs_f32()),
             RunError::ReadMissed => "could not read gh's stdout after it exited".to_string(),
         })
@@ -426,6 +427,7 @@ pub(crate) fn bounded_stdout(cmd: std::process::Command, timeout: Duration) -> O
 
 enum RunError {
     SpawnFailed,
+    WaitFailed,
     Timeout,
     ReadMissed,
 }
@@ -468,7 +470,9 @@ fn bounded_run(
         });
         rx
     });
-    let status = crate::audit::wait_timeout(&mut child, timeout).ok_or(RunError::Timeout)?;
+    let status = crate::audit::wait_timeout_result(&mut child, timeout)
+        .map_err(|_| RunError::WaitFailed)?
+        .ok_or(RunError::Timeout)?;
     let buf = rx
         .recv_timeout(grace)
         .map_err(|_| RunError::ReadMissed)?
@@ -2396,12 +2400,31 @@ mod tests {
     /// holds the pipe's write end, can exceed it with the fixture long gone (#1303).
     const G: std::time::Duration = std::time::Duration::from_secs(10);
 
+    fn isolated_gh_lookup(
+        gh: &std::path::Path,
+        dir: &std::path::Path,
+        timeout: std::time::Duration,
+        grace: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        temp_env::with_vars(
+            [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_RUNTIME_DIR",
+            ]
+            .map(|key| (key, Some(dir.as_os_str()))),
+            || super::gh_auth_token_in(gh, timeout, grace, Some(dir)),
+        )
+    }
+
     #[test]
     fn gh_lookup_reports_spawn_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let gh = gh_fixture(tmp.path(), "exit 0");
         std::fs::remove_file(&gh).unwrap();
-        let err = super::gh_auth_token_in(&gh, T, G, Some(tmp.path())).unwrap_err();
+        let err = isolated_gh_lookup(&gh, tmp.path(), T, G).unwrap_err();
         assert_eq!(err, "could not start gh");
     }
 
@@ -2410,7 +2433,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let gh = gh_fixture(tmp.path(), "exec /bin/sleep 30");
         let timeout = std::time::Duration::from_secs(1);
-        let err = super::gh_auth_token_in(&gh, timeout, G, Some(tmp.path())).unwrap_err();
+        let err = isolated_gh_lookup(&gh, tmp.path(), timeout, G).unwrap_err();
         assert_eq!(err, "gh did not exit within 1s");
     }
 
@@ -2419,7 +2442,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let gh = gh_fixture(tmp.path(), "/bin/sleep 2 & exit 0");
         let grace = std::time::Duration::ZERO;
-        let err = super::gh_auth_token_in(&gh, T, grace, Some(tmp.path())).unwrap_err();
+        let err = isolated_gh_lookup(&gh, tmp.path(), T, grace).unwrap_err();
         assert_eq!(err, "could not read gh's stdout after it exited");
     }
 
