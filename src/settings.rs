@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn effective_view_reports_refusal_before_showing_approved_proposals() {
-        use crate::repo_config::tests::git_in;
+        use crate::repo_config::fixture_git as git_in;
         use crate::trust;
 
         let scratch = tempfile::tempdir().unwrap();

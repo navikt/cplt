@@ -1108,7 +1108,10 @@ pub fn propose_key_detail(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) use tests::git_in as fixture_git;
+
+#[cfg(test)]
+mod tests {
 
     /// #531: a repository cannot grant itself a managed worktree root. The key
     /// is user config only, so in `.cplt.toml` it is an unknown key, reported
