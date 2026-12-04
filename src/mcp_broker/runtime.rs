@@ -895,8 +895,7 @@ fn child_temp_base(home: &Path) -> std::io::Result<PathBuf> {
         if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o022 != 0 {
             return Err(std::io::Error::other(format!(
                 "{} links to a directory that is not yours or that others can write; \
-                 point it at a directory you own without group or other write permission \
-                 (mode & 0022 must be zero), or replace the link",
+                 point it at a directory you own with mode 0700, or replace the link",
                 state.display()
             )));
         }
