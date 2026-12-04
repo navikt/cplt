@@ -14816,7 +14816,6 @@ fn trust_show_json_loaded(
                 // A boolean key is proposed only as `true`.
                 "detail": repo_config::propose_key_detail(propose, key, None)
                     .unwrap_or_else(|| "true".to_string()),
-                "targets": path_targets_json(loaded.targets.entries(key)),
                 "effect": repo_config::propose_key_cost(key),
                 "approved": approved,
             })
