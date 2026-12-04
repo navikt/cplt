@@ -4141,7 +4141,10 @@ fn gate_decision(
                          If the agent works in that repository too and it is checked out on this \
                          machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>` \
                          and it joins the scope set — beside this repository or inside it, \
-                         either works. Otherwise relaunch cplt against that repository.",
+                         either works. If it only exists on GitHub, ask the operator to clone \
+                         it outside cplt and link the checkout by name, then relaunch cplt. \
+                         For example: `gh repo clone owner/repo` followed by `cplt link owner/repo` \
+                         from the startup repository.",
                         bare_api_path_hint(&cmd, invocation_repo.as_deref(), &scope),
                         result.reason,
                     ),
@@ -8461,6 +8464,25 @@ mod tests {
                 "expected Block for {cmd} {sub}"
             );
         }
+    }
+
+    #[test]
+    fn out_of_scope_write_explains_how_to_add_the_repository() {
+        let err = gate_with_repo_scope(
+            &["pr", "create", "-R", "owner/repo"],
+            &GatePolicy::default(),
+            &["owner/startup".to_string()],
+            None,
+        )
+        .expect_err("remote write must be refused");
+        assert!(err.guidance.contains(
+            "it is checked out on this machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>`"
+        ), "{err:?}");
+        assert!(
+            err.guidance
+                .contains("`gh repo clone owner/repo` followed by `cplt link owner/repo`"),
+            "{err:?}"
+        );
     }
 
     #[test]
