@@ -49,8 +49,7 @@ mod macos_tests {
     }
 
     /// Generate a minimal sandbox profile for testing, write to temp, return path.
-    fn write_test_profile(project_dir: &str, deny_network: bool) -> PathBuf {
-        let home = home_dir();
+    fn write_test_profile(project_dir: &str, deny_network: bool, home: &Path) -> PathBuf {
         let home_str = home.to_string_lossy();
 
         let mut profile = String::new();
@@ -201,7 +200,7 @@ mod macos_tests {
     fn sandbox_allows_project_file_read() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let (output, success) = run_sandboxed(&profile, "cat Cargo.toml | head -1");
         fs::remove_file(&profile).ok();
@@ -216,7 +215,7 @@ mod macos_tests {
     fn sandbox_allows_project_file_write() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let test_file = project.join("test-sandbox-write.tmp");
         let cmd = format!(
@@ -234,15 +233,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_ssh_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let ssh_dir = home.join(".ssh");
-        if !ssh_dir.exists() {
-            eprintln!("Skipping: ~/.ssh does not exist");
-            return;
-        }
+        fs::create_dir_all(&ssh_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", ssh_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -256,15 +251,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_kube_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let kube_dir = home.join(".kube");
-        if !kube_dir.exists() {
-            eprintln!("Skipping: ~/.kube does not exist");
-            return;
-        }
+        fs::create_dir_all(&kube_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", kube_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -278,15 +269,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_docker_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let docker_dir = home.join(".docker");
-        if !docker_dir.exists() {
-            eprintln!("Skipping: ~/.docker does not exist");
-            return;
-        }
+        fs::create_dir_all(&docker_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", docker_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -300,15 +287,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_aws_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let aws_dir = home.join(".aws");
-        if !aws_dir.exists() {
-            eprintln!("Skipping: ~/.aws does not exist");
-            return;
-        }
+        fs::create_dir_all(&aws_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", aws_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -322,17 +305,13 @@ mod macos_tests {
     #[test]
     fn sandbox_allows_copilot_config() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let copilot_dir = home.join(".copilot");
-        if !copilot_dir.exists() {
-            eprintln!("Skipping: ~/.copilot does not exist");
-            return;
-        }
+        fs::create_dir_all(&copilot_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
-        let cmd = format!("ls '{}' 2>&1 | head -3", copilot_dir.display());
+        let cmd = format!("ls '{}' 2>&1", copilot_dir.display());
         let (output, success) = run_sandboxed(&profile, &cmd);
         fs::remove_file(&profile).ok();
         assert!(success, "~/.copilot should be accessible, got: {output}");
@@ -350,7 +329,7 @@ mod macos_tests {
     fn sandbox_blocks_outbound_network() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), true);
+        let profile = write_test_profile(&project.to_string_lossy(), true, &home_dir());
 
         // Use bash /dev/tcp to avoid curl dependency
         let cmd = "exec 3<>/dev/tcp/1.1.1.1/80 2>&1; echo EXIT:$?";
@@ -368,7 +347,7 @@ mod macos_tests {
     fn sandbox_allows_process_execution() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let (output, success) = run_sandboxed(&profile, "whoami");
         fs::remove_file(&profile).ok();
@@ -380,7 +359,7 @@ mod macos_tests {
     fn sandbox_allows_temp_write() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let test_file = format!("/tmp/cplt-integ-{}.txt", std::process::id());
         let cmd = format!("echo test > '{test_file}' && cat '{test_file}' && rm '{test_file}'");
@@ -3473,7 +3452,7 @@ int main(int argc, char **argv) {
         let (output, _) = run_sandboxed(&profile, &cmd);
 
         // Cleanup (may fail if write was denied too, that's fine)
-        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false);
+        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
         run_sandboxed(&cleanup_profile, &format!("rm -f '{bin_path}'"));
         fs::remove_file(&cleanup_profile).ok();
         fs::remove_file(&profile).ok();
@@ -3502,7 +3481,7 @@ int main(int argc, char **argv) {
         let (output, success) = run_sandboxed(&profile, &cmd);
 
         // Cleanup
-        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false);
+        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
         run_sandboxed(&cleanup_profile, &format!("rm -f '{bin_path}'"));
         fs::remove_file(&cleanup_profile).ok();
         fs::remove_file(&profile).ok();
@@ -3927,13 +3906,9 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_copilot_pkg_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let copilot_pkg = home.join(".copilot/pkg");
-        if !copilot_pkg.exists() {
-            eprintln!("Skipping: ~/.copilot/pkg does not exist");
-            return;
-        }
+        fs::create_dir_all(&copilot_pkg).unwrap();
 
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
@@ -5353,14 +5328,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_netrc_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let netrc = home.join(".netrc");
-        if !netrc.exists() {
-            eprintln!("Skipping: ~/.netrc does not exist");
-            return;
-        }
+        fs::create_dir_all(netrc.parent().unwrap()).unwrap();
+        fs::write(&netrc, "fixture").unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
 
@@ -5377,14 +5349,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_npmrc_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let npmrc = home.join(".npmrc");
-        if !npmrc.exists() {
-            eprintln!("Skipping: ~/.npmrc does not exist");
-            return;
-        }
+        fs::create_dir_all(npmrc.parent().unwrap()).unwrap();
+        fs::write(&npmrc, "fixture").unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
 
@@ -5401,8 +5370,7 @@ int main(int argc, char **argv) {
     // ── Credential-dir read denial (planted secrets in a temp HOME) ──
     //
     // #126 Tier 1a: the older `sandbox_blocks_ssh_read`/`_aws`/... tests build a
-    // HAND-WRITTEN SBPL profile and self-skip whenever ~/.ssh etc. are absent
-    // (always true on a fresh CI runner), so dropping a credential deny from
+    // HAND-WRITTEN SBPL profile, so dropping a credential deny from
     // cplt's REAL profile shipped green. This test closes that gap:
     //   • it points `home_dir` at a throwaway temp HOME and PLANTS fake secrets,
     //   • it generates cplt's REAL profile via `generate_profile` (write_real_profile),
@@ -6078,14 +6046,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_gnupg_by_default() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let gnupg = home.join(".gnupg");
-        if !gnupg.exists() {
-            eprintln!("Skipping: ~/.gnupg does not exist");
-            return;
-        }
+        fs::create_dir_all(&gnupg).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
 
@@ -6101,14 +6065,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_gpg_signing_allows_pubring_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let pubring = home.join(".gnupg/pubring.kbx");
-        if !pubring.exists() {
-            eprintln!("Skipping: ~/.gnupg/pubring.kbx does not exist");
-            return;
-        }
+        fs::create_dir_all(pubring.parent().unwrap()).unwrap();
+        fs::write(&pubring, "fixture").unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let mut opts = default_opts(&project, &home);
         opts.allow_gpg_signing = true;
         let profile = write_real_profile(&opts);
@@ -6129,14 +6090,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_gpg_signing_blocks_private_keys() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let privdir = home.join(".gnupg/private-keys-v1.d");
-        if !privdir.exists() {
-            eprintln!("Skipping: ~/.gnupg/private-keys-v1.d does not exist");
-            return;
-        }
+        fs::create_dir_all(&privdir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let mut opts = default_opts(&project, &home);
         opts.allow_gpg_signing = true;
         let profile = write_real_profile(&opts);
@@ -6153,14 +6110,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_gpg_signing_blocks_gnupg_write() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let gnupg = home.join(".gnupg");
-        if !gnupg.exists() {
-            eprintln!("Skipping: ~/.gnupg does not exist");
-            return;
-        }
+        fs::create_dir_all(&gnupg).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let mut opts = default_opts(&project, &home);
         opts.allow_gpg_signing = true;
         let profile = write_real_profile(&opts);
