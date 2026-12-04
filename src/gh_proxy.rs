@@ -12069,6 +12069,7 @@ mod tests {
         assert!(!repo_selector_ambiguous(&a, Some("good/repo")));
         // URL and `OWNER/REPO#N` operands must name the gated repository.
         let scope = ["good/repo".to_string()];
+        let mut failures = Vec::new();
         for (a, ok) in [
             (
                 &[
@@ -12179,6 +12180,16 @@ mod tests {
                     "issue",
                     "edit",
                     "1",
+                    "--parent",
+                    "\"https://github.com/good/repo/issues/2\"",
+                ],
+                true,
+            ),
+            (
+                &[
+                    "issue",
+                    "edit",
+                    "1",
                     "--add-sub-issue",
                     "5,https://github.com/evil/repo/issues/2",
                 ],
@@ -12255,9 +12266,12 @@ mod tests {
             ),
             (&["pr", "comment", "12"], true),
         ] {
-            let cmd = parse_command(a).unwrap();
-            assert_eq!(operands_name_only(a, &cmd, &scope[0]), ok, "{a:?}");
+            let actual = parse_command(a).map(|cmd| operands_name_only(a, &cmd, &scope[0]));
+            if actual != Some(ok) {
+                failures.push(format!("{a:?}: expected {ok}, got {actual:?}"));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
         let gated = |a: &[&str]| gate_with_repo_scope(a, &policy, &scope, None);
         let foreign = "https://github.com/evil/repo/issues/1";
         // issue transfer and lock are blocked outright.
