@@ -214,7 +214,8 @@ mod macos_tests {
     #[test]
     fn sandbox_allows_project_file_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let project = fs::canonicalize(dir.path()).unwrap();
         let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let test_file = project.join("test-sandbox-write.tmp");
@@ -224,7 +225,6 @@ mod macos_tests {
             test_file.display()
         );
         let (output, success) = run_sandboxed(&profile, &cmd);
-        fs::remove_file(&test_file).ok();
         fs::remove_file(&profile).ok();
         assert!(success, "should be able to write project files");
         assert!(output.contains("sandbox-test"));
@@ -2558,11 +2558,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_deny_nested_git_leaves_the_managed_worktree_root_to_531() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let home = home_dir();
-        let id = std::process::id();
-        let tmp = project.join(format!(".cplt-wt-proj-{id}"));
-        let wt = project.join(format!(".cplt-wt-root-{id}"));
+        let tmp = dir.path().join("project");
+        let wt = dir.path().join("worktrees");
         fs::create_dir_all(&tmp).unwrap();
         fs::create_dir_all(&wt).unwrap();
         let (tmp, wt) = (
@@ -2588,8 +2587,6 @@ int main(int argc, char **argv) {
         let worktree = run(&wt.join("name"));
         let deeper = run(&wt.join("name2/sub"));
         let ordinary = run(&tmp.join("a"));
-        fs::remove_dir_all(&tmp).ok();
-        fs::remove_dir_all(&wt).ok();
         fs::remove_file(&profile).ok();
         assert!(
             worktree,
@@ -2929,12 +2926,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_deny_nested_git_blocks_dot_git_inside_a_gitdir() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
         let home = home_dir();
         for deny in [false, true] {
-            let id = format!("{}-{deny}", std::process::id());
-            let tmp = project.join(format!(".cplt-gitdir-git-{id}"));
-            let common = project.join(format!(".cplt-gitdir-common-{id}"));
+            let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let tmp = dir.path().join("project");
+            let common = dir.path().join("common");
             fs::create_dir_all(tmp.join(".git/refs")).unwrap();
             fs::create_dir_all(tmp.join(".git/info")).unwrap();
             fs::create_dir_all(common.join("refs")).unwrap();
@@ -2961,8 +2957,6 @@ int main(int argc, char **argv) {
                 (output.contains("EXIT:0") == deny).then(|| format!("{}: {output}", p.display()))
             })
             .collect();
-            fs::remove_dir_all(&tmp).ok();
-            fs::remove_dir_all(&common).ok();
             fs::remove_file(&profile).ok();
             assert!(wrong.is_empty(), "deny_nested_git={deny}: {wrong:#?}");
         }
@@ -3501,11 +3495,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_allow_exec_permits_exec_and_read_in_the_granted_tree() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
+        let (_dir, home, project) = home_and_project_fixture();
         // Under $HOME, which the default profile grants neither read nor exec
         // on — so a pass can only come from the grant under test.
-        let prefix = home.join(format!(".cplt-exec-test-{}", std::process::id()));
+        let prefix = home.join("toolchain");
         fs::create_dir_all(prefix.join("bin")).unwrap();
         fs::copy("/usr/bin/true", prefix.join("bin/tool")).unwrap();
         fs::write(prefix.join("marker"), "linked ok\n").unwrap();
@@ -3522,7 +3515,6 @@ int main(int argc, char **argv) {
         );
 
         fs::remove_file(&profile).ok();
-        fs::remove_dir_all(&prefix).ok();
 
         assert!(
             success && output.contains("linked ok") && output.contains("EXEC_OK"),
@@ -3539,9 +3531,8 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_allow_exec_tree_stays_read_only_under_a_wider_write_allow() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
-        let prefix = home.join(format!(".cplt-exec-ro-test-{}", std::process::id()));
+        let (_dir, home, project) = home_and_project_fixture();
+        let prefix = home.join("toolchain");
         fs::create_dir_all(&prefix).unwrap();
 
         let granted = [prefix.clone()];
@@ -3556,7 +3547,6 @@ int main(int argc, char **argv) {
             run_sandboxed(&profile, &format!("touch '{p}/dropped' 2>&1; echo EXIT:$?"));
 
         fs::remove_file(&profile).ok();
-        fs::remove_dir_all(&prefix).ok();
 
         assert!(
             !output.contains("EXIT:0"),
@@ -3572,11 +3562,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_write_grant_is_not_executable() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
+        let (_dir, home, project) = home_and_project_fixture();
         // Under $HOME rather than temp: `/private/var/folders` is exec-denied
         // anyway, which would make the test pass for the wrong reason.
-        let granted = home.join(format!(".cplt-write-exec-test-{}", std::process::id()));
+        let granted = home.join("writable");
         fs::create_dir_all(&granted).unwrap();
         fs::copy("/usr/bin/true", granted.join("dropped")).unwrap();
 
@@ -3592,7 +3581,6 @@ int main(int argc, char **argv) {
         );
 
         fs::remove_file(&profile).ok();
-        fs::remove_dir_all(&granted).ok();
 
         assert!(
             !output.contains("EXIT:0"),
@@ -3927,14 +3915,20 @@ int main(int argc, char **argv) {
         );
     }
 
+    fn copilot_cache_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, home, project) = home_and_project_fixture();
+        fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        (dir, home, project)
+    }
+
     /// A home and a project side by side under `CARGO_TARGET_TMPDIR`: not in
     /// the system temp dir (the temp rules would grant writes on their own)
     /// and not in the project (the project grant would).
-    fn copilot_cache_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    fn home_and_project_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let (home, project) = (root.join("home"), root.join("project"));
-        fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&project).unwrap();
         (dir, home, project)
     }

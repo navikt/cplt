@@ -5823,7 +5823,7 @@ fi
     // Managed worktree root (sandbox.allow_git_worktrees, #531)
     // ============================================================
 
-    /// Keep HOME under the real home directory. A home under /private/tmp would
+    /// Keep HOME outside system temp. A home under /private/tmp would
     /// change which writes the profile allows, unlike a user's normal session.
     fn short_home(label: &str) -> tempfile::TempDir {
         home_temp_dir(label)

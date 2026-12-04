@@ -37,12 +37,7 @@ struct Fixture {
 impl Fixture {
     /// A repository whose tracked files are `files`, plus a managed root.
     fn new(files: &[(&str, &str)]) -> Self {
-        // Under the lock: `home_temp_dir` reads the process-wide HOME, which
-        // another test may have pointed at its own temp dir.
-        let home = {
-            let _g = env_guard();
-            common::home_temp_dir("wt-broker-home")
-        };
+        let home = common::home_temp_dir("wt-broker-home");
         Self::in_home(home, files)
     }
 
