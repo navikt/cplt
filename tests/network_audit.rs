@@ -17,7 +17,7 @@ mod tests {
     fn project() -> tempfile::TempDir {
         let project = tempfile::Builder::new()
             .prefix(".cplt-e2e-network-")
-            .tempdir_in(std::env::current_dir().unwrap())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         std::fs::write(project.path().join("tracked.txt"), "baseline\n").unwrap();
         for args in [

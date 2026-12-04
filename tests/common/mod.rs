@@ -162,8 +162,7 @@ pub fn with_scratch_home(cmd: &mut Command) {
     cmd.env_remove("JAVA_HOME").env_remove("DOTNET_ROOT");
 }
 
-/// The checkout, canonicalized: the tree the suites build fixtures in when
-/// the sandbox must execute them (exec is denied under `/tmp`).
+/// The checkout, canonicalized.
 ///
 /// It is also why a test that launches *in* the checkout can see warnings a
 /// fresh project would not: when the checkout is a linked worktree whose
@@ -217,10 +216,8 @@ macro_rules! require_sandbox {
     };
 }
 
-/// A dir under the checkout (exec is denied under `/tmp`) holding an
-/// executable `name` that runs `body` under `/bin/sh`. Removed on drop,
-/// panics included; the `.cplt-e2e-` prefix keeps the defensive
-/// `.gitignore` pattern effective if a run is killed.
+/// An executable `name` that runs `body` under `/bin/sh`, placed in Cargo’s
+/// target directory because execution is denied under `/tmp`.
 ///
 /// # Panics
 /// If the directory or script cannot be created.
@@ -229,7 +226,7 @@ pub fn fake_agent(name: &str, body: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix(".cplt-e2e-fake-copilot-")
-        .tempdir_in(project_dir())
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("create fake agent dir");
     let script = dir.path().join(name);
     std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
@@ -617,9 +614,8 @@ pub fn home_temp_dir(prefix: &str) -> tempfile::TempDir {
 /// leaves a ref behind, so "the guard refused it" can be told apart from "the
 /// push failed on the way to the guard".
 ///
-/// Built inside `dir_in` rather than `/tmp` when the caller passes the
-/// checkout: the macOS sandbox denies process-exec under `/private/tmp`, so a
-/// git that must run inside the sandbox cannot live there.
+/// Callers that need to execute from the fixture in the sandbox pass Cargo's
+/// target directory because macOS denies execution under `/private/tmp`.
 ///
 /// # Panics
 /// If any git command fails.

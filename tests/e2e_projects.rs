@@ -822,16 +822,11 @@ esac
 
     impl TempProject {
         /// Create a temp project dir inside the cplt repo (not /tmp).
-        /// Process-exec is denied in /private/tmp and /private/var/folders,
-        /// so temp projects must live in a path that allows exec. The cplt
-        /// repo dir (CARGO_MANIFEST_DIR) is in a normal filesystem location.
-        ///
-        /// The `.cplt-e2e-` prefix keeps the single defensive `.gitignore`
-        /// pattern effective if a run is SIGKILLed before Drop can fire.
+        /// Use Cargo’s target directory because the sandbox denies execution in system temp directories.
         fn new(name: &str) -> Self {
             let dir = tempfile::Builder::new()
                 .prefix(&format!(".cplt-e2e-{name}-"))
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .expect("create project dir");
             TempProject { dir }
         }
@@ -1182,7 +1177,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let global = home.path().join("Library/pnpm/global/v11");
         let links = home
@@ -1261,7 +1256,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-custom-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         // A custom PNPM_HOME is granted only under a safe root (#1067); the
         // project is one, an arbitrary dir under HOME is not.
@@ -1327,7 +1322,7 @@ fun main() {
         .expect("pin pnpm");
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-pinned-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let pnpm_home = home.path().join("Library/pnpm");
         let exe = pnpm_home.join("store/v11/links/@pnpm/exe/11.25.0/abc/node_modules/@pnpm/exe");
@@ -1370,7 +1365,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-exec-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let pnpm_home = home.path().join("Library/pnpm");
         fs::create_dir_all(&pnpm_home).expect("create pnpm home");
@@ -4610,7 +4605,7 @@ fi
         };
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-gradlehome-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.keep()).unwrap();
         // Host precheck in its own project and Gradle home: a JDK/Gradle

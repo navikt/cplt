@@ -376,7 +376,7 @@ fn golden_default_policy_pushes_a_feature_branch_and_refuses_the_default_one() {
     let home = home_dir.path().to_path_buf();
     // Inside the checkout: the sandbox denies process-exec under /private/tmp,
     // so the git that runs in the sandbox cannot live there.
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
 
     // What `protect_default_branch_only` protects is the *remote's* default
     // branch, which the guard reads from this ref — a repo built by `git init`
@@ -489,7 +489,7 @@ fn golden_push_with_upstream_flag_succeeds_quietly() {
     }
     let home_dir = make_config_home("golden-push-u");
     let home = home_dir.path().to_path_buf();
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let run = |args: &[&str]| assert!(common::git_ok(&work, args), "git {args:?}");
     run(&["push", "--quiet", "origin", "main"]);
     run(&[
@@ -553,7 +553,7 @@ fn golden_missing_origin_head_is_asked_of_the_remote() {
     require_launch!();
     let home_dir = make_config_home("golden-no-origin-head");
     let home = home_dir.path().to_path_buf();
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let run = |args: &[&str]| assert!(common::git_ok(&work, args), "git {args:?}");
     run(&["push", "--quiet", "origin", "main"]);
     run(&["checkout", "--quiet", "-b", "feature/no-head"]);
@@ -968,7 +968,7 @@ fn golden_check_exec_agrees_with_the_launch_in_both_modes() {
     require_launch!();
     let home_dir = make_config_home("golden-check");
     let home = home_dir.path().to_path_buf();
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
 
     let run = |args: &[&str]| {
         let out = common::git_cmd(&work)

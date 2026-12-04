@@ -601,11 +601,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let store = home
             .path()
@@ -659,11 +659,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let global = home.path().join("Library/pnpm/global/v11");
         let store = home
@@ -771,11 +771,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let root = home.path().join("Library/pnpm");
         let binary = root.join("global/v11/557a16cc/node_modules/@pnpm/exe/pnpm");
@@ -833,11 +833,11 @@ int main(int argc, char **argv) {
 
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join("Library/pnpm");
         let store = pnpm_home.join("store/v11/links/@/pnpm/11.0.0/abc");
@@ -1829,7 +1829,7 @@ int main(int argc, char **argv) {
 
         let fixture = tempfile::Builder::new()
             .prefix(".cplt-cypress-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create Cypress fixture");
         let project = fixture.path().join("project");
         let spec_dir = project.join("cypress/e2e");
@@ -2442,7 +2442,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_git_hooks_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-git-test-{}", std::process::id()));
         fs::create_dir_all(tmp.join(".git/hooks")).unwrap();
         let tmp = fs::canonicalize(&tmp).unwrap();
@@ -2480,7 +2480,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_deny_nested_git_blocks_creating_a_nested_git() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let home = home_dir();
         let plants = |dir: &Path| {
             let d = dir.display();
@@ -2606,8 +2606,7 @@ int main(int argc, char **argv) {
     fn real_profile_grants_connect_to_the_broker_socket_only() {
         require_sandbox!();
         let home = home_dir();
-        let dir = fs::canonicalize(".")
-            .unwrap()
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!(".cplt-brk-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let dir = fs::canonicalize(&dir).unwrap();
@@ -2972,7 +2971,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_git_config_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-gitcfg-{}", std::process::id()));
         fs::create_dir_all(tmp.join(".git")).unwrap();
         fs::write(tmp.join(".git/config"), "[core]\n").unwrap();
@@ -3000,7 +2999,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_gitmodules_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-gitmod-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".gitmodules"), "").unwrap();
@@ -3028,7 +3027,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_cplt_toml_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-toml-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".cplt.toml"), "").unwrap();
@@ -3613,14 +3612,14 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_konan_toolchain_executes_but_stays_read_only() {
         require_sandbox!();
-        // Under the crate dir rather than temp: `/private/var/folders` is
+        // Under the Cargo target dir rather than system temp: `/private/var/folders` is
         // exec-denied anyway, which would make the negatives pass for the
-        // wrong reason. A checkout under a temp dir hits the same deny, and
+        // wrong reason. A target dir under system temp hits the same deny, and
         // it beats the toolchain allow, so the positive cannot pass there.
-        let crate_dir = fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let crate_dir = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
         if crate_dir.starts_with("/private/tmp") || crate_dir.starts_with("/private/var/folders") {
             eprintln!(
-                "SKIPPED: checkout under {} is tmp-exec-denied, which beats the \
+                "SKIPPED: fixture directory {} is tmp-exec-denied, which beats the \
                  ~/.konan/dependencies exec allow",
                 crate_dir.display()
             );
@@ -3628,11 +3627,11 @@ int main(int argc, char **argv) {
         }
         let project = tempfile::Builder::new()
             .prefix(".cplt-konan-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-konan-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home_path = fs::canonicalize(home.path()).unwrap();
         let konan = home_path.join(".konan");
@@ -3741,11 +3740,11 @@ int main(int argc, char **argv) {
 
         let project = tempfile::Builder::new()
             .prefix(".cplt-jvms-proj-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-jvms-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project_path = fs::canonicalize(project.path()).unwrap();
         let home_path = fs::canonicalize(home.path()).unwrap();
@@ -4312,7 +4311,7 @@ int main(int argc, char **argv) {
         // Exec is denied under the temp dirs by design: keep HOME out of them.
         let temp_home = tempfile::Builder::new()
             .prefix(".cplt-hooks-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(temp_home.path()).unwrap();
         let hooks = home.join(".copilot/hooks");
@@ -4541,11 +4540,11 @@ int main(int argc, char **argv) {
         // Not under $TMPDIR: /private/var/folders is exec-denied on its own.
         let project = tempfile::Builder::new()
             .prefix(".cplt-oc-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-oc-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
         let cache = home.join(".cache/opencode");
@@ -4619,11 +4618,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-ocs-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-ocs-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
         let cfg = home.join(".config/opencode");
@@ -4712,12 +4711,12 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-ocw-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project = fs::canonicalize(project.path()).unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-ocw-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
         let ext = home.join("ext");
@@ -4806,7 +4805,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_env_file_read() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envtest-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -4831,7 +4830,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_env_file_symlink_read() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envsymtest-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -4860,7 +4859,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_env_file_delete() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envdel-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -4891,7 +4890,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_allows_env_file_when_opted_in() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envallow-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -5114,7 +5113,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_key_files_by_extension() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-keyext-{}", std::process::id()));
         fs::create_dir_all(tmp.join("certs")).unwrap();
         let keys = [
@@ -5233,7 +5232,7 @@ int main(int argc, char **argv) {
         // `--allow-env-files` lifts the deny, and a grant naming one key file
         // keeps working.
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-sshkey-{}", std::process::id()));
         fs::create_dir_all(tmp.join("testdata")).unwrap();
         let keys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
@@ -5458,7 +5457,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-hostexec-project-"), mk(".cplt-hostexec-home-"));
@@ -5519,7 +5518,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-swap-project-"), mk(".cplt-swap-home-"));
@@ -5572,7 +5571,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-rohost-project-"), mk(".cplt-rohost-home-"));
@@ -5639,7 +5638,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-roroot-project-"), mk(".cplt-roroot-home-"));
@@ -5683,7 +5682,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-rolink-project-"), mk(".cplt-rolink-home-"));
@@ -5767,7 +5766,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-rolck-project-"), mk(".cplt-rolck-home-"));
@@ -8412,11 +8411,11 @@ except Exception as e:
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let target = std::fs::canonicalize(home.path()).unwrap().join(rel);
         std::fs::create_dir_all(&target).expect("create target dir");
@@ -8500,11 +8499,11 @@ except Exception as e:
         require_sandbox!();
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let evil = home.path().join("jdk\x1b[31m");
         std::fs::create_dir_all(&evil).unwrap();
@@ -8587,7 +8586,7 @@ except Exception as e:
         let user_tmp = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-plant-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let suffix = format!("cplt-plant-{}", std::process::id());
         let link = user_tmp.join(&suffix);
@@ -8605,7 +8604,7 @@ except Exception as e:
         // The helper makes its own home; point it at ours via the abs target.
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let file = library.join("LaunchAgents/m.toml");
         let marker = project.path().join("ran");

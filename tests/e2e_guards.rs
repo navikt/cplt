@@ -3833,17 +3833,12 @@ mod sandbox_integration {
     use super::*;
     use std::fs;
 
-    /// Create a temp dir inside the cplt repo (not /tmp): the sandbox denies
-    /// process-exec under /private/tmp and /private/var/folders, so the fake
-    /// wrapper/agent scripts here must live in an exec-allowed location.
-    ///
-    /// Backed by `tempfile::TempDir`, so it auto-deletes on drop — including on
-    /// panic (Drop runs during unwind). The `.cplt-e2e-` prefix keeps the single
-    /// defensive `.gitignore` pattern effective if a run is SIGKILLed.
+    /// Keep wrapper and agent scripts in Cargo's target directory so the
+    /// sandbox can execute them.
     fn temp_project(name: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(&format!(".cplt-e2e-guard-{name}-"))
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create temp dir")
     }
 

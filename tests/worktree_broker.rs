@@ -464,7 +464,7 @@ fn attributes_cannot_transform_unchanged_protected_blobs() {
 fn a_long_home_uses_a_short_private_socket_directory() {
     let home = tempfile::Builder::new()
         .prefix(&format!(".cplt-long-{}-", "h".repeat(70)))
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let fx = Fixture::in_home(home, &tracked_files());
     let broker = with_home(fx.home.path(), || Broker::start(fx.ctx())).expect("short socket");
