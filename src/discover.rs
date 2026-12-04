@@ -471,7 +471,7 @@ fn bounded_run(
     let status = crate::audit::wait_timeout(&mut child, timeout).ok_or(RunError::Timeout)?;
     let buf = rx
         .recv_timeout(grace)
-        .map_err(|_| RunError::ReadMissed)?
+        .map_err(|_| RunError::Timeout)?
         .map_err(|_| RunError::ReadMissed)?;
     let err = err_rx
         .map(|rx| rx.recv_timeout(grace).unwrap_or_default())
