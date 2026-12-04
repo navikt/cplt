@@ -377,17 +377,16 @@ fn gh_auth_token_with_state(
         for var in AUTH_ENV_VARS {
             cmd.env_remove(var);
         }
-        bounded_run(cmd, timeout, grace, true)
+        bounded_run(cmd, timeout, grace, true).map_err(|error| match error {
+            RunError::SpawnFailed => "could not start gh".to_string(),
+            RunError::WaitFailed => "could not wait for gh to exit".to_string(),
+            RunError::Timeout => format!("gh did not exit within {}s", timeout.as_secs_f32()),
+            RunError::ReadMissed => "could not read gh's stdout after it exited".to_string(),
+        })
     };
     // Retry without the flag only on gh's own unknown-flag error: that gh is
     // older than v2.103.0 and cannot refresh. Any other failure (a denied
     // Keychain read also exits 1) or a timeout hands over nothing.
-    let no_answer = || {
-        format!(
-            "gh did not run, or did not answer within {}s",
-            timeout.as_secs_f32()
-        )
-    };
     let failed = |stderr: &[u8]| -> Result<Option<String>, String> {
         // Not logged in is no failure: there is no token to miss.
         if String::from_utf8_lossy(stderr).contains("no oauth token") {
@@ -395,12 +394,12 @@ fn gh_auth_token_with_state(
         }
         Err(format!("gh failed: {}", sanitized_stderr(stderr)))
     };
-    let (ok, mut buf, stderr) = probe(true).ok_or_else(no_answer)?;
+    let (ok, mut buf, stderr) = probe(true)?;
     if !ok {
         if !rejects_no_refresh_flag(&stderr) {
             return failed(&stderr);
         }
-        let (ok, retry, stderr) = probe(false).ok_or_else(no_answer)?;
+        let (ok, retry, stderr) = probe(false)?;
         if !ok {
             return failed(&stderr);
         }
@@ -422,19 +421,26 @@ fn rejects_no_refresh_flag(stderr: &[u8]) -> bool {
 /// Bound both the child and its stdout: a descendant can keep the pipe open
 /// after gh exits. Null stdin prevents credential prompts from reading the TTY.
 pub(crate) fn bounded_stdout(cmd: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
-    let (ok, buf, _) = bounded_run(cmd, timeout, READ_GRACE, false)?;
+    let (ok, buf, _) = bounded_run(cmd, timeout, READ_GRACE, false).ok()?;
     ok.then_some(buf)
 }
 
+enum RunError {
+    SpawnFailed,
+    WaitFailed,
+    Timeout,
+    ReadMissed,
+}
+
 /// Like `bounded_stdout`, but returns the exit outcome and, when asked, up to
-/// 16 KiB of stderr. `None` means spawn failure, timeout or an unread pipe.
+/// 16 KiB of stderr.
 /// `grace` is how long the readers get after the child has exited.
 fn bounded_run(
     mut cmd: std::process::Command,
     timeout: Duration,
     grace: Duration,
     capture_stderr: bool,
-) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+) -> Result<(bool, Vec<u8>, Vec<u8>), RunError> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -444,8 +450,8 @@ fn bounded_run(
             Stdio::null()
         })
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+        .map_err(|_| RunError::SpawnFailed)?;
+    let mut stdout = child.stdout.take().ok_or(RunError::SpawnFailed)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -464,12 +470,17 @@ fn bounded_run(
         });
         rx
     });
-    let status = crate::audit::wait_timeout(&mut child, timeout)?;
-    let buf = rx.recv_timeout(grace).ok()?.ok()?;
+    let status = crate::audit::wait_timeout_result(&mut child, timeout)
+        .map_err(|_| RunError::WaitFailed)?
+        .ok_or(RunError::Timeout)?;
+    let buf = rx
+        .recv_timeout(grace)
+        .map_err(|_| RunError::ReadMissed)?
+        .map_err(|_| RunError::ReadMissed)?;
     let err = err_rx
         .map(|rx| rx.recv_timeout(grace).unwrap_or_default())
         .unwrap_or_default();
-    Some((status.success(), buf, err))
+    Ok((status.success(), buf, err))
 }
 
 /// Match gh's config lookup; relative overrides cannot be granted by cplt.
@@ -2386,9 +2397,54 @@ mod tests {
     const T: std::time::Duration = std::time::Duration::from_secs(10);
     /// The product's 500 ms reader grace is tuned for a prompt launch. On a
     /// loaded runner the reader threads, or a sibling test's fork that still
-    /// holds the pipe's write end, can exceed it with the fixture long gone,
-    /// which `gh_auth_token_in` reports as a lookup timeout (#1303).
+    /// holds the pipe's write end, can exceed it with the fixture long gone (#1303).
     const G: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn isolated_gh_lookup(
+        gh: &std::path::Path,
+        dir: &std::path::Path,
+        timeout: std::time::Duration,
+        grace: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        temp_env::with_vars(
+            [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_RUNTIME_DIR",
+            ]
+            .map(|key| (key, Some(dir.as_os_str()))),
+            || super::gh_auth_token_in(gh, timeout, grace, Some(dir)),
+        )
+    }
+
+    #[test]
+    fn gh_lookup_reports_spawn_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(tmp.path(), "exit 0");
+        std::fs::remove_file(&gh).unwrap();
+        let err = isolated_gh_lookup(&gh, tmp.path(), T, G).unwrap_err();
+        assert_eq!(err, "could not start gh");
+    }
+
+    #[test]
+    fn gh_lookup_reports_child_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(tmp.path(), "exec /bin/sleep 30");
+        let timeout = std::time::Duration::from_secs(1);
+        let err = isolated_gh_lookup(&gh, tmp.path(), timeout, G).unwrap_err();
+        assert_eq!(err, "gh did not exit within 1s");
+    }
+
+    #[test]
+    fn gh_lookup_reports_stdout_read_miss_after_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_fixture(tmp.path(), "/bin/sleep 2 & exit 0");
+        let grace = std::time::Duration::ZERO;
+        let err = isolated_gh_lookup(&gh, tmp.path(), T, grace).unwrap_err();
+        assert_eq!(err, "could not read gh's stdout after it exited");
+    }
 
     /// #1227: no private state dir means no lookup, and the user is told.
     #[test]

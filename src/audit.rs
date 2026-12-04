@@ -1126,19 +1126,25 @@ fn git_output(project_dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub(crate) fn wait_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    wait_timeout_result(child, timeout).ok().flatten()
+}
+
 /// Wait for `child` to exit, at most `timeout`. Returns its status, or `None`
-/// when it outlived the deadline (it is then SIGKILLed and reaped — no zombie)
-/// or could not be waited on.
+/// when it outlived the deadline (it is then SIGKILLed and reaped — no zombie).
 ///
 /// Blocks instead of polling, so a fast child costs its own runtime and not a
 /// sleep step. A helper thread sits in `waitid(WNOWAIT)`, which returns when
 /// the child exits but leaves it unreaped: the pid stays this child's until
 /// `child.wait()` below, so the timeout's kill can never hit a recycled pid.
 /// The helper is always joined; after a kill it returns at once.
-pub(crate) fn wait_timeout(
+pub(crate) fn wait_timeout_result(
     child: &mut std::process::Child,
     timeout: Duration,
-) -> Option<std::process::ExitStatus> {
+) -> io::Result<Option<std::process::ExitStatus>> {
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     let waiter = std::thread::spawn(move || {
@@ -1166,8 +1172,8 @@ pub(crate) fn wait_timeout(
         let _ = child.kill();
     }
     let _ = waiter.join();
-    let status = child.wait().ok();
-    status.filter(|_| exited)
+    let status = child.wait();
+    if exited { status.map(Some) } else { Ok(None) }
 }
 
 /// Writable roots the audit does NOT measure: every `allow.write` grant that
@@ -3379,6 +3385,16 @@ mod tests {
         // SAFETY: signal 0 only probes whether the pid exists.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "the timed-out child must be killed and reaped");
+    }
+
+    #[test]
+    fn wait_timeout_reports_wait_error() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: reap our own child without updating the Child handle.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        let error = wait_timeout_result(&mut child, Duration::from_secs(10)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
     }
 
     /// A child that exits in time reports its real status, success or not.
