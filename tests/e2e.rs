@@ -26,7 +26,7 @@ mod e2e_tests {
     use crate::common::{
         bare_origin_repo, binary_path, cplt_cmd, cplt_cmd_with_ambient_config, cplt_local,
         fake_agent, git_cmd, git_ok, hold_port, home_temp_dir, make_config_home,
-        processes_with_env, project_dir, sandbox_usable, scratch_home, shim_cmd, signal_group,
+        processes_with_binary, project_dir, sandbox_usable, scratch_home, shim_cmd, signal_group,
         temp_repo,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -14866,7 +14866,7 @@ paths = [
             };
             let bin = std::fs::canonicalize(bin).expect("CPLT_E2E_OPENCODE_V2");
             let home = home();
-            std::os::unix::fs::symlink(&bin, home.bin.join("opencode")).unwrap();
+            std::fs::copy(&bin, home.bin.join("opencode")).unwrap();
             Some(home)
         }
 
@@ -14885,19 +14885,12 @@ paths = [
             all
         }
 
-        /// No process of the session left (found by its fake HOME in the
-        /// environment).
         fn processes(home: &Home) -> Vec<String> {
-            let tag = format!("HOME={} ", home.h.display());
-            processes_with_env()
-                .iter()
-                .filter(|l| l.contains(&tag))
-                .map(|l| l.chars().take(200).collect())
-                .collect()
+            processes_with_binary(&home.bin.join("opencode"))
         }
 
-        fn assert_no_process(home: &Home) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+        fn assert_no_process(home: &Home, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
             loop {
                 let left = processes(home);
                 if left.is_empty() {
@@ -14906,6 +14899,22 @@ paths = [
                 assert!(Instant::now() < deadline, "left running: {left:#?}");
                 std::thread::sleep(Duration::from_millis(250));
             }
+        }
+
+        #[test]
+        fn assert_no_process_detects_running_binary() {
+            let home = home();
+            let bin = home.bin.join("opencode");
+            std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
+            let mut cmd = crate::common::native_cmd(&bin);
+            cmd.env("HOME", &home.h);
+            let mut child = cmd.arg("30").spawn().unwrap();
+            let result = std::panic::catch_unwind(|| assert_no_process(&home, Duration::ZERO));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let panic = result.expect_err("running binary went undetected");
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.contains("left running:") && message.contains(bin.to_str().unwrap()));
         }
 
         /// A smoke session (#1141): the binary copied into the fake HOME, so
@@ -15001,11 +15010,7 @@ paths = [
                 for r in reached {
                     assert!(log.contains(r), "stub never saw {r}: {log}\n{out}");
                 }
-                let tag = self.bin.display().to_string();
-                let left: Vec<_> = processes_with_env()
-                    .into_iter()
-                    .filter(|l| l.contains(&tag))
-                    .collect();
+                let left = processes_with_binary(&self.bin);
                 assert!(left.is_empty(), "left running: {left:#?}");
             }
         }
@@ -15155,7 +15160,7 @@ paths = [
             run(&home, &["debug", "config"]);
             run(&home, &["session", "list"]);
             assert!(scratch_dirs(&home).is_empty(), "{:?}", scratch_dirs(&home));
-            assert_no_process(&home);
+            assert_no_process(&home, Duration::from_secs(15));
         }
 
         /// Host registrations point at listeners the test holds; the session
@@ -15189,7 +15194,7 @@ paths = [
                 l.set_nonblocking(true).unwrap();
                 assert!(l.accept().is_err(), "host service port was contacted");
             }
-            assert_no_process(&home);
+            assert_no_process(&home, Duration::from_secs(15));
         }
 
         /// Ctrl-C on a long-running session: the session dir and the service
@@ -15226,7 +15231,7 @@ paths = [
             signal_group(c.id(), "INT");
             c.wait().unwrap();
             assert!(scratch_dirs(&home).is_empty(), "{:?}", scratch_dirs(&home));
-            assert_no_process(&home);
+            assert_no_process(&home, Duration::from_secs(15));
         }
     }
 

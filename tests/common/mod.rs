@@ -669,20 +669,26 @@ pub fn signal_group(pgid: u32, signal: &str) {
     assert!(ok, "kill -{signal} -{pgid} failed");
 }
 
-/// Every process with its environment (`ps -Eww`), one line each, for
-/// finding a session's processes by a unique `HOME=`.
+/// Find processes by their session-unique executable path. macOS `ps`
+/// cannot reliably show another process's environment.
 ///
 /// # Panics
 /// If `ps` cannot be run or fails: an empty list must mean no processes.
 #[must_use]
-pub fn processes_with_env() -> Vec<String> {
+pub fn processes_with_binary(binary: &Path) -> Vec<String> {
+    let binary = binary.to_str().expect("test binary path must be UTF-8");
     let o = Command::new("/bin/ps")
-        .args(["-Eww", "-axo", "pid=,command="])
+        .args(["-ww", "-axo", "command="])
         .output()
         .expect("ps should run");
     assert!(o.status.success(), "ps failed: {o:?}");
     String::from_utf8_lossy(&o.stdout)
         .lines()
+        .filter(|line| {
+            line.trim_start()
+                .strip_prefix(binary)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
         .map(str::to_owned)
         .collect()
 }
