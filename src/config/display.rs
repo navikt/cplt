@@ -231,7 +231,7 @@ impl<'a> RepoLayer<'a> {
     pub(crate) fn apply(&self, resolved: &mut super::types::Resolved) {
         if let Some(l) = self.loaded {
             let approved: Vec<&str> = self.approved.iter().map(String::as_str).collect();
-            resolved.apply_repo_config_resolved(&l.config, &l.dir, &approved, &l.targets);
+            resolved.apply_repo_config(&l.config, &l.dir, &approved);
         }
         if let Some(recorded) = &self.recorded {
             recorded.apply(resolved);
