@@ -1283,6 +1283,8 @@ fn emit_system_access(
     sbpl!(sb, "(allow ipc-posix-shm-read-data)");
     sbpl!(sb, "(allow ipc-posix-shm-write-data)");
     sbpl!(sb, "(allow ipc-posix-shm-write-create)");
+    // Temporary diagnostic: test whether Babashka needs POSIX semaphores.
+    sbpl!(sb, "(allow ipc-posix-sem)");
     sbpl!(sb);
 
     // Launch Services — a full sandbox escape, granted on purpose (#251).
