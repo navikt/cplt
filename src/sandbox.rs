@@ -1889,7 +1889,7 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
     // an explicit grant on one would be accepted and do nothing.
     if key == "allow.write" && policy::is_zsh_sibling_of_home(home_dir, p) {
         return Err(format!(
-            "allow.write names {}: cplt does not allow explicit write grants for zsh caches. \
+            "allow.write names {}: these are zsh caches, which cplt keeps read-only. \
              Grant the rc file or ~/.cache instead.",
             p.display()
         ));
