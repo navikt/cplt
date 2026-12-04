@@ -584,9 +584,9 @@ pub fn launch(
     )
 }
 
-/// A temporary fixture outside the system temp directories, which the
-/// sandbox grants writes to. Tests for denied writes need a path outside
-/// those grants (#426, #499).
+/// A temporary fixture under the suite's scratch home. Tests for denied
+/// writes need a location outside the project and system temp grants
+/// (#426, #499).
 ///
 /// # Panics
 /// If the fixture directory cannot be created.
@@ -594,8 +594,8 @@ pub fn launch(
 pub fn home_temp_dir(prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!(".cplt-e2e-{prefix}-"))
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("create fixture under Cargo target tmpdir")
+        .tempdir_in(scratch_home())
+        .expect("create fixture under scratch HOME")
 }
 
 /// A work tree with one commit and an `origin` pointing at a bare repository
