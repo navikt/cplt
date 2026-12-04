@@ -4114,6 +4114,24 @@ fn gate_decision(
                 // `-R`, REST GET reads via `gh api` are allowed on allowlisted
                 // endpoints, and another repository the user works in can be
                 // named into the scope set.
+                let target = cmd.repo_flag.clone().or_else(|| {
+                    if api_destination_host(&cmd) != "github.com" {
+                        return None;
+                    }
+                    let endpoint = github_api_endpoint_path(cmd.api_endpoint.as_deref()?).ok()?;
+                    extract_repo_from_api_path(endpoint)
+                });
+                // Only validated identities can appear in copyable shell commands.
+                let clone_hint = target
+                    .filter(|target| crate::link::is_valid_identity(target))
+                    .and_then(|target| {
+                        let (_, name) = target.split_once('/')?;
+                        Some(format!(
+                            " From the startup repository, run `gh repo clone {target} ../{name}` \
+                             followed by `cplt link {target} ../{name}`."
+                        ))
+                    })
+                    .unwrap_or_default();
                 Err(Refusal {
                     headline: format!(
                         "'gh {}{}' targets '{}' which is outside the startup repo '{}'.",
@@ -4141,7 +4159,9 @@ fn gate_decision(
                          If the agent works in that repository too and it is checked out on this \
                          machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>` \
                          and it joins the scope set — beside this repository or inside it, \
-                         either works. Otherwise relaunch cplt against that repository.",
+                         either works. If it only exists on GitHub, ask the operator to clone \
+                         it beside the startup checkout outside cplt and link it by name, \
+                          then relaunch cplt.{clone_hint}",
                         bare_api_path_hint(&cmd, invocation_repo.as_deref(), &scope),
                         result.reason,
                     ),
@@ -8461,6 +8481,25 @@ mod tests {
                 "expected Block for {cmd} {sub}"
             );
         }
+    }
+
+    #[test]
+    fn out_of_scope_write_explains_how_to_add_the_repository() {
+        let err = gate_with_repo_scope(
+            &["pr", "create", "-R", "acme/widgets"],
+            &GatePolicy::default(),
+            &["owner/startup".to_string()],
+            None,
+        )
+        .expect_err("remote write must be refused");
+        assert!(err.guidance.contains(
+            "it is checked out on this machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>`"
+        ), "{err:?}");
+        assert!(
+            err.guidance
+                .contains("`gh repo clone acme/widgets ../widgets` followed by `cplt link acme/widgets ../widgets`"),
+            "{err:?}"
+        );
     }
 
     #[test]
