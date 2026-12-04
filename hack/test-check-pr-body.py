@@ -18,6 +18,37 @@ assert spec is not None and spec.loader is not None
 check_pr_body = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_pr_body)
 
+
+class RequiredCodeJobsTests(unittest.TestCase):
+    def required_jobs(self, extra_matrix=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = Path(tmp) / "ci.yaml"
+            workflow.write_text("""jobs:
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [linux, macos]
+""" + extra_matrix + """  ci-ok:
+    steps:
+      - run: |
+          needs: [shadow]
+    needs: [build, pr-body-check]
+""", encoding="utf-8")
+            return check_pr_body.required_code_jobs(workflow)
+
+    def test_nested_needs_does_not_shadow_job_needs(self):
+        self.assertEqual(self.required_jobs(), ["build (linux)", "build (macos)"])
+
+    def test_refuses_include_and_exclude(self):
+        for key in ("include", "exclude"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"matrix {key}"):
+                self.required_jobs(f"        {key}:\n          - os: linux\n")
+
+    def test_refuses_axis_missing_from_name(self):
+        with self.assertRaisesRegex(ValueError, "matrix axis 'arch' is missing from name"):
+            self.required_jobs("        arch: [arm64, x64]\n")
+
 VALID_BODY = """## Summary
 
 Fast PR body re-check on edits.
