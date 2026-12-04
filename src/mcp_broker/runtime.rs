@@ -895,7 +895,8 @@ fn child_temp_base(home: &Path) -> std::io::Result<PathBuf> {
         if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o022 != 0 {
             return Err(std::io::Error::other(format!(
                 "{} links to a directory that is not yours or that others can write; \
-                 point it at a directory you own with mode 0700, or replace the link",
+                 point it at a directory you own without group or other write permission \
+                 (mode & 0022 must be zero), or replace the link",
                 state.display()
             )));
         }
@@ -2727,10 +2728,8 @@ mod tests {
         // One others can write is refused, and nothing is created through it.
         std::fs::remove_dir_all(target.path().join("mcp-tmp")).unwrap();
         std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(
-            child_temp_dir(home2.path()).is_err(),
-            "world-writable target"
-        );
+        let err = child_temp_dir(home2.path()).unwrap_err().to_string();
+        assert!(err.contains("mode & 0022 must be zero"), "{err}");
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
     }
 

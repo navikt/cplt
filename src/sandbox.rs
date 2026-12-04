@@ -1889,7 +1889,7 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
     // an explicit grant on one would be accepted and do nothing.
     if key == "allow.write" && policy::is_zsh_sibling_of_home(home_dir, p) {
         return Err(format!(
-            "allow.write names {}: these are zsh caches, which cplt keeps read-only. \
+            "allow.write names {}: cplt does not allow explicit write grants for zsh caches. \
              Grant the rc file or ~/.cache instead.",
             p.display()
         ));
@@ -9112,7 +9112,10 @@ mod tests {
         let h = Path::new("/h");
         for f in [".zshrc.zwc", ".zcompdump", ".zcompdump-host-5.9"] {
             let err = validate_grant_path("allow.write", &h.join(f), h).unwrap_err();
-            assert!(err.contains("zsh caches"), "{err}");
+            assert!(
+                err.contains("cplt does not allow explicit write grants for zsh caches"),
+                "{err}"
+            );
         }
         assert!(validate_grant_path("allow.read", &h.join(".zshrc.zwc"), h).is_ok());
         assert!(validate_grant_path("allow.write", &h.join("x/.zshrc.zwc"), h).is_ok());
