@@ -14661,9 +14661,17 @@ fn path_targets_json<'a>(
 ) -> Vec<serde_json::Value> {
     entries
         .map(|(spelling, target)| {
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "spelling": spelling, "target": target.to_string_lossy(),
-            })
+            });
+            if target.to_str().is_none() {
+                use base64::Engine as _;
+                use std::os::unix::ffi::OsStrExt;
+                value["target_bytes"] = serde_json::json!(
+                    base64::engine::general_purpose::STANDARD.encode(target.as_os_str().as_bytes())
+                );
+            }
+            value
         })
         .collect()
 }
