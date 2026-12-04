@@ -14661,9 +14661,17 @@ fn path_targets_json<'a>(
 ) -> Vec<serde_json::Value> {
     entries
         .map(|(spelling, target)| {
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "spelling": spelling, "target": target.to_string_lossy(),
-            })
+            });
+            if target.to_str().is_none() {
+                use base64::Engine as _;
+                use std::os::unix::ffi::OsStrExt;
+                value["target_bytes"] = serde_json::json!(
+                    base64::engine::general_purpose::STANDARD.encode(target.as_os_str().as_bytes())
+                );
+            }
+            value
         })
         .collect()
 }
@@ -14785,7 +14793,12 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         }
         Err(e) => return bare("invalid", format!("Failed to load .cplt.toml: {e}")),
     };
-    trust_show_json_loaded(project_dir, &loaded, drifted)
+    trust_show_json_loaded(
+        project_dir,
+        &loaded,
+        drifted,
+        trust::load_trust_checked(project_dir),
+    )
 }
 
 /// The tail of [`trust_show_json`], split out so a test can hand it a
@@ -14794,18 +14807,21 @@ fn trust_show_json_loaded(
     project_dir: &std::path::Path,
     loaded: &repo_config::LoadedRepoConfig,
     drifted: bool,
+    entry: Result<Option<trust::TrustEntry>, String>,
 ) -> serde_json::Value {
-    let entry = trust::load_trust(project_dir);
-    let st = trust_state(project_dir, loaded, entry.as_ref());
-    let recorded = recorded_trust(project_dir).map_or_else(
-        |e| serde_json::json!({ "error": e }),
-        |r| {
-            r.map_or(serde_json::Value::Null, |r| {
-                let current = (&loaded.config.deny, loaded.dir.as_path());
-                r.json(project_dir, Some(current))
-            })
-        },
+    let st = trust_state(
+        project_dir,
+        loaded,
+        entry.as_ref().ok().and_then(Option::as_ref),
     );
+    let recorded = match entry {
+        Ok(Some(t)) => {
+            let current = (&loaded.config.deny, loaded.dir.as_path());
+            RecordedTrust::from_entry(&t, project_dir).json(project_dir, Some(current))
+        }
+        Ok(None) => serde_json::Value::Null,
+        Err(e) => serde_json::json!({ "error": e }),
+    };
     let propose = &loaded.config.propose;
     let proposed: Vec<serde_json::Value> = st
         .proposed
@@ -22294,10 +22310,10 @@ mod tests {
     #[test]
     fn trust_show_json_withholds_the_hash_for_a_moved_snapshot() {
         with_moved_target(|dir, stale| {
-            let v = trust_show_json_loaded(dir, stale, false);
+            let v = trust_show_json_loaded(dir, stale, false, Ok(None));
             assert_eq!(v["content_hash"], serde_json::Value::Null, "{v}");
             let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
-            let v = trust_show_json_loaded(dir, &fresh, false);
+            let v = trust_show_json_loaded(dir, &fresh, false, Ok(None));
             assert!(v["content_hash"].is_string(), "{v}");
         });
     }
@@ -22347,7 +22363,7 @@ mod tests {
     #[test]
     fn trust_show_json_has_resolved_targets() {
         with_moved_target(|dir, stale| {
-            let value = trust_show_json_loaded(dir, stale, false);
+            let value = trust_show_json_loaded(dir, stale, false, Ok(None));
             let read = &value["proposed"][0];
             assert_eq!(read["key"], "allow.read");
             assert_eq!(read["approved"], false);
@@ -22355,6 +22371,75 @@ mod tests {
                 read["targets"],
                 serde_json::json!([{"spelling": "link", "target": dir.join("a")} ])
             );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_uses_one_approval_snapshot() {
+        with_moved_target(|dir, _| {
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let snapshot = trust::load_trust_checked(dir);
+            trust::revoke_trust(dir).unwrap();
+
+            let report = trust_show_json_loaded(dir, &loaded, false, snapshot);
+            assert_eq!(report["proposed"][0]["approved"], true);
+            assert_eq!(
+                report["recorded"]["keys"],
+                serde_json::json!(["allow.read"])
+            );
+
+            let report = trust_show_json_loaded(dir, &loaded, false, Err("unreadable".into()));
+            assert_eq!(report["proposed"][0]["approved"], false);
+            assert_eq!(report["recorded"]["error"], "unreadable");
+        });
+    }
+
+    #[test]
+    fn trust_show_json_preserves_non_utf8_target_bytes() {
+        use base64::Engine as _;
+        use std::os::unix::ffi::OsStrExt;
+
+        with_moved_target(|dir, _| {
+            let proposed = dir.join(std::ffi::OsStr::from_bytes(b"path\xff"));
+            let denied = dir.join(std::ffi::OsStr::from_bytes(b"path\xfe"));
+            // A dangling link also carries the bytes on volumes that reject
+            // creating a directory with a non-UTF-8 name.
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&proposed, dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&denied, dir.join("old-deny")).unwrap();
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let mut entry = trust::load_trust(dir).unwrap();
+            entry.accepted.deny = Some(trust::ApprovedDeny {
+                paths: vec!["old-deny".into()],
+                env: vec![],
+            });
+            trust::save_trust(dir, &entry).unwrap();
+
+            let report = trust_show_json(dir);
+            let proposal = &report["proposed"][0]["targets"][0];
+            let recorded = &report["recorded"]["deny"]["targets"][0];
+            assert_eq!(proposal["target"], recorded["target"]);
+            assert_eq!(recorded, &report["recorded"]["lapsed_deny"]["targets"][0]);
+            for (shown, path) in [(proposal, proposed), (recorded, denied)] {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(shown["target_bytes"].as_str().expect("raw target bytes"))
+                    .unwrap();
+                assert_eq!(bytes, path.as_os_str().as_bytes());
+            }
         });
     }
 

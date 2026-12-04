@@ -1767,6 +1767,10 @@ re-approve it.
 | `command` | What to run to approve, or `null` when there is nothing to approve or `cplt trust accept` would refuse. |
 | `recorded` | What the trust store holds for this origin: `keys`, `deny`, `deny_enforced` (`true` when the record contains `[deny]` and is bound to this checkout), and `linked` (`identity`, `path`). `deny` contains the original `paths`, `env`, and `targets` pairs resolved now from their recorded spellings. `lapsed_deny` has the same shape and lists entries absent from the current `[deny]`, comparing paths by target. It is `null` when no configuration loads. `next` is present when the configuration cannot load and says what to run. `{"error": ...}` when the record cannot be read, `null` when there is none. |
 
+When a target is not valid UTF-8, the pair also includes `target_bytes`: the
+exact Unix path bytes in standard Base64. Use those bytes for identity checks;
+`target` is display text in that case.
+
 Print `effect` as given rather than writing your own cost text. The command
 exits 0 whenever it prints the object. Only the launch repository has trust
 state: a `--repo-dir` root contributes its `[deny]` and never proposes.

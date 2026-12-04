@@ -1108,7 +1108,7 @@ pub fn propose_key_detail(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// #531: a repository cannot grant itself a managed worktree root. The key
     /// is user config only, so in `.cplt.toml` it is an unknown key, reported
@@ -1267,7 +1267,7 @@ preset = \"full-trust\"\n",
 
     /// Runs a git command in `dir` with a fixed identity, for the loader tests.
     #[allow(clippy::disallowed_methods)] // test fixture: PATH is the harness's, not an agent's
-    fn git_in(dir: &Path, args: &[&str]) {
+    pub(crate) fn git_in(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new(crate::git::trusted_git().expect("trusted git"))
             .args(args)
             .current_dir(dir)
