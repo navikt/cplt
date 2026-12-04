@@ -59,7 +59,7 @@ def required_code_jobs(workflow: Path = CI_WORKFLOW) -> list[str]:
         template = nm.group(1).strip("\"'") if nm else need
         axes = re.findall(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", template)
         matrix = re.search(r"^    strategy:[ \t]*\n(?:^ {6}[^\n]*\n|^\n)*?"
-                           r"^      matrix:[ \t]*\n((?:^ {8}[^\n]*\n?|^\n)*)", body, re.M)
+                           r"^      matrix:[ \t]*\n((?:^ {8}[^\n]*\n?|^[ \t]*#[^\n]*\n?|^\n)*)", body, re.M)
         matrix_body = matrix.group(1) if matrix else ""
         for axis in re.findall(r"^        ([A-Za-z0-9_-]+):", matrix_body, re.M):
             if axis in {"include", "exclude"}:
