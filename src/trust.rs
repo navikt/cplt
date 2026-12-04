@@ -151,6 +151,104 @@ impl ApprovedDeny {
     }
 }
 
+/// A read-time resolution of deny spellings. The trust store does not pin
+/// deny targets, so reports must describe what replay resolves now.
+#[derive(Debug)]
+pub struct DenyTargets {
+    pub paths: Vec<(String, PathBuf)>,
+    pub env: Vec<String>,
+}
+
+impl DenyTargets {
+    pub fn take(paths: &[String], env: &[String], dir: &Path) -> Self {
+        Self {
+            paths: paths
+                .iter()
+                .map(|p| (p.clone(), crate::config::resolve_repo_path(p, dir)))
+                .collect(),
+            env: env.to_vec(),
+        }
+    }
+
+    #[must_use]
+    pub fn missing(&self, paths: &[PathBuf], env: &[String]) -> Self {
+        Self {
+            paths: self
+                .paths
+                .iter()
+                .filter(|(_, target)| !paths.contains(target))
+                .cloned()
+                .collect(),
+            env: self
+                .env
+                .iter()
+                .filter(|v| !env.contains(v))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// The recorded deny and its checkout binding, read independently of the
+/// current `.cplt.toml` so removing the file cannot hide a retained restriction.
+#[derive(Debug)]
+pub struct RecordedDeny {
+    pub approval_path: String,
+    pub bound_here: bool,
+    targets: DenyTargets,
+}
+
+impl RecordedDeny {
+    pub fn load(project_dir: &Path) -> Option<Self> {
+        match load_trust_checked(project_dir) {
+            Ok(Some(t)) => {
+                let deny = t.accepted.deny.as_ref()?;
+                Some(Self {
+                    bound_here: approved_path_matches(&t, project_dir),
+                    approval_path: t.repo.path,
+                    targets: DenyTargets::take(
+                        &deny.paths,
+                        &deny.env,
+                        &crate::repo_config::config_anchor(project_dir),
+                    ),
+                })
+            }
+            Ok(None) => None,
+            Err(e) => {
+                crate::ui::warn(&format!(
+                    "The approval for this repository cannot be read ({e}), so any [deny] entries it \
+                     recorded are not applied. Fix or remove the file, then run `cplt trust accept`."
+                ));
+                None
+            }
+        }
+    }
+
+    /// Compare against the actual policy and apply the same targets we checked.
+    pub fn apply(&self, resolved: &mut crate::config::Resolved) -> ApprovedDeny {
+        let missing = self
+            .targets
+            .missing(&resolved.deny_paths, &resolved.deny_env);
+        let lapsed = ApprovedDeny {
+            paths: missing
+                .paths
+                .iter()
+                .map(|(spelling, _)| spelling.clone())
+                .collect(),
+            env: missing.env,
+        };
+        if self.bound_here && !lapsed.is_empty() {
+            resolved
+                .deny_paths
+                .extend(missing.paths.into_iter().map(|(_, target)| target));
+            resolved.deny_env.extend(lapsed.env.iter().cloned());
+            resolved.deny_env.sort_unstable();
+            resolved.deny_env.dedup();
+        }
+        lapsed
+    }
+}
+
 /// The `[deny]` entries `entry` recorded that `deny` no longer has: removed
 /// by a commit since the last approval. The launch keeps enforcing them, so a
 /// restriction never lapses without a `cplt trust accept` that names it.

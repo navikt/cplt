@@ -28,7 +28,7 @@ use crate::config::{
     security_confirmation, set_repo_value_in_doc, set_value_in_doc, unset_value_in_doc,
     validate_global_document, write_document_atomically, write_repo_document_atomically,
 };
-use crate::{repo_config, trust};
+use crate::repo_config;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
@@ -715,17 +715,8 @@ fn effective_snapshot(
     );
 
     let mut effective = merge(local.as_ref())?;
-    if let Ok(Some(loaded)) = repo_config::load_repo_config(project_dir) {
-        let approved = approved_repo_keys(project_dir, &loaded);
-        let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
-        // The snapshot the approval was checked against, as the launch does.
-        effective.apply_repo_config_resolved(
-            &loaded.config,
-            &loaded.dir,
-            &approved_refs,
-            &loaded.targets,
-        );
-    }
+    let repo = repo_config::load_repo_config(project_dir).ok().flatten();
+    config::RepoLayer::new(repo.as_ref(), project_dir).apply(&mut effective);
     let _ = effective.reconcile_proxy_forced();
     let effective_values =
         resolved_values(&effective, global_doc, local_doc_for_values, local.as_ref());
@@ -762,16 +753,6 @@ fn effective_snapshot(
             (id, EffectiveSetting { value, source })
         })
         .collect())
-}
-
-fn approved_repo_keys(project_dir: &Path, loaded: &repo_config::LoadedRepoConfig) -> Vec<String> {
-    let Some(entry) = trust::load_trust(project_dir) else {
-        return Vec::new();
-    };
-    if !trust::approved_path_matches(&entry, project_dir) {
-        return Vec::new();
-    }
-    trust::approved_for_targets(&entry, &loaded.config.propose, &loaded.targets)
 }
 
 fn resolved_values(

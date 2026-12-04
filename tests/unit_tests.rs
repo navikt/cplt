@@ -24,6 +24,103 @@ use cplt::sandbox::{
 use cplt::sandbox::{ResolvedToolDir, ToolRoot, home_tool_dirs, relocatable_tool_prefix};
 use std::path::{Path, PathBuf};
 
+fn with_recorded_deny_in_worktree(
+    check: impl FnOnce(&Path, &dyn Fn(&[&str]) -> serde_json::Value),
+) {
+    let repo = common::temp_repo("team/trust-reporting");
+    let scratch = tempfile::tempdir().unwrap();
+    let worktree = scratch.path().join("worktree");
+    let home = scratch.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let cfg = home.join(".config/cplt/config.toml");
+    let run = |dir: &Path, args: &[&str]| {
+        let output = common::cplt_cmd()
+            .env("HOME", &home)
+            .env("CPLT_CONFIG", &cfg)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let commit = |dir: &Path, body: &str| {
+        std::fs::write(dir.join(".cplt.toml"), body).unwrap();
+        assert!(common::git_ok(dir, &["add", ".cplt.toml"]));
+        assert!(common::git_ok(dir, &["commit", "-qm", "policy"]));
+    };
+    let proposal = "[propose.allow]\nread = [\"shared\"]\n";
+    commit(
+        repo.path(),
+        &format!("{proposal}[deny]\npaths = [\"kept\", \"removed\"]\nenv = [\"CPLT_FIXTURE\"]\n"),
+    );
+    run(repo.path(), &["trust", "accept", "allow.read"]);
+    assert!(common::git_ok(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD"
+        ]
+    ));
+    let worktree = worktree.canonicalize().unwrap();
+    std::fs::create_dir(worktree.join("private")).unwrap();
+    std::os::unix::fs::symlink("private", worktree.join("removed")).unwrap();
+    commit(
+        &worktree,
+        &format!("{proposal}[deny]\npaths = [\"kept\"]\n"),
+    );
+    check(&worktree, &|args| {
+        serde_json::from_slice(&run(&worktree, args)).unwrap()
+    });
+}
+
+#[test]
+fn config_get_json_includes_recorded_deny() {
+    with_recorded_deny_in_worktree(|dir, json| {
+        let report = json(&["config", "get", "--json", "deny.paths"]);
+        assert_eq!(
+            report["value"],
+            serde_json::json!([dir.join("kept"), dir.join("private")])
+        );
+        assert_eq!(report["source"], "repo");
+        assert_eq!(
+            json(&["config", "get", "--json", "deny.env"])["value"],
+            serde_json::json!(["CPLT_FIXTURE"])
+        );
+    });
+}
+
+#[test]
+fn trust_show_json_lists_lapsed_deny_targets() {
+    with_recorded_deny_in_worktree(|dir, json| {
+        let report = json(&["trust", "show", "--json"]);
+        let recorded = &report["recorded"];
+        assert_eq!(recorded["deny_enforced"], true);
+        let removed = serde_json::json!({"spelling": "removed", "target": dir.join("private")});
+        assert_eq!(
+            recorded["deny"]["targets"],
+            serde_json::json!([
+                {"spelling": "kept", "target": dir.join("kept")}, removed,
+            ])
+        );
+        assert_eq!(
+            recorded["lapsed_deny"]["targets"],
+            serde_json::json!([removed])
+        );
+        assert_eq!(
+            recorded["lapsed_deny"]["env"],
+            serde_json::json!(["CPLT_FIXTURE"])
+        );
+    });
+}
+
 // ============================================================
 // Unsafe root detection
 // ============================================================
