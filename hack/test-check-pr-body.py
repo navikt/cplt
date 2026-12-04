@@ -49,6 +49,10 @@ class RequiredCodeJobsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matrix axis 'arch' is missing from name"):
             self.required_jobs("        arch: [arm64, x64]\n")
 
+    def test_refuses_axis_missing_from_name_after_matrix_comment(self):
+        with self.assertRaisesRegex(ValueError, "matrix axis 'arch' is missing from name"):
+            self.required_jobs("      # Architecture axis\n        arch: [arm64, x64]\n")
+
 VALID_BODY = """## Summary
 
 Fast PR body re-check on edits.
