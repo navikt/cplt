@@ -14814,7 +14814,7 @@ fn trust_show_json_loaded(
         loaded,
         entry.as_ref().ok().and_then(Option::as_ref),
     );
-    let recorded = match trust::load_trust_checked(project_dir) {
+    let recorded = match entry {
         Ok(Some(t)) => {
             let current = (&loaded.config.deny, loaded.dir.as_path());
             RecordedTrust::from_entry(&t, project_dir).json(project_dir, Some(current))
