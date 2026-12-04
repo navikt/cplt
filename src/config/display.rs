@@ -224,7 +224,7 @@ impl<'a> RepoLayer<'a> {
         Self {
             loaded,
             approved,
-            recorded: None,
+            recorded: trust::RecordedDeny::load(dir),
         }
     }
 
