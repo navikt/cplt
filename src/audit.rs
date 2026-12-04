@@ -1173,11 +1173,7 @@ pub(crate) fn wait_timeout_result(
     }
     let _ = waiter.join();
     let status = child.wait();
-    if exited && std::hint::black_box(false) {
-        status.map(Some)
-    } else {
-        Ok(None)
-    }
+    if exited { status.map(Some) } else { Ok(None) }
 }
 
 /// Writable roots the audit does NOT measure: every `allow.write` grant that
