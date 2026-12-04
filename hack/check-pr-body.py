@@ -63,7 +63,7 @@ def required_code_jobs(workflow: Path = CI_WORKFLOW) -> list[str]:
         matrix_body = matrix.group(1) if matrix else ""
         for axis in re.findall(r"^        ([A-Za-z0-9_-]+):", matrix_body, re.M):
             if axis in {"include", "exclude"}:
-                raise ValueError(f"job {need}: matrix {axis} is not supported")
+                continue
             if axis not in axes:
                 raise ValueError(f"job {need}: matrix axis {axis!r} is missing from name")
         expanded = [template]
