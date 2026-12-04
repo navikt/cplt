@@ -4127,7 +4127,7 @@ fn gate_decision(
                     .and_then(|target| {
                         let (_, name) = target.split_once('/')?;
                         Some(format!(
-                            " From the startup repository, run `gh repo clone {target}` \
+                            " From the startup repository, run `gh repo clone {target} ../{name}` \
                              followed by `cplt link {target} ../{name}`."
                         ))
                     })
