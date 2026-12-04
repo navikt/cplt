@@ -731,7 +731,7 @@ fn effective_snapshot(
 
     let mut effective = merge(local.as_ref())?;
     let repo = repo_config::load_repo_config(project_dir).ok().flatten();
-    if effective.refuse_invalid_repo_config
+    if !effective.refuse_invalid_repo_config
         && repo
             .as_ref()
             .is_some_and(|loaded| repo_config::has_unknown_tightening_keys(&loaded.config))
