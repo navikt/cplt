@@ -14799,7 +14799,12 @@ fn trust_show_json_loaded(
     let st = trust_state(project_dir, loaded, entry.as_ref());
     let recorded = recorded_trust(project_dir).map_or_else(
         |e| serde_json::json!({ "error": e }),
-        |r| r.map_or(serde_json::Value::Null, |r| r.json(project_dir, None)),
+        |r| {
+            r.map_or(serde_json::Value::Null, |r| {
+                let current = (&loaded.config.deny, loaded.dir.as_path());
+                r.json(project_dir, Some(current))
+            })
+        },
     );
     let propose = &loaded.config.propose;
     let proposed: Vec<serde_json::Value> = st
