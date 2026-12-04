@@ -22,6 +22,7 @@ mod common;
 
 #[cfg(target_os = "macos")]
 mod project_tests {
+    use crate::require_sandbox;
     use std::fmt::Write as _;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -130,14 +131,7 @@ mod project_tests {
         assert!(stdout.contains("~/standalone/copilot"), "{stdout}");
         assert!(stdout.contains("keychain:    denied"), "{stdout}");
 
-        if !sandbox_exec_available() {
-            assert!(
-                !require_sandbox_enforced(),
-                "sandbox-exec required but unavailable"
-            );
-            eprintln!("SKIPPED: recovered launch requires sandbox-exec");
-            return;
-        }
+        require_sandbox!();
         let keychains = home.path().join("Library/Keychains");
         fs::create_dir_all(&keychains).unwrap();
         fs::write(keychains.join("probe"), "must remain unreadable").unwrap();
@@ -165,36 +159,8 @@ mod project_tests {
         );
     }
 
-    // ── Guards ─────────────────────────────────────────────────────
-
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip (mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`). Default (unset)
-    /// behaviour is unchanged for local dev / nested-sandbox runs.
     fn require_sandbox_enforced() -> bool {
         std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
-                return;
-            }
-        };
     }
 
     // ── TempProject ────────────────────────────────────────────────

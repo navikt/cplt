@@ -23,7 +23,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A `CPLT_CONFIG` value that can never name a real file: `/dev/null` is a
 /// character device, so nothing can exist beneath it. Config resolution falls
@@ -206,6 +205,16 @@ pub fn sandbox_usable() -> bool {
         eprintln!("SKIPPED: sandbox not available (likely already sandboxed)");
     }
     ok
+}
+
+/// Skip a test when the sandbox cannot launch, unless CI requires it.
+#[macro_export]
+macro_rules! require_sandbox {
+    () => {
+        if !$crate::common::sandbox_usable() {
+            return;
+        }
+    };
 }
 
 /// A dir under the checkout (exec is denied under `/tmp`) holding an
@@ -520,32 +529,22 @@ pub fn assert_refused(stderr: &str, ok: bool, reason: &str) {
 // cost 40–60 lines of boilerplate per test. These helpers make a golden-path
 // test a few lines: a scratch HOME, a launch, and the two strings it produced.
 
-static SCRATCH_HOME_COUNTER: AtomicU32 = AtomicU32::new(0);
-
 /// A scratch `HOME` with no cplt config in it.
 ///
 /// Every operator-surface assertion needs one: `config set` writes under
 /// `$HOME/.config/cplt`, and the launch reads it back from there, so the two
 /// only agree about the same file if both see the same HOME.
 ///
-/// The caller owns the directory; `std::fs::remove_dir_all` it when done.
+/// The directory is removed on drop, including during panic unwinding.
 ///
 /// # Panics
 /// If the directory cannot be created.
 #[must_use]
-pub fn make_config_home(label: &str) -> PathBuf {
-    // The pid is in the name because the counter is not: it is per process, so
-    // two concurrent runs of the same test binary — one in a terminal, one in
-    // an editor — would otherwise pick the same directory, and the
-    // `remove_dir_all` below would delete the other run's HOME mid-launch.
-    let home = std::env::temp_dir().join(format!(
-        ".cplt-e2e-{label}-{}-{}",
-        std::process::id(),
-        SCRATCH_HOME_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).expect("scratch HOME should be creatable");
-    home
+pub fn make_config_home(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!(".cplt-e2e-{label}-"))
+        .tempdir()
+        .expect("scratch HOME should be creatable")
 }
 
 /// A `cplt` `Command` that reads `home`'s config from inside `repo`.

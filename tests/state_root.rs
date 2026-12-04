@@ -13,7 +13,8 @@ use cplt::trust::{TrustEntry, load_trust, repo_fingerprint, revoke_trust, save_t
 
 /// `(home, legacy root, xdg root)` with `f` run under that HOME and XDG.
 fn with_roots(label: &str, f: impl FnOnce(&Path, &Path, &Path)) {
-    let home = std::fs::canonicalize(common::make_config_home(label)).unwrap();
+    let home_dir = common::make_config_home(label);
+    let home = std::fs::canonicalize(home_dir.path()).unwrap();
     let xdg = home.join("xdg");
     let (legacy_root, xdg_root) = (home.join(".config/cplt"), xdg.join("cplt"));
     temp_env::with_vars(
@@ -24,7 +25,6 @@ fn with_roots(label: &str, f: impl FnOnce(&Path, &Path, &Path)) {
         ],
         || f(&home, &legacy_root, &xdg_root),
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 fn entry(path: &str) -> TrustEntry {
