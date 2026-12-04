@@ -1018,7 +1018,7 @@ For launchers such as nav-pilot. Prints one JSON object on stdout; the text form
 - `source` is the layer that supplied it: `default`, `cli`, `local`, `user`, `managed` or `repo`. `set` is `false` only when no layer set the key and the value is the built-in default. A preset that moves the default counts as set, by the layer that chose the preset, and the object then carries `"preset":"<name>"`. `cli` is reserved: `config get` takes no per-key flags, so it is not emitted today.
 - A `.cplt.toml` proposal is `repo` only when approved for this checkout (`cplt trust accept`). An unapproved proposal sets nothing. A proposal to turn a guard on (`gh_guard`, `git_push_prevention`) needs no approval and applies at launch, so it reports `repo` too. An explicit `false` in your own config still wins over an approved `repo` `true`, as at launch.
 - Supported keys: the booleans in the registry and these lists: `allow.read`, `allow.write`, `allow.socket`, `allow.exec`, `allow.domains`, `allow.ports`, `allow.localhost`, `deny.paths`, `deny.env`, `sandbox.pass_env`, `sandbox.allow_cache_exec`, `proxy.allow_private_domains`, `proxy.upstream_no_proxy`. Any other key (ports, enums, `proxy.upstream`, `gh_guard.hosts`, tri-state booleans such as `sandbox.use_bubblewrap`) exits 3 with `{"schema":1,"error":"unsupported key type for --json","key":"..."}`: a value guessed from the files could differ from launch. Use the text form for those.
-- Values are read from the same resolved config a launch builds, so an entry launch drops (an IP alias in `proxy.allow_private_domains`) is not reported, and paths appear as launch resolves them. `source` is the highest layer that changes the value. A repo `[deny]` needs no approval and reports `repo`; managed adds `"managed_by"`.
+- Values are read from the same resolved config a launch builds, so an entry launch drops (an IP alias in `proxy.allow_private_domains`) is not reported. `config get --json` and the effective view in `cplt settings` use the resolved proposal paths checked against the approval and include `[deny]` entries still enforced from the recorded approval. `source` is the highest layer that changes the value. A repo `[deny]` needs no approval and reports `repo`; managed adds `"managed_by"`.
 - Unknown key: exit code 2, `{"schema":1,"error":"unknown key","key":"..."}` on stdout and a human line on stderr. A config the launch would refuse (user file, local file, an invalid `.cplt.toml` when `sandbox.refuse_invalid_repo_config` is on, or an unresolvable merge): exit 1 with an `error` such as `"cannot load config"`.
 - The contract is add-only: new fields may appear, existing ones keep their meaning. Check `schema` first.
 
@@ -1746,11 +1746,13 @@ re-approve it.
     {
       "key": "allow_localhost_any",
       "detail": "true",
+      "targets": [],
       "effect": "reaches any local listener; on Linux also drops kernel TCP filtering for remote hosts. Ignored under proxy.forced",
       "approved": false
     }
   ],
-  "command": "cplt trust accept"
+  "command": "cplt trust accept",
+  "recorded": null
 }
 ```
 
@@ -1761,9 +1763,13 @@ re-approve it.
 | `content_hash` | Hash of the committed `[propose]` section. The trust entry also stores one hash per approved key, and a key stays approved only while its own value is unchanged. `null` when there is no committed `.cplt.toml` to approve: no file, an invalid one, or one that exists only in the working tree (the launch ignores its proposals). |
 | `drifted` | `true` when `.cplt.toml` is committed and the working-tree copy differs from `HEAD:.cplt.toml`, as `git diff HEAD` sees it (a line-ending filter alone is not a difference). The verdict describes the committed copy, so it does not cover the bytes on disk, and the launch warns that local edits are not in effect. `false` otherwise: the working tree matches HEAD, there is no working-tree copy, or there is no committed copy to differ from (no file, or one that is untracked or staged but not committed, which `state` reports as `uncommitted`). |
 | `message` | One line, worded as the launch warning. |
-| `proposed` | Every key that needs approval: its value (`detail`), what approving it costs (`effect`), and whether the launch grants it (`approved`). |
+| `proposed` | Every key that needs approval: its value (`detail`), what approving it costs (`effect`), and whether the launch grants it (`approved`). `targets` pairs each path's written `spelling` with the resolved `target` from the snapshot checked for approval. Keys without proposal paths have an empty `targets` array. |
 | `command` | What to run to approve, or `null` when there is nothing to approve or `cplt trust accept` would refuse. |
-| `recorded` | Only when `.cplt.toml` is missing, uncommitted or does not load: what the trust store still holds for the repository. `keys` (approved, not applied without the file), `deny` (`paths`, `env`), `deny_enforced` (`true` when the launch still applies that `[deny]`), `linked` (`identity`, `path`) and `next`, one line saying what to run. `{"error": ...}` when the record cannot be read, `null` when there is none. `cplt trust show` prints the same list. |
+| `recorded` | What the trust store holds for this origin: `keys`, `deny`, `deny_enforced` (`true` when the record contains `[deny]` and is bound to this checkout), and `linked` (`identity`, `path`). `deny` contains the original `paths`, `env`, and `targets` pairs resolved now from their recorded spellings. `lapsed_deny` has the same shape and lists entries absent from the current `[deny]`, comparing paths by target. It is `null` when no configuration loads. `next` is present when the configuration cannot load and says what to run. `{"error": ...}` when the record cannot be read, `null` when there is none. |
+
+When a target is not valid UTF-8, the pair also includes `target_bytes`: the
+exact Unix path bytes in standard Base64. Use those bytes for identity checks;
+`target` is display text in that case.
 
 Print `effect` as given rather than writing your own cost text. The command
 exits 0 whenever it prints the object. Only the launch repository has trust

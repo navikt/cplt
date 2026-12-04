@@ -28,7 +28,7 @@ use crate::config::{
     security_confirmation, set_repo_value_in_doc, set_value_in_doc, unset_value_in_doc,
     validate_global_document, write_document_atomically, write_repo_document_atomically,
 };
-use crate::{repo_config, trust};
+use crate::repo_config;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
@@ -71,6 +71,21 @@ struct EffectiveSetting {
     source: &'static str,
 }
 
+#[derive(Debug)]
+enum EffectiveView {
+    Values(HashMap<(&'static str, &'static str), EffectiveSetting>),
+    Refused(&'static str),
+}
+
+impl EffectiveView {
+    fn get(&self, key: &(&'static str, &'static str)) -> Option<&EffectiveSetting> {
+        match self {
+            Self::Values(values) => values.get(key),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
 struct SettingsApp {
     scope: Scope,
     selected: usize,
@@ -89,7 +104,7 @@ struct SettingsApp {
     /// checkout's canonical path, so there is nothing to key it on.
     local_path: Option<PathBuf>,
     project_dir: PathBuf,
-    effective: HashMap<(&'static str, &'static str), EffectiveSetting>,
+    effective: EffectiveView,
     dangerous_confirmation: Option<String>,
 }
 
@@ -675,7 +690,7 @@ fn effective_snapshot(
     local_doc: &toml_edit::DocumentMut,
     local_path: Option<&Path>,
     project_dir: &Path,
-) -> Result<HashMap<(&'static str, &'static str), EffectiveSetting>, String> {
+) -> Result<EffectiveView, String> {
     let config =
         config::Config::parse(&global_doc.to_string()).map_err(|error| error.to_string())?;
     // Through the launch's own loader, not a bare `Config::parse`: that skipped
@@ -715,63 +730,56 @@ fn effective_snapshot(
     );
 
     let mut effective = merge(local.as_ref())?;
-    if let Ok(Some(loaded)) = repo_config::load_repo_config(project_dir) {
-        let approved = approved_repo_keys(project_dir, &loaded);
-        let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
-        // The snapshot the approval was checked against, as the launch does.
-        effective.apply_repo_config_resolved(
-            &loaded.config,
-            &loaded.dir,
-            &approved_refs,
-            &loaded.targets,
-        );
+    let repo = repo_config::load_repo_config(project_dir).ok().flatten();
+    if effective.refuse_invalid_repo_config
+        && repo
+            .as_ref()
+            .is_some_and(|loaded| repo_config::has_unknown_tightening_keys(&loaded.config))
+    {
+        return Ok(EffectiveView::Refused(
+            "Launch refused: .cplt.toml has [deny] keys this cplt does not understand. \
+             sandbox.refuse_invalid_repo_config is on.",
+        ));
     }
+    config::RepoLayer::new(repo.as_ref(), project_dir).apply(&mut effective);
     let _ = effective.reconcile_proxy_forced();
     let effective_values =
         resolved_values(&effective, global_doc, local_doc_for_values, local.as_ref());
 
-    Ok(all_config_keys()
-        .iter()
-        .map(|key| {
-            let id = (key.section, key.key);
-            let value = effective_values
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| key.default_display.to_string());
-            let source = match effective.bool_layer(key.section, key.key) {
-                Some(ConfigLayer::Local) => "local",
-                Some(ConfigLayer::Repo) => "repository",
-                Some(ConfigLayer::Global) => "global",
-                Some(ConfigLayer::Cli) => "cli",
-                // `Baseline` is "no file said otherwise" — preset or hardcoded
-                // default, which the ladder does not distinguish. Fall through.
-                Some(ConfigLayer::Baseline) | None => {
-                    if local_values.get(&id) != Some(&value) {
-                        "repository"
-                    } else if base_values.get(&id) != Some(&value) {
-                        "local"
-                    } else if get_value_from_doc(global_doc, key).is_some() {
-                        "global"
-                    } else if value != key.default_display {
-                        "preset"
-                    } else {
-                        "default"
+    Ok(EffectiveView::Values(
+        all_config_keys()
+            .iter()
+            .map(|key| {
+                let id = (key.section, key.key);
+                let value = effective_values
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| key.default_display.to_string());
+                let source = match effective.bool_layer(key.section, key.key) {
+                    Some(ConfigLayer::Local) => "local",
+                    Some(ConfigLayer::Repo) => "repository",
+                    Some(ConfigLayer::Global) => "global",
+                    Some(ConfigLayer::Cli) => "cli",
+                    // `Baseline` is "no file said otherwise" — preset or hardcoded
+                    // default, which the ladder does not distinguish. Fall through.
+                    Some(ConfigLayer::Baseline) | None => {
+                        if local_values.get(&id) != Some(&value) {
+                            "repository"
+                        } else if base_values.get(&id) != Some(&value) {
+                            "local"
+                        } else if get_value_from_doc(global_doc, key).is_some() {
+                            "global"
+                        } else if value != key.default_display {
+                            "preset"
+                        } else {
+                            "default"
+                        }
                     }
-                }
-            };
-            (id, EffectiveSetting { value, source })
-        })
-        .collect())
-}
-
-fn approved_repo_keys(project_dir: &Path, loaded: &repo_config::LoadedRepoConfig) -> Vec<String> {
-    let Some(entry) = trust::load_trust(project_dir) else {
-        return Vec::new();
-    };
-    if !trust::approved_path_matches(&entry, project_dir) {
-        return Vec::new();
-    }
-    trust::approved_for_targets(&entry, &loaded.config.propose, &loaded.targets)
+                };
+                (id, EffectiveSetting { value, source })
+            })
+            .collect(),
+    ))
 }
 
 fn resolved_values(
@@ -1190,6 +1198,18 @@ fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
         ),
         layout[0],
     );
+    frame.render_widget(footer, layout[2]);
+    if app.scope == Scope::Effective
+        && let EffectiveView::Refused(message) = app.effective
+    {
+        frame.render_widget(
+            Paragraph::new(message)
+                .block(Block::default().borders(Borders::ALL).title(" Settings "))
+                .wrap(Wrap { trim: true }),
+            layout[1],
+        );
+        return;
+    }
     let keys = app.visible_keys();
     let global_preview = app.preview_doc(Scope::Global);
     let local_preview = app.preview_doc(Scope::Local);
@@ -1265,7 +1285,6 @@ fn render(frame: &mut ratatui::Frame, app: &mut SettingsApp) {
     state.select(Some(app.selected.min(keys.len().saturating_sub(1))));
     frame.render_stateful_widget(table, layout[1], &mut state);
 
-    frame.render_widget(footer, layout[2]);
     if app.editing_value {
         let area = centered_rect(70, 20, frame.area());
         frame.render_widget(Clear, area);
@@ -1358,7 +1377,7 @@ mod tests {
             repo_doc: toml_edit::DocumentMut::new(),
             repo_path: PathBuf::from(".cplt.toml"),
             project_dir: PathBuf::from("."),
-            effective: HashMap::new(),
+            effective: EffectiveView::Values(HashMap::new()),
             dangerous_confirmation: None,
         }
     }
@@ -1426,7 +1445,7 @@ mod tests {
             repo_doc: toml_edit::DocumentMut::new(),
             repo_path: PathBuf::from(".cplt.toml"),
             project_dir: PathBuf::from("."),
-            effective: HashMap::new(),
+            effective: EffectiveView::Values(HashMap::new()),
             dangerous_confirmation: None,
         };
         assert_eq!(app.dangerous_changes().len(), 1);
@@ -1446,6 +1465,72 @@ mod tests {
         app.toggle_selected();
 
         assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn effective_view_reports_refusal_before_showing_approved_proposals() {
+        use crate::repo_config::fixture_git as git_in;
+        use crate::trust;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().canonicalize().unwrap();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(scratch.path().join("home"))),
+                ("CPLT_CONFIG", Some(scratch.path().join("config.toml"))),
+                ("XDG_CONFIG_HOME", None),
+                ("XDG_DATA_HOME", None),
+                ("XDG_CACHE_HOME", None),
+                ("XDG_STATE_HOME", None),
+            ],
+            || {
+                git_in(&dir, &["init", "-q"]);
+                let commit = |body: &str| {
+                    std::fs::write(dir.join(".cplt.toml"), body).unwrap();
+                    git_in(&dir, &["add", ".cplt.toml"]);
+                    git_in(&dir, &["commit", "-qm", "policy"]);
+                };
+                let propose = "[propose]\nallow_localhost_any = true\n";
+                commit(propose);
+                let loaded = repo_config::load_repo_config(&dir).unwrap().unwrap();
+                let mut entry = trust::TrustEntry {
+                    repo: trust::approved_identity(&dir, ""),
+                    ..Default::default()
+                };
+                trust::pin_keys(
+                    &mut entry.accepted,
+                    vec!["allow_localhost_any".into()],
+                    &loaded.config.propose,
+                    &loaded.targets,
+                );
+                trust::save_trust(&dir, &entry).unwrap();
+                let mut app = test_app("[sandbox]\nrefuse_invalid_repo_config = true\n");
+                app.scope = Scope::Effective;
+                let snapshot =
+                    || effective_snapshot(&app.global_doc, &app.local_doc, None, &dir).unwrap();
+                let before = snapshot();
+                let setting = before.get(&("sandbox", "allow_localhost_any")).unwrap();
+                assert_eq!(setting.value, "true");
+                assert_eq!(setting.source, "repository");
+
+                commit(&format!("{propose}[deny]\nfuture_key = ['secret']\n"));
+                app.effective = snapshot();
+                let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+                terminal.draw(|frame| render(frame, &mut app)).unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect();
+                assert!(
+                    rendered.contains("Launch refused: .cplt.toml has [deny] keys"),
+                    "{rendered}"
+                );
+            },
+        );
     }
 
     #[test]

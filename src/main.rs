@@ -12951,20 +12951,9 @@ fn run_config_get_json(key: &str) -> ExitCode {
         Some(Ok(l)) => l,
         _ => None,
     };
-    let approved: Vec<String> =
-        repo.as_ref()
-            .zip(project_dir.as_deref())
-            .map_or_else(Vec::new, |(l, dir)| {
-                let entry = trust::load_trust(dir);
-                let verdict = trust::verdict(entry.as_ref(), dir, l);
-                trust::granted_keys_targets(entry.as_ref(), verdict, &l.config.propose, &l.targets)
-            });
-    let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
-    let layer = repo.as_ref().map(|l| config::RepoLayer {
-        config: &l.config,
-        dir: &l.dir,
-        approved: &approved_refs,
-    });
+    let layer = project_dir
+        .as_deref()
+        .map(|dir| config::RepoLayer::new(repo.as_ref(), dir));
     match config::key_json(
         key_info,
         loaded.as_ref(),
@@ -14619,15 +14608,78 @@ struct RecordedTrust {
     bound_here: bool,
 }
 
+impl RecordedTrust {
+    fn from_entry(t: &trust::TrustEntry, project_dir: &Path) -> Self {
+        Self {
+            bound_here: trust::approved_path_matches(t, project_dir),
+            keys: t.accepted.keys.clone(),
+            deny: t.accepted.deny.clone().unwrap_or_default(),
+            linked: t.accepted.linked.clone(),
+        }
+    }
+
+    fn json(
+        &self,
+        project_dir: &Path,
+        current_deny: Option<(&repo_config::DenySection, &Path)>,
+    ) -> serde_json::Value {
+        let recorded = trust::DenyTargets::take(
+            &self.deny.paths,
+            &self.deny.env,
+            &repo_config::config_anchor(project_dir),
+        );
+        let lapsed = current_deny.map(|(deny, dir)| {
+            let current: Vec<_> = deny
+                .paths
+                .iter()
+                .map(|p| config::resolve_repo_path(p, dir))
+                .collect();
+            deny_targets_json(&recorded.missing(&current, &deny.env))
+        });
+        serde_json::json!({
+            "keys": self.keys,
+            "deny": deny_targets_json(&recorded),
+            "deny_enforced": self.bound_here && !self.deny.is_empty(),
+            "lapsed_deny": lapsed,
+            "linked": self.linked.iter().map(|l| serde_json::json!({
+                "identity": l.identity, "path": l.path,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn deny_targets_json(deny: &trust::DenyTargets) -> serde_json::Value {
+    serde_json::json!({
+        "paths": deny.paths.iter().map(|(spelling, _)| spelling).collect::<Vec<_>>(),
+        "env": deny.env,
+        "targets": path_targets_json(deny.paths.iter().map(|(spelling, target)| (spelling.as_str(), target.as_path()))),
+    })
+}
+
+fn path_targets_json<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Path)>,
+) -> Vec<serde_json::Value> {
+    entries
+        .map(|(spelling, target)| {
+            let mut value = serde_json::json!({
+                "spelling": spelling, "target": target.to_string_lossy(),
+            });
+            if target.to_str().is_none() {
+                use base64::Engine as _;
+                use std::os::unix::ffi::OsStrExt;
+                value["target_bytes"] = serde_json::json!(
+                    base64::engine::general_purpose::STANDARD.encode(target.as_os_str().as_bytes())
+                );
+            }
+            value
+        })
+        .collect()
+}
+
 fn recorded_trust(project_dir: &Path) -> Result<Option<RecordedTrust>, String> {
-    Ok(
-        trust::load_trust_checked(project_dir)?.map(|t| RecordedTrust {
-            bound_here: trust::approved_path_matches(&t, project_dir),
-            keys: t.accepted.keys,
-            deny: t.accepted.deny.unwrap_or_default(),
-            linked: t.accepted.linked,
-        }),
-    )
+    Ok(trust::load_trust_checked(project_dir)?
+        .as_ref()
+        .map(|t| RecordedTrust::from_entry(t, project_dir)))
 }
 
 /// The one line for a repository whose `.cplt.toml` cannot be used while the
@@ -14708,15 +14760,11 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
     );
     let bare = |state: &str, message: String| {
         let recorded = match recorded_trust(project_dir) {
-            Ok(Some(r)) => serde_json::json!({
-                "keys": r.keys,
-                "deny": { "paths": r.deny.paths, "env": r.deny.env },
-                "deny_enforced": r.bound_here && !r.deny.is_empty(),
-                "linked": r.linked.iter().map(|l| serde_json::json!({
-                    "identity": l.identity, "path": l.path,
-                })).collect::<Vec<_>>(),
-                "next": stranded_next_step(project_dir, &message),
-            }),
+            Ok(Some(r)) => {
+                let mut value = r.json(project_dir, None);
+                value["next"] = serde_json::json!(stranded_next_step(project_dir, &message));
+                value
+            }
             Ok(None) => serde_json::Value::Null,
             Err(e) => serde_json::json!({ "error": e }),
         };
@@ -14745,7 +14793,12 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         }
         Err(e) => return bare("invalid", format!("Failed to load .cplt.toml: {e}")),
     };
-    trust_show_json_loaded(project_dir, &loaded, drifted)
+    trust_show_json_loaded(
+        project_dir,
+        &loaded,
+        drifted,
+        trust::load_trust_checked(project_dir),
+    )
 }
 
 /// The tail of [`trust_show_json`], split out so a test can hand it a
@@ -14754,9 +14807,21 @@ fn trust_show_json_loaded(
     project_dir: &std::path::Path,
     loaded: &repo_config::LoadedRepoConfig,
     drifted: bool,
+    entry: Result<Option<trust::TrustEntry>, String>,
 ) -> serde_json::Value {
-    let entry = trust::load_trust(project_dir);
-    let st = trust_state(project_dir, loaded, entry.as_ref());
+    let st = trust_state(
+        project_dir,
+        loaded,
+        entry.as_ref().ok().and_then(Option::as_ref),
+    );
+    let recorded = match entry {
+        Ok(Some(t)) => {
+            let current = (&loaded.config.deny, loaded.dir.as_path());
+            RecordedTrust::from_entry(&t, project_dir).json(project_dir, Some(current))
+        }
+        Ok(None) => serde_json::Value::Null,
+        Err(e) => serde_json::json!({ "error": e }),
+    };
     let propose = &loaded.config.propose;
     let proposed: Vec<serde_json::Value> = st
         .proposed
@@ -14767,6 +14832,7 @@ fn trust_show_json_loaded(
                 // A boolean key is proposed only as `true`.
                 "detail": repo_config::propose_key_detail(propose, key, None)
                     .unwrap_or_else(|| "true".to_string()),
+                "targets": path_targets_json(loaded.targets.entries(key)),
                 "effect": repo_config::propose_key_cost(key),
                 "approved": approved,
             })
@@ -14787,6 +14853,7 @@ fn trust_show_json_loaded(
         "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
+        "recorded": recorded,
         "command": st.command,
     })
 }
@@ -15663,62 +15730,22 @@ fn trust_accept_nothing_proposed(
 /// absence is not silent; an unreadable approval is reported, not treated as
 /// absent.
 fn apply_recorded_deny(resolved: &mut config::Resolved, project_dir: &Path) {
-    let entry = match trust::load_trust_checked(project_dir) {
-        Ok(Some(t)) => t,
-        Ok(None) => return,
-        Err(e) => {
-            ui::warn(&format!(
-                "The approval for this repository cannot be read ({e}), so any [deny] entries it \
-                 recorded are not applied. Fix or remove the file, then run `cplt trust accept`."
-            ));
-            return;
-        }
-    };
-    // Recorded entries anchor at the repository root, whatever loaded now.
-    let root = repo_config::config_anchor(project_dir);
-    // Compared against what the policy actually holds, not a second read of
-    // the current file: each recorded path resolves once, and that target is
-    // what is checked and, if missing, applied.
-    let Some(recorded) = &entry.accepted.deny else {
+    let Some(recorded) = trust::RecordedDeny::load(project_dir) else {
         return;
     };
-    let missing: Vec<(&String, PathBuf)> = recorded
-        .paths
-        .iter()
-        .map(|p| (p, config::resolve_repo_path(p, &root)))
-        .filter(|(_, t)| !resolved.deny_paths.contains(t))
-        .collect();
-    let lapsed = trust::ApprovedDeny {
-        paths: missing.iter().map(|(p, _)| (*p).clone()).collect(),
-        env: recorded
-            .env
-            .iter()
-            .filter(|v| !resolved.deny_env.contains(v))
-            .cloned()
-            .collect(),
-    };
-    if lapsed.is_empty() {
+    let lapsed = recorded.apply(resolved);
+    if lapsed.is_empty() || resolved.quiet {
         return;
     }
-    if !trust::approved_path_matches(&entry, project_dir) {
-        if !resolved.quiet {
-            ui::warn(&format!(
-                "An approval for this origin, granted at {}, recorded [deny] entries this \
-                 checkout does not have, and they do not apply here: {}.",
-                cplt::audit::escape_path(&entry.repo.path),
-                deny_names(&lapsed).join(", ")
-            ));
-        }
-        return;
-    }
-    for (_, target) in missing {
-        resolved.deny_paths.push(target);
-    }
-    resolved.deny_env.extend(lapsed.env.iter().cloned());
-    resolved.deny_env.sort_unstable();
-    resolved.deny_env.dedup();
-    if !resolved.quiet {
+    if recorded.bound_here {
         ui::warn(&deny_removed_notice(&lapsed, true));
+    } else {
+        ui::warn(&format!(
+            "An approval for this origin, granted at {}, recorded [deny] entries this \
+             checkout does not have, and they do not apply here: {}.",
+            cplt::audit::escape_path(&recorded.approval_path),
+            deny_names(&lapsed).join(", ")
+        ));
     }
 }
 
@@ -22283,11 +22310,136 @@ mod tests {
     #[test]
     fn trust_show_json_withholds_the_hash_for_a_moved_snapshot() {
         with_moved_target(|dir, stale| {
-            let v = trust_show_json_loaded(dir, stale, false);
+            let v = trust_show_json_loaded(dir, stale, false, Ok(None));
             assert_eq!(v["content_hash"], serde_json::Value::Null, "{v}");
             let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
-            let v = trust_show_json_loaded(dir, &fresh, false);
+            let v = trust_show_json_loaded(dir, &fresh, false, Ok(None));
             assert!(v["content_hash"].is_string(), "{v}");
+        });
+    }
+
+    #[test]
+    fn config_get_uses_snapshot_targets() {
+        with_moved_target(|dir, stale| {
+            let key = config::lookup_key("allow.read").unwrap();
+            let read = || {
+                let layer = config::RepoLayer::new(Some(stale), dir);
+                config::key_json(key, None, None, Some(&layer), None)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = read();
+            assert!(
+                !before["value"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(dir.join("a")))
+            );
+            let point = |to| {
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink(to, dir.join("link")).unwrap();
+            };
+            point("a");
+            assert!(!failed(trust_accept(
+                dir,
+                stale,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            point("b");
+            let after = read();
+            assert_eq!(after["source"], "repo");
+            assert!(
+                after["value"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(dir.join("a"))),
+                "{after}"
+            );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_has_resolved_targets() {
+        with_moved_target(|dir, stale| {
+            let value = trust_show_json_loaded(dir, stale, false, Ok(None));
+            let read = &value["proposed"][0];
+            assert_eq!(read["key"], "allow.read");
+            assert_eq!(read["approved"], false);
+            assert_eq!(
+                read["targets"],
+                serde_json::json!([{"spelling": "link", "target": dir.join("a")} ])
+            );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_uses_one_approval_snapshot() {
+        with_moved_target(|dir, _| {
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let snapshot = trust::load_trust_checked(dir);
+            trust::revoke_trust(dir).unwrap();
+
+            let report = trust_show_json_loaded(dir, &loaded, false, snapshot);
+            assert_eq!(report["proposed"][0]["approved"], true);
+            assert_eq!(
+                report["recorded"]["keys"],
+                serde_json::json!(["allow.read"])
+            );
+
+            let report = trust_show_json_loaded(dir, &loaded, false, Err("unreadable".into()));
+            assert_eq!(report["proposed"][0]["approved"], false);
+            assert_eq!(report["recorded"]["error"], "unreadable");
+        });
+    }
+
+    #[test]
+    fn trust_show_json_preserves_non_utf8_target_bytes() {
+        use base64::Engine as _;
+        use std::os::unix::ffi::OsStrExt;
+
+        with_moved_target(|dir, _| {
+            let proposed = dir.join(std::ffi::OsStr::from_bytes(b"path\xff"));
+            let denied = dir.join(std::ffi::OsStr::from_bytes(b"path\xfe"));
+            // A dangling link also carries the bytes on volumes that reject
+            // creating a directory with a non-UTF-8 name.
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&proposed, dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&denied, dir.join("old-deny")).unwrap();
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let mut entry = trust::load_trust(dir).unwrap();
+            entry.accepted.deny = Some(trust::ApprovedDeny {
+                paths: vec!["old-deny".into()],
+                env: vec![],
+            });
+            trust::save_trust(dir, &entry).unwrap();
+
+            let report = trust_show_json(dir);
+            let proposal = &report["proposed"][0]["targets"][0];
+            let recorded = &report["recorded"]["deny"]["targets"][0];
+            assert_eq!(proposal["target"], recorded["target"]);
+            assert_eq!(recorded, &report["recorded"]["lapsed_deny"]["targets"][0]);
+            for (shown, path) in [(proposal, proposed), (recorded, denied)] {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(shown["target_bytes"].as_str().expect("raw target bytes"))
+                    .unwrap();
+                assert_eq!(bytes, path.as_os_str().as_bytes());
+            }
         });
     }
 
