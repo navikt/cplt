@@ -15,6 +15,7 @@ mod common;
 #[cfg(target_os = "macos")]
 mod macos_tests {
     use crate::common::{self, cplt_cmd, git_cmd};
+    use crate::require_sandbox;
 
     use std::ffi::OsString;
     use std::fs::{self, File};
@@ -34,44 +35,6 @@ mod macos_tests {
     use tungstenite::protocol::{Message, WebSocket, WebSocketConfig};
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    /// Check if sandbox-exec can apply a trivial profile.
-    /// Returns false when running inside an existing sandbox (nested sandbox-exec is denied).
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip. Mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`: a `sandbox-exec`
-    /// regression on the macOS runner turns the job red instead of leaving CI
-    /// green while nothing is enforced. Default (unset) behaviour is unchanged for
-    /// local dev / nested-sandbox runs.
-    fn require_sandbox_enforced() -> bool {
-        std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    /// Skip guard — call at the top of tests that invoke sandbox-exec.
-    ///
-    /// Under `CPLT_TEST_REQUIRE_SANDBOX=1` the skip branch panics instead, so a
-    /// missing/broken `sandbox-exec` on the CI runner turns the job red.
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
-                return;
-            }
-        };
-    }
 
     /// Path to the built binary.
     fn home_dir() -> PathBuf {
@@ -8732,9 +8695,7 @@ except Exception as e:
     /// wrapper names itself instead of failing silently.
     #[test]
     fn cplt_in_temp_dir_warns_and_wrapper_explains() {
-        if !sandbox_exec_available() {
-            return;
-        }
+        require_sandbox!();
         let bin_dir = tempfile::tempdir().unwrap();
         let bin = bin_dir.path().join("cplt");
         fs::copy(common::binary_path(), &bin).unwrap();

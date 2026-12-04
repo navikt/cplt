@@ -20,6 +20,7 @@ mod common;
 
 #[cfg(target_os = "macos")]
 mod e2e_tests {
+    use crate::require_sandbox;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -69,19 +70,6 @@ mod e2e_tests {
                 eprintln!(
                     "SKIPPED (copilot): copilot CLI not found in PATH — test genuinely requires the real Copilot binary"
                 );
-                return;
-            }
-        };
-    }
-
-    /// Skip guard — call at the top of tests that invoke sandbox-exec.
-    ///
-    /// Skips when already inside a sandbox (nested sandbox-exec is denied by
-    /// macOS). Under `CPLT_TEST_REQUIRE_SANDBOX=1` [`sandbox_usable`] panics
-    /// instead, so a broken `sandbox-exec` on the CI runner turns the job red.
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_usable() {
                 return;
             }
         };

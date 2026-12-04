@@ -3828,39 +3828,10 @@ fn real_push_refused_when_push_url_has_surrounding_whitespace() {
 #[cfg(target_os = "macos")]
 mod sandbox_integration {
     use crate::common::{binary_path, git_cmd};
+    use crate::require_sandbox;
 
     use super::*;
     use std::fs;
-
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip (mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`). Default (unset)
-    /// behaviour is unchanged for local dev / nested-sandbox runs.
-    fn require_sandbox_enforced() -> bool {
-        std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available");
-                return;
-            }
-        };
-    }
 
     /// Create a temp dir inside the cplt repo (not /tmp): the sandbox denies
     /// process-exec under /private/tmp and /private/var/folders, so the fake

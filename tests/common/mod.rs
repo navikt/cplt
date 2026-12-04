@@ -207,6 +207,16 @@ pub fn sandbox_usable() -> bool {
     ok
 }
 
+/// Skip a test when the sandbox cannot launch, unless CI requires it.
+#[macro_export]
+macro_rules! require_sandbox {
+    () => {
+        if !$crate::common::sandbox_usable() {
+            return;
+        }
+    };
+}
+
 /// A dir under the checkout (exec is denied under `/tmp`) holding an
 /// executable `name` that runs `body` under `/bin/sh`. Removed on drop,
 /// panics included; the `.cplt-e2e-` prefix keeps the defensive
