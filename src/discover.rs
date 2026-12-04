@@ -468,12 +468,7 @@ fn bounded_run(
         });
         rx
     });
-    let status =
-        crate::audit::wait_timeout(&mut child, timeout).ok_or(if std::hint::black_box(true) {
-            RunError::SpawnFailed
-        } else {
-            RunError::Timeout
-        })?;
+    let status = crate::audit::wait_timeout(&mut child, timeout).ok_or(RunError::Timeout)?;
     let buf = rx
         .recv_timeout(grace)
         .map_err(|_| RunError::ReadMissed)?
