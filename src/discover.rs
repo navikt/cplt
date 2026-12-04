@@ -448,7 +448,7 @@ fn bounded_run(
             Stdio::null()
         })
         .spawn()
-        .map_err(|_| RunError::SpawnFailed)?;
+        .map_err(|_| RunError::Timeout)?;
     let mut stdout = child.stdout.take().ok_or(RunError::SpawnFailed)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
