@@ -764,6 +764,7 @@ mod e2e_tests {
     fn e2e_launcher_procargs_hold_no_exported_value() {
         require_sandbox!();
         let home = crate::common::make_config_home("clean-env");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         // Needle and marker are assembled in the script: the parent's argv
         // carries the script text, so a literal would always match.
@@ -777,7 +778,7 @@ raw = b.raw[: n.value]
 print("parent-is-cplt" if b"--__cplt-" + b"env-fd" in raw else "parent-unknown")
 print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 '"#;
-        let out = crate::common::cplt_local(&home, repo.path())
+        let out = crate::common::cplt_local(home, repo.path())
             .args([
                 "--yes",
                 "--no-validate",
@@ -808,9 +809,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_no_process_started_by_a_launch_carries_an_exported_value() {
         require_sandbox!();
         let home = crate::common::make_config_home("clean-env-scan");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         for _ in 0..3 {
-            let mut child = crate::common::cplt_local(&home, repo.path())
+            let mut child = crate::common::cplt_local(home, repo.path())
                 .args([
                     "--yes",
                     "--no-validate",
@@ -914,8 +916,9 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_launcher_procargs_read_by_the_harness_hold_no_exported_value() {
         require_sandbox!();
         let home = crate::common::make_config_home("clean-env-ps");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
-        let mut child = crate::common::cplt_local(&home, repo.path())
+        let mut child = crate::common::cplt_local(home, repo.path())
             .args([
                 "--yes",
                 "--no-validate",
@@ -957,9 +960,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         const HINT: &str = "git push to https://github.com will fail";
         const FIX: &str = "cplt config set gh_guard.enabled true";
         let home = crate::common::make_config_home("push-hint");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let run = |args: &[&str]| {
-            let (out, err, _) = crate::common::launch(&home, repo.path(), args);
+            let (out, err, _) = crate::common::launch(home, repo.path(), args);
             format!("{out}{err}")
         };
         let session = ["--agent", "shell", "--yes", "--", "-c", "true"];
@@ -1054,11 +1058,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_push_hint_credential_helper_repeats_the_fix() {
         const LINE: &str = "cplt: git can't authenticate to https://github.com inside the sandbox";
         let home = crate::common::make_config_home("push-hint-helper");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let fill = "printf 'protocol=https\\nhost=github.com\\npath=navikt/probe.git\\n\\n' \
                     | git credential fill; git config --get-regexp '^credential' || true";
         let run = |args: &[&str]| {
-            let (out, err, _) = crate::common::launch(&home, repo.path(), args);
+            let (out, err, _) = crate::common::launch(home, repo.path(), args);
             (out, err)
         };
         let (out, err) = run(&[
@@ -1100,9 +1105,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     #[test]
     fn e2e_doctor_counts_exported_token_and_marks_write_ops() {
         let home = crate::common::make_config_home("doctor-token");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let doctor = |args: &[&str]| {
-            let mut cmd = crate::common::cplt_local(&home, repo.path());
+            let mut cmd = crate::common::cplt_local(home, repo.path());
             let o = cmd
                 .env("GH_TOKEN", "ghp_probe")
                 .args(args)
@@ -1132,9 +1138,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_push_hint_counts_gh_helper_when_token_is_passed() {
         const HINT: &str = "git push to https://github.com will fail";
         let home = crate::common::make_config_home("push-hint-token");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let _ = crate::common::launch(
-            &home,
+            home,
             repo.path(),
             &["config", "set", "gh_guard.enabled", "false", "--force"],
         );
@@ -1143,7 +1150,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             &["config", "credential.helper", "!gh auth git-credential"]
         ));
         let run = |pass: bool, deny: bool| {
-            let mut cmd = crate::common::cplt_local(&home, repo.path());
+            let mut cmd = crate::common::cplt_local(home, repo.path());
             cmd.env("GH_TOKEN", "ghp_probe")
                 .args(["--agent", "shell", "--yes"]);
             if pass {
@@ -3897,8 +3904,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// per-file re-allow; unset, none does; a `--deny-path` drops its file.
     #[test]
     fn e2e_print_profile_build_credentials_key() {
-        let home = std::fs::canonicalize(make_config_home("buildcreds-home")).unwrap();
-        let cfg = make_config_home("buildcreds-cfg");
+        let home_dir = make_config_home("buildcreds-home");
+        let home = std::fs::canonicalize(home_dir.path()).unwrap();
+        let cfg_dir = make_config_home("buildcreds-cfg");
+        let cfg = cfg_dir.path().to_path_buf();
         for rel in [".npmrc", ".gradle/gradle.properties", ".m2/settings.xml"] {
             let path = home.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3936,8 +3945,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         let unset = profile(None, &[]);
         let enabled = profile(Some(&on), &[]);
         let denied = profile(Some(&on), &["--deny-path", &npmrc]);
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&cfg);
 
         for rel in [".npmrc", ".gradle/gradle.properties", ".m2/settings.xml"] {
             assert!(!unset.contains(&reallow(rel)), "unset re-allows {rel}");
@@ -4325,7 +4332,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 
     #[test]
     fn e2e_config_set_creates_file_and_sets_value() {
-        let fake_home = make_config_home("set-create");
+        let fake_home_dir = make_config_home("set-create");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let config_path = fake_home.join(".config/cplt/config.toml");
         assert!(!config_path.exists());
 
@@ -4348,13 +4356,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             content.contains("quiet = true"),
             "file should contain the key: {content}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_get_returns_default() {
-        let fake_home = make_config_home("get-default");
+        let fake_home_dir = make_config_home("get-default");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "get", "sandbox.quiet"])
@@ -4371,13 +4378,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains("default"),
             "should indicate default value: {stderr}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_then_get_roundtrip() {
-        let fake_home = make_config_home("set-get");
+        let fake_home_dir = make_config_home("set-get");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Set a value
         let set_out = cplt_cmd()
@@ -4402,8 +4408,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         assert!(get_out.status.success());
         let stdout = String::from_utf8_lossy(&get_out.stdout);
         assert_eq!(stdout.trim(), "9090");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A quoted `~/` (so the shell leaves it alone) names the home directory,
@@ -4411,7 +4415,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// literal `./~/` is still project-relative and still refused.
     #[test]
     fn e2e_config_set_proxy_list_expands_quoted_tilde() {
-        let fake_home = make_config_home("set-list-tilde");
+        let fake_home_dir = make_config_home("set-list-tilde");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let set = |val: &str| {
             cplt_cmd()
                 .args(["config", "set", "proxy.allowed_domains", val])
@@ -4439,13 +4444,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_unset_reverts_to_default() {
-        let fake_home = make_config_home("set-unset");
+        let fake_home_dir = make_config_home("set-unset");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Set a value
         cplt_cmd()
@@ -4477,13 +4481,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             .expect("should run");
         let stdout = String::from_utf8_lossy(&get_out.stdout);
         assert_eq!(stdout.trim(), "false", "should revert to default");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_dangerous_requires_force() {
-        let fake_home = make_config_home("set-dangerous");
+        let fake_home_dir = make_config_home("set-dangerous");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Without --force should fail
         let output = cplt_cmd()
@@ -4511,13 +4514,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "should succeed with --force: {}",
             String::from_utf8_lossy(&output2.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_dangerous_false_no_force_needed() {
-        let fake_home = make_config_home("set-dangerous-false");
+        let fake_home_dir = make_config_home("set-dangerous-false");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "set", "sandbox.inherit_env", "false"])
@@ -4530,8 +4532,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "false should not require --force: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
@@ -4540,7 +4540,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         // are dangerous VALUES (they enable guarded toggles), so setting them
         // must trip the same --force safeguard as a dangerous bool.
         for preset in ["permissive", "full-trust"] {
-            let fake_home = make_config_home(&format!("set-preset-{preset}"));
+            let fake_home_dir = make_config_home(&format!("set-preset-{preset}"));
+            let fake_home = fake_home_dir.path().to_path_buf();
 
             // Without --force should fail and name what it enables.
             let output = cplt_cmd()
@@ -4571,8 +4572,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 "preset={preset} should succeed with --force: {}",
                 String::from_utf8_lossy(&output2.stderr)
             );
-
-            let _ = std::fs::remove_dir_all(&fake_home);
         }
     }
 
@@ -4580,7 +4579,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_config_set_safe_preset_no_force_needed() {
         // strict/standard are no-op-or-safer baselines — no --force required.
         for preset in ["strict", "standard"] {
-            let fake_home = make_config_home(&format!("set-safe-preset-{preset}"));
+            let fake_home_dir = make_config_home(&format!("set-safe-preset-{preset}"));
+            let fake_home = fake_home_dir.path().to_path_buf();
 
             let output = cplt_cmd()
                 .args(["config", "set", "sandbox.preset", preset])
@@ -4593,14 +4593,13 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 "preset={preset} should not require --force: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-
-            let _ = std::fs::remove_dir_all(&fake_home);
         }
     }
 
     #[test]
     fn e2e_config_set_invalid_key_fails() {
-        let fake_home = make_config_home("set-badkey");
+        let fake_home_dir = make_config_home("set-badkey");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "set", "sandbox.queit", "true"])
@@ -4611,13 +4610,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("quiet"), "should suggest 'quiet': {stderr}");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_get_invalid_key_fails() {
-        let fake_home = make_config_home("get-badkey");
+        let fake_home_dir = make_config_home("get-badkey");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "get", "nope"])
@@ -4626,13 +4624,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             .output()
             .expect("should run");
         assert!(!output.status.success());
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_preserves_comments() {
-        let fake_home = make_config_home("set-comments");
+        let fake_home_dir = make_config_home("set-comments");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Create a config with comments via init
         cplt_cmd()
@@ -4663,13 +4660,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             after.contains("quiet = true"),
             "new value should be present: {after}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_append_array() {
-        let fake_home = make_config_home("set-append");
+        let fake_home_dir = make_config_home("set-append");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Set initial array
         cplt_cmd()
@@ -4702,8 +4698,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         let stdout = String::from_utf8_lossy(&get_out.stdout);
         assert!(stdout.contains("8080"), "should have 8080: {stdout}");
         assert!(stdout.contains("9090"), "should have 9090: {stdout}");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     // ── config set with several values ───────────────────────────
@@ -4720,7 +4714,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 
     #[test]
     fn e2e_config_set_multi_value_global_and_unset() {
-        let fake_home = make_config_home("set-multi");
+        let fake_home_dir = make_config_home("set-multi");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5432", "55432", "8099"]);
         assert!(
             out.status.success(),
@@ -4744,7 +4739,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !content.contains("8099") && !content.contains("[5432") && !content.contains(" 5432"),
             "removed entries remain: {content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     fn config_unset_global(home: &Path, args: &[&str]) -> std::process::Output {
@@ -4760,7 +4754,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// #936: `config unset` mirrors `config set --unset`.
     #[test]
     fn e2e_config_unset_removes_array_element() {
-        let fake_home = make_config_home("unset-elem");
+        let fake_home_dir = make_config_home("unset-elem");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(
             &fake_home,
             &[
@@ -4787,12 +4782,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !content.contains("pnpm"),
             "removed entry remains: {content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_unset_removes_whole_key() {
-        let fake_home = make_config_home("unset-key");
+        let fake_home_dir = make_config_home("unset-key");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5432", "8099"]);
         assert!(
             out.status.success(),
@@ -4807,12 +4802,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         );
         let content = std::fs::read_to_string(fake_home.join(".config/cplt/config.toml")).unwrap();
         assert!(!content.contains("localhost"), "key remains: {content}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_unset_unknown_key_fails() {
-        let fake_home = make_config_home("unset-unknown");
+        let fake_home_dir = make_config_home("unset-unknown");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_unset_global(&fake_home, &["allow.nonsense"]);
         assert!(!out.status.success());
         // Errors name the form the user typed, not `set --unset`.
@@ -4823,12 +4818,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             err.contains("config unset takes a value only for array keys"),
             "{err}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_unset_duplicate_values_is_silent() {
-        let fake_home = make_config_home("set-unset-dup");
+        let fake_home_dir = make_config_home("set-unset-dup");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5", "8099"]);
         assert!(out.status.success());
         let out = config_set_global(&fake_home, &["allow.localhost", "--unset", "5", "5"]);
@@ -4841,12 +4836,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !content.contains("[5") && !content.contains(" 5,") && !content.contains(" 5]"),
             "5 remains: {content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_multi_value_rejects_scalar_key() {
-        let fake_home = make_config_home("set-multi-scalar");
+        let fake_home_dir = make_config_home("set-multi-scalar");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["sandbox.quiet", "true", "false"]);
         assert!(!out.status.success());
         assert!(
@@ -4855,19 +4850,18 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!fake_home.join(".config/cplt/config.toml").exists());
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// One bad value refuses the whole command: the good ones are not written.
     #[test]
     fn e2e_config_set_multi_value_one_bad_writes_nothing() {
-        let fake_home = make_config_home("set-multi-bad");
+        let fake_home_dir = make_config_home("set-multi-bad");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5432", "notaport"]);
         assert!(!out.status.success(), "a bad port must fail");
         let content =
             std::fs::read_to_string(fake_home.join(".config/cplt/config.toml")).unwrap_or_default();
         assert!(!content.contains("5432"), "partial write: {content}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
@@ -4949,7 +4943,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// and see it in the effective config.
     #[test]
     fn e2e_config_set_multi_value_local() {
-        let fake_home = make_config_home("set-multi-local");
+        let fake_home_dir = make_config_home("set-multi-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let out = cplt_local(&fake_home, repo.path())
             .args([
@@ -4972,12 +4967,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             content.contains("5432") && content.contains("8099"),
             "{content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_local_round_trip() {
-        let fake_home = make_config_home("set-local");
+        let fake_home_dir = make_config_home("set-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         let output = cplt_local(&fake_home, repo.path())
@@ -5010,8 +5005,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "config get should name the layer: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Launch with `--print-profile` from `repo` under `home`, optionally with
@@ -5047,7 +5040,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("unreadable-global");
+        let fake_home_dir = make_config_home("unreadable-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::fs::write(&config, "[sandbox]\nquiet = true\n").unwrap();
@@ -5060,14 +5054,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains(&*config.to_string_lossy()) && stderr.contains("Permission denied"),
             "the error must name the file and the OS error: {stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A symlink loop is not a missing file: `exists()` said "absent" and the
     /// launch ran on defaults without a word (#385).
     #[test]
     fn e2e_config_symlink_loop_stops_the_launch() {
-        let fake_home = make_config_home("loop-global");
+        let fake_home_dir = make_config_home("loop-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::os::unix::fs::symlink(&config, &config).unwrap();
@@ -5080,14 +5074,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 && stderr.contains("Too many levels of symbolic links"),
             "the error must name the file and the OS error: {stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The other side of the rule: a config file that is simply not there is
     /// still the ordinary no-config case.
     #[test]
     fn e2e_missing_config_still_launches_on_defaults() {
-        let fake_home = make_config_home("missing-global");
+        let fake_home_dir = make_config_home("missing-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         // ENOENT, and ENOTDIR: a path through a regular file cannot name a
@@ -5099,7 +5093,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             let (stderr, ok) = print_profile(&fake_home, repo.path(), Some(&missing));
             assert!(ok, "a missing config means defaults: {stderr}");
         }
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The per-repo local layer follows the same rule as the global file.
@@ -5110,7 +5103,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("unreadable-local");
+        let fake_home_dir = make_config_home("unreadable-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         assert!(
             cplt_local(&fake_home, repo.path())
@@ -5131,7 +5125,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains(&*file.to_string_lossy()) && stderr.contains("Permission denied"),
             "the error must name the file and the OS error: {stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Inside a cplt session the sandbox denies the config on purpose, so
@@ -5147,7 +5140,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("unreadable-wrapped");
+        let fake_home_dir = make_config_home("unreadable-wrapped");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::fs::write(&config, "[sandbox]\nquiet = true\n").unwrap();
@@ -5176,7 +5170,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         // Outside a session the same file gets no sandbox hint.
         let (stderr, ok) = print_profile(&fake_home, repo.path(), Some(&config));
         assert!(!ok && !stderr.contains(HINT), "{stderr}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `CPLT_CONFIG=<file>/` is ENOTDIR, but it names a real config: reading
@@ -5184,7 +5177,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// parent is not a directory (`/dev/null/nonexistent`) is absent.
     #[test]
     fn e2e_config_path_with_trailing_slash_stops_the_launch() {
-        let fake_home = make_config_home("slash-global");
+        let fake_home_dir = make_config_home("slash-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::fs::write(&config, "[sandbox]\nquiet = true\n").unwrap();
@@ -5194,7 +5188,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 
         assert!(!ok, "a trailing slash must not hide the config: {stderr}");
         assert!(stderr.contains("Not a directory"), "{stderr}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `config set` on a file it cannot read must fail and leave the file
@@ -5206,7 +5199,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("set-unreadable");
+        let fake_home_dir = make_config_home("set-unreadable");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         let original = "[sandbox]\nquiet = true\nallow_localhost = [8080]\n";
@@ -5222,13 +5216,13 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A local config that loops is not a missing one (#385).
     #[test]
     fn e2e_local_config_symlink_loop_stops_the_launch() {
-        let fake_home = make_config_home("loop-local");
+        let fake_home_dir = make_config_home("loop-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         assert!(
             cplt_local(&fake_home, repo.path())
@@ -5248,14 +5242,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 && stderr.contains("Too many levels of symbolic links"),
             "{stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `config show` must say which file each value came from — a local value
     /// reads `(local)`, a global one does not, and the local file is named.
     #[test]
     fn e2e_config_show_labels_local_and_global() {
-        let fake_home = make_config_home("show-local");
+        let fake_home_dir = make_config_home("show-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         assert!(
@@ -5300,16 +5294,16 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "a global value must not be: {}",
             line("timeout ")
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Outside a repository the file would be keyed on whatever directory the
     /// user happened to stand in. Refuse, and name the alternative.
     #[test]
     fn e2e_config_set_local_outside_a_repository_refuses() {
-        let fake_home = make_config_home("local-no-repo");
-        let outside = make_config_home("local-no-repo-cwd");
+        let fake_home_dir = make_config_home("local-no-repo");
+        let fake_home = fake_home_dir.path().to_path_buf();
+        let outside_dir = make_config_home("local-no-repo-cwd");
+        let outside = outside_dir.path().to_path_buf();
 
         let output = cplt_local(&fake_home, &outside)
             .args(["config", "set", "--local", "sandbox.quiet", "true"])
@@ -5326,16 +5320,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             local_file(&fake_home).is_none(),
             "nothing may be written outside a repository"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// The `--force` gate is the same one the global path has: local config
     /// widens the sandbox, so a dangerous key is no less dangerous here.
     #[test]
     fn e2e_config_set_local_dangerous_key_needs_force() {
-        let fake_home = make_config_home("local-force");
+        let fake_home_dir = make_config_home("local-force");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         let output = cplt_local(&fake_home, repo.path())
@@ -5371,15 +5363,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         );
         let content = std::fs::read_to_string(local_file(&fake_home).unwrap()).unwrap();
         assert!(content.contains("allow_tmp_exec = true"), "{content}");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `sandbox.repo_dirs` is the one key that must never come from the global
     /// file: a machine-wide repository list would attach to every session.
     #[test]
     fn e2e_repo_dirs_needs_local() {
-        let fake_home = make_config_home("repo-dirs-global");
+        let fake_home_dir = make_config_home("repo-dirs-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/unleash");
 
         let output = cplt_local(&fake_home, repo.path())
@@ -5396,8 +5387,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                     .contains("repo_dirs"),
             "a refused set must not write"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A hand-written global `sandbox.repo_dirs` parses (it is the same serde
@@ -5405,7 +5394,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// ignored — a dropped repository list is a silent scope discrepancy.
     #[test]
     fn e2e_repo_dirs_in_global_config_warns_and_is_ignored() {
-        let fake_home = make_config_home("repo-dirs-global-file");
+        let fake_home_dir = make_config_home("repo-dirs-global-file");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/unleash");
         std::fs::create_dir_all(fake_home.join(".config/cplt")).unwrap();
         std::fs::write(
@@ -5427,8 +5417,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains("--local"),
             "the warning must say where it does belong: {stderr}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The acceptance journey for the whole multi-repo line of work: a human
@@ -5438,7 +5426,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     #[test]
     fn e2e_local_repo_dirs_put_a_nested_repo_in_scope_with_no_flag() {
         require_sandbox!();
-        let fake_home = make_config_home("repo-dirs-launch");
+        let fake_home_dir = make_config_home("repo-dirs-launch");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let launch = temp_repo("navikt/unleash");
         let inner = launch.path().join("bifrost");
         std::fs::create_dir(&inner).unwrap();
@@ -5500,8 +5489,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains("launch repository"),
             "the launch repo must be named too: {stderr}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The #306 shape: a write that exits 0 and then fails every launch. The
@@ -5510,7 +5497,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// the refusal belongs where the user can still fix it.
     #[test]
     fn e2e_local_repo_dirs_write_refuses_what_the_launch_would_refuse() {
-        let fake_home = make_config_home("repo-dirs-write-validate");
+        let fake_home_dir = make_config_home("repo-dirs-write-validate");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let launch = temp_repo("navikt/unleash");
 
         let output = cplt_local(&fake_home, launch.path())
@@ -5556,8 +5544,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !output.status.success(),
             "a plain directory must be refused"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A git repository at `parent/<name>`, whose `origin` is
@@ -5595,7 +5581,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// that added the entry were rejected.
     #[test]
     fn e2e_local_repo_dirs_unset_survives_the_directory_being_deleted() {
-        let fake_home = make_config_home("repo-dirs-unset-gone");
+        let fake_home_dir = make_config_home("repo-dirs-unset-gone");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let parent = tempfile::tempdir().expect("tempdir");
         let launch = sibling_repo(parent.path(), "launch");
         let run = |args: &[&str]| {
@@ -5650,8 +5637,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 "--unset {value} must actually remove the entry"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Removing something that is not there is a no-op, and has to read as one.
@@ -5660,7 +5645,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// takes — and when several do, all of them are named and none is removed.
     #[test]
     fn e2e_local_repo_dirs_unset_names_the_entry_it_did_not_remove() {
-        let fake_home = make_config_home("repo-dirs-unset-hint");
+        let fake_home_dir = make_config_home("repo-dirs-unset-hint");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let parent = tempfile::tempdir().expect("tempdir");
         let launch = sibling_repo(parent.path(), "launch");
         // A space in the stored path: the suggested command below has to be
@@ -5760,8 +5746,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 && content.contains(&second.to_string_lossy().into_owned()),
             "an ambiguous removal must remove nothing: {content}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Every value `config show` takes from the local file must say so. The
@@ -5770,7 +5754,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// was not on the screen.
     #[test]
     fn e2e_config_show_marks_repo_dirs_and_dangerous_local_booleans() {
-        let fake_home = make_config_home("show-local-repo-dirs");
+        let fake_home_dir = make_config_home("show-local-repo-dirs");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let launch = temp_repo("navikt/unleash");
         let inner = launch.path().join("bifrost");
         std::fs::create_dir(&inner).unwrap();
@@ -5828,8 +5813,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             docker.contains("DANGEROUS") && docker.contains("(local)"),
             "a dangerous-true value must still say which file set it: {docker}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     // ── config set --repo e2e tests ──────────────────────────────
