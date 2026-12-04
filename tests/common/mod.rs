@@ -162,8 +162,7 @@ pub fn with_scratch_home(cmd: &mut Command) {
     cmd.env_remove("JAVA_HOME").env_remove("DOTNET_ROOT");
 }
 
-/// The checkout, canonicalized: the tree the suites build fixtures in when
-/// the sandbox must execute them (exec is denied under `/tmp`).
+/// The checkout, canonicalized.
 ///
 /// It is also why a test that launches *in* the checkout can see warnings a
 /// fresh project would not: when the checkout is a linked worktree whose
@@ -217,10 +216,8 @@ macro_rules! require_sandbox {
     };
 }
 
-/// A dir under the checkout (exec is denied under `/tmp`) holding an
-/// executable `name` that runs `body` under `/bin/sh`. Removed on drop,
-/// panics included; the `.cplt-e2e-` prefix keeps the defensive
-/// `.gitignore` pattern effective if a run is killed.
+/// An executable `name` that runs `body` under `/bin/sh`, placed in Cargo’s
+/// target directory because execution is denied under `/tmp`.
 ///
 /// # Panics
 /// If the directory or script cannot be created.
@@ -229,7 +226,7 @@ pub fn fake_agent(name: &str, body: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix(".cplt-e2e-fake-copilot-")
-        .tempdir_in(project_dir())
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("create fake agent dir");
     let script = dir.path().join(name);
     std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
@@ -587,27 +584,18 @@ pub fn launch(
     )
 }
 
-/// A directory under `$HOME`, backed by a `tempfile::TempDir` so it
-/// auto-deletes on drop — including when a test panics (Drop runs during
-/// unwind).
-///
-/// Several e2e tests need a list/lock file in a tree the sandboxed session
-/// cannot write, to prove the *parent* can still read it while the sandbox
-/// denies the child. `$TMPDIR`/`tempfile::tempdir()` doesn't prove that: the
-/// sandbox profile makes it wholesale-writable, so the test would pass
-/// vacuously. `$HOME`, deny-by-default with nothing granted, is the tree that
-/// makes the assertion mean something — see call sites for the full argument
+/// A temporary fixture under the suite's scratch home. Tests for denied
+/// writes need a location outside the project and system temp grants
 /// (#426, #499).
 ///
 /// # Panics
-/// If `$HOME` is unset or the directory cannot be created.
+/// If the fixture directory cannot be created.
 #[must_use]
 pub fn home_temp_dir(prefix: &str) -> tempfile::TempDir {
-    let home = std::env::var("HOME").expect("HOME");
     tempfile::Builder::new()
         .prefix(&format!(".cplt-e2e-{prefix}-"))
-        .tempdir_in(&home)
-        .expect("create temp dir under HOME")
+        .tempdir_in(scratch_home())
+        .expect("create fixture under scratch HOME")
 }
 
 /// A work tree with one commit and an `origin` pointing at a bare repository
@@ -617,9 +605,8 @@ pub fn home_temp_dir(prefix: &str) -> tempfile::TempDir {
 /// leaves a ref behind, so "the guard refused it" can be told apart from "the
 /// push failed on the way to the guard".
 ///
-/// Built inside `dir_in` rather than `/tmp` when the caller passes the
-/// checkout: the macOS sandbox denies process-exec under `/private/tmp`, so a
-/// git that must run inside the sandbox cannot live there.
+/// Callers that need to execute from the fixture in the sandbox pass Cargo's
+/// target directory because macOS denies execution under `/private/tmp`.
 ///
 /// # Panics
 /// If any git command fails.

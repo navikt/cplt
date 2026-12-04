@@ -455,7 +455,7 @@ mod e2e_tests {
     fn e2e_opencode_print_profile_creates_no_config_files() {
         let tmp = tempfile::Builder::new()
             .prefix(".cplt-ocpp-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("tempdir");
         let xdg = tmp.path().join("xdg");
         let output = cplt_cmd()
@@ -1823,12 +1823,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     // ============================================================
 
     /// Create a fake copilot script that prints its environment and exits.
-    /// Placed inside the project dir (repo root) so the sandbox allows execution
-    /// (process-exec is denied in /tmp and /private/var/folders).
-    ///
-    /// Returns a `tempfile::TempDir` that removes the script directory on drop —
-    /// including on panic (Drop runs during unwind). The `.cplt-e2e-` prefix
-    /// keeps the single defensive `.gitignore` pattern effective on SIGKILL.
+    /// Stored under Cargo’s target directory so the sandbox can execute it.
     fn create_fake_copilot() -> tempfile::TempDir {
         fake_agent("copilot", "env | sort\n")
     }
@@ -2276,7 +2271,9 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         let (mut cmd, fake_dir) = cplt_cmd_with_fake_copilot();
         std::fs::write(fake_dir.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
         let output = cmd
-            .args(["--yes", "--no-validate", "--", "--version"])
+            .args(["--yes", "--no-validate", "--project-dir"])
+            .arg(fake_dir.path())
+            .args(["--", "--version"])
             .current_dir(fake_dir.path())
             .output()
             .expect("binary should run");
@@ -2393,16 +2390,11 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         }
     }
 
-    /// Create a temp project dir inside the repo root (not /tmp, which denies exec).
-    ///
-    /// Backed by `tempfile::TempDir`, so it auto-deletes on drop — including on
-    /// panic (Drop runs during unwind). Callers keep the returned `TempDir`
-    /// alive for the duration of the test. The `.cplt-e2e-` prefix keeps the
-    /// single defensive `.gitignore` pattern effective on SIGKILL.
+    /// Create a project under Cargo’s target directory (execution is denied in `/tmp`).
     fn create_smoke_project(name: &str) -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
             .prefix(&format!(".cplt-e2e-smoke-{name}-"))
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create smoke project dir");
 
         // Initialize git so Copilot doesn't complain
@@ -2779,10 +2771,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     #[test]
     fn e2e_symlink_self_detection_fails_gracefully() {
         // Create a directory with only a copilot symlink pointing to cplt itself.
-        // TempDir (under the repo root, exec-allowed) auto-cleans on drop/panic.
+        // TempDir (under the Cargo target directory, exec-allowed) auto-cleans on drop/panic.
         let dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-symlink-test-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create symlink test dir");
 
         #[cfg(unix)]
@@ -3080,7 +3072,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     // PATH shims (#514): opt-in, `--shell-install --shims`
     // ============================================================
 
-    /// A fake agent under the checkout (exec is denied under /tmp), printing
+    /// A fake agent under Cargo's target directory, printing
     /// each argument on its own line so the argv can be compared exactly.
     fn fake_agent_dir(name: &str) -> tempfile::TempDir {
         fake_agent(
@@ -3542,12 +3534,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("SKIP: no /bin/zsh");
             return;
         }
-        // Under the checkout, like the fake agent: exec is denied under the
+        // Under Cargo’s target directory, like the fake agent: exec is denied under the
         // temp dir, and `command -v` skips a shim it could not exec, which
         // would pass this test whatever `.zshenv` did.
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-home-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let fake = fake_agent_dir("copilot");
         let out = install_shims(home.path(), fake.path());
@@ -3562,7 +3554,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         // make cplt's state dir writable (#1095).
         let proj = tempfile::Builder::new()
             .prefix(".cplt-e2e-proj-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let out = cplt_cmd()
             .arg("--project-dir")
@@ -7020,12 +7012,12 @@ paths = [
 
     /// Create a fake copilot script that prints its argv (one per line) and exits.
     ///
-    /// Returns a `tempfile::TempDir` (under the repo root, exec-allowed) that
+    /// Returns a `tempfile::TempDir` (under the Cargo target directory, exec-allowed) that
     /// auto-deletes on drop, including on panic.
     fn create_fake_copilot_argv() -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-copilot-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = dir.path().join("copilot");
         // Print each argument on its own line, prefixed with "ARG:" for easy grep
@@ -10839,11 +10831,11 @@ paths = [
         require_sandbox!();
         let (repo, config_file) = make_trust_repo("deny-env", "[deny]\nenv = [\"VAULT_TOKEN\"]\n");
 
-        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // Create fake copilot in a Cargo target TempDir (sandbox allows exec there;
         // auto-cleans on drop/panic).
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-deny-env-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\nenv | sort\n").unwrap();
@@ -10946,11 +10938,11 @@ paths = [
         let (repo, config_file) =
             make_trust_repo("accept-flag", "[propose]\nallow_localhost_any = true\n");
 
-        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // Create fake copilot in a Cargo target TempDir (sandbox allows exec there;
         // auto-cleans on drop/panic).
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-accept-flag-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
@@ -11144,11 +11136,11 @@ paths = [
         let (repo, config_file) =
             make_trust_repo("trust-locked", "[propose]\nallow_localhost_any = true\n");
 
-        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // Create fake copilot in a Cargo target TempDir (sandbox allows exec there;
         // auto-cleans on drop/panic).
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-trust-locked-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let cplt_binary = binary_path();
         let script = fake_dir.path().join("copilot");
@@ -11841,7 +11833,7 @@ paths = [
 
         let dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-multicall-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create multicall dir");
         let multicall = dir.path().join("multicall");
         std::fs::write(&multicall, "#!/bin/sh\necho \"argv0=$(basename \"$0\")\"\n").unwrap();
@@ -11959,11 +11951,11 @@ paths = [
     /// `pre-commit` hook), a `cw/` whose `commondir` names the bare `c0`, and
     /// a repository `evil` beside the project, outside it, and `outer` with a
     /// repository one level down, `outer/app`. Plus a scratch
-    /// HOME. Built in the checkout, not `/tmp`, where the sandbox denies exec.
+    /// HOME. Built under Cargo's target directory so the sandbox can execute it.
     fn nested_git_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::Builder::new()
             .prefix(".cplt-e2e-nested-git-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let (project, home) = (root.join("proj"), root.join("home"));
@@ -12915,10 +12907,10 @@ paths = [
     fn e2e_exec_bare_git_name_hits_the_git_guard() {
         require_sandbox!();
 
-        // Inside the checkout, not /tmp: the sandbox denies process-exec under
+        // Inside Cargo's target directory: the sandbox denies execution under
         // /private/tmp, so the git this pushes with must live in an
         // exec-allowed location — same reasoning as the guard e2e fixtures.
-        let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
 
         // The bare origin is outside the project dir, so grant write on it:
         // without the grant a fail-open push would be stopped by the sandbox
@@ -13776,34 +13768,17 @@ paths = [
     fn profile_cannot_be_swapped_by_another_session() {
         require_sandbox!();
 
-        let project = project_dir();
-        // Canary and fake agent both live in the TempDir, so an early panic
-        // cannot leave either behind in the checkout.
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-copilot-")
-            .tempdir_in(&project)
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let canary = fake_dir.path().join("canary");
         std::fs::write(&canary, "canary").expect("write canary");
         let script = fake_dir.path().join("copilot");
-        // Relative to the agent's cwd, which `configure_command` pins to the
-        // project dir. An absolute path would have to survive `sh` word
-        // splitting, and a checkout under "~/My Projects" would then fail the
-        // read for the wrong reason; the TempDir's own name never needs quoting.
-        let canary_rel = format!(
-            "{}/canary",
-            fake_dir
-                .path()
-                .file_name()
-                .expect("tempdir has a name")
-                .to_string_lossy()
-        );
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\nif cat {canary_rel} >/dev/null 2>&1; then echo READ_ALLOWED; \
-                 else echo READ_DENIED; fi\n"
-            ),
+            "#!/bin/sh\nif cat canary >/dev/null 2>&1; then echo READ_ALLOWED; \
+             else echo READ_DENIED; fi\n",
         )
         .expect("write fake copilot");
         {
@@ -13862,10 +13837,12 @@ paths = [
         let mut transcript = String::new();
         for attempt in 0..25 {
             let output = cplt_cmd()
-                .args(["--yes", "--deny-path"])
+                .args(["--yes", "--project-dir"])
+                .arg(fake_dir.path())
+                .arg("--deny-path")
                 .arg(&canary)
                 .args(["--", "--version"])
-                .current_dir(&project)
+                .current_dir(fake_dir.path())
                 .env("PATH", &new_path)
                 .output()
                 .expect("binary should run");
@@ -13927,7 +13904,7 @@ paths = [
         // the SBPL profile is consulted.
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-copilot-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\ncat <&3 2>/dev/null\necho AGENT-RAN\n").unwrap();

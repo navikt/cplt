@@ -169,7 +169,7 @@ mod linux_tests {
         require_landlock!();
         let fixture = tempfile::Builder::new()
             .prefix(".cplt-e2e-linux-copilot-auth-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project = fixture.path().join("project");
         let home = fixture.path().join("home");
@@ -484,7 +484,7 @@ echo AGENT_COMPLETED
         let project = create_test_project();
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join(".local/share/pnpm");
         let store = pnpm_home.join("store/v11/links/@/pnpm/11.0.0/abc");
@@ -540,7 +540,7 @@ echo AGENT_COMPLETED
         let project = create_test_project();
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join(".local/share/pnpm");
         let store = pnpm_home.join("store/v11/links/@/pnpm/11.0.0/abc");
@@ -602,7 +602,7 @@ echo AGENT_COMPLETED
         let project = create_test_project();
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join(".local/share/pnpm");
         let store = pnpm_home.join("store/v10/links/package");
@@ -1205,7 +1205,7 @@ EOF
     fn home_outside_tmp(label: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(label)
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home")
     }
 
@@ -6453,11 +6453,11 @@ finally:
     ) {
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let target = std::fs::canonicalize(home.path()).unwrap().join(rel);
         std::fs::create_dir_all(&target).expect("create target dir");

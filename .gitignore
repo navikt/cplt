@@ -1,14 +1,5 @@
 /target/
 
-# Defensive: e2e/integration tests scaffold fixtures into repo-root TempDirs
-# (process-exec is denied under /tmp, so they can't live in the system temp
-# dir). tempfile::TempDir removes them on drop — including on panic — so this
-# pattern only catches the rare case where a run is SIGKILLed before cleanup.
-.cplt-e2e-*
-# Other fixture dirs the suites create in the checkout (.cplt-envdeny-*,
-# .cplt-pnpm-home-*, ...). Directories only: `.cplt.toml` is tracked.
-/.cplt-*/
-
 .DS_Store
 .idea
 
