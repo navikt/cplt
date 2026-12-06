@@ -419,8 +419,13 @@ fn gh_gate_listed_extension_never_runs_same_named_alias() {
     // `-R` before the name is carried over as the GH_REPO pin.
     let (out, ok) = run(&["-R", "o/r", "dash"]);
     assert!(ok && out.contains("EXT-RAN repo=o/r"), "{out}");
+    let (out, ok) = run(&["-Rfoo/bar", "dash"]);
+    assert!(ok && out.contains("EXT-RAN repo=foo/bar"), "{out}");
     let (out, ok) = run(&["-Rfoo", "dash"]);
-    assert!(ok && out.contains("EXT-RAN repo=foo"), "{out}");
+    assert!(
+        !ok && !out.contains("EXT-RAN") && out.contains("Invalid -R/--repo"),
+        "{out}"
+    );
     let (out, ok) = run(&["--hostname", "x", "dash"]);
     assert!(!ok && !out.contains("RAN"), "{out}");
 }

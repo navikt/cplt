@@ -597,9 +597,9 @@ impl Config {
             hosts: match &self.gh_guard.hosts {
                 Some(hosts) => {
                     super::validation::validate_gh_hosts(hosts)?;
-                    hosts.iter().map(|h| h.to_ascii_lowercase()).collect()
+                    Some(hosts.iter().map(|h| h.to_ascii_lowercase()).collect())
                 }
-                None => vec![crate::gh_proxy::DEFAULT_GH_HOST.to_string()],
+                None => None,
             },
             allow_extensions: match &self.gh_guard.allow_extensions {
                 Some(names) => {
@@ -4626,13 +4626,13 @@ mod precedence {
     }
 
     #[test]
-    fn gh_hosts_resolve_lowercased_and_default_to_github() {
+    fn gh_hosts_resolve_lowercased_and_preserve_unset() {
         let r = Config::default().merge(CliFlags::default()).unwrap();
-        assert_eq!(r.gh_guard.hosts, ["github.com"]);
+        assert_eq!(r.gh_guard.hosts, None);
         let c: Config =
             toml::from_str("[gh_guard]\nhosts = [\"github.com\", \"X.GHE.com\"]\n").unwrap();
         let r = c.merge(CliFlags::default()).unwrap();
-        assert_eq!(r.gh_guard.hosts, ["github.com", "x.ghe.com"]);
+        assert_eq!(r.gh_guard.hosts.unwrap(), ["github.com", "x.ghe.com"]);
         // A hand-edited bad entry fails the launch rather than matching nothing.
         let c: Config = toml::from_str("[gh_guard]\nhosts = [\"https://x.ghe.com\"]\n").unwrap();
         assert!(c.merge(CliFlags::default()).is_err());

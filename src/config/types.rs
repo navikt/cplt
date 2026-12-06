@@ -867,9 +867,9 @@ pub struct GhGuardPolicy {
     /// Allow `gh pr merge` under the ruleset condition in
     /// `gh_proxy::check_merge_protection`.
     pub allow_pr_merge: bool,
-    /// GitHub hosts whose remotes the guard scopes (`gh_guard.hosts`),
-    /// lowercased. Global config only.
-    pub hosts: Vec<String>,
+    /// Explicit `gh_guard.hosts`, lowercased. An unset list scopes only
+    /// github.com remotes and does not restrict extension pins.
+    pub hosts: Option<Vec<String>>,
     /// gh extensions the guard lets run (`gh_guard.allow_extensions`). Global config only.
     pub allow_extensions: Vec<String>,
 }
@@ -885,7 +885,7 @@ impl Default for GhGuardPolicy {
             unknown_command: UnknownCommandPolicy::Block,
             allow_api_write: false,
             allow_pr_merge: false,
-            hosts: vec![crate::gh_proxy::DEFAULT_GH_HOST.to_string()],
+            hosts: None,
             allow_extensions: Vec::new(),
         }
     }

@@ -3900,7 +3900,9 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         Ok(r) => r,
         Err(e) => bail!("{e}"),
     };
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     resolved.allow_write_state = cli_allow_write_state;
     // `.cplt.toml`'s deny.env extends this list later; dedup here too for
     // launches without one.
@@ -5559,7 +5561,9 @@ fn resolve_config_only() -> anyhow::Result<config::Resolved> {
     let resolved = config
         .merge(config::CliFlags::default())
         .context("resolving configuration")?;
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     Ok(resolved)
 }
 
@@ -6842,10 +6846,10 @@ fn decide_gh_gate(
         }
         // Fail closed: a plain exec of `gh <flag> <name>` could run a same-named alias.
         Ok(_) if matches!(extension, Some(Err(_))) => {
-            let Some(Err(flag)) = extension else {
+            let Some(Err(refusal)) = extension else {
                 unreachable!()
             };
-            refusal_effect(policy.mode, gh_proxy::extension_flag_refusal(&flag))
+            refusal_effect(policy.mode, refusal)
         }
         Ok((approval, None)) if matches!(extension, Some(Ok(_))) => {
             let Some(Ok((args, repo))) = extension else {
