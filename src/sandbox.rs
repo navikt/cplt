@@ -8462,6 +8462,10 @@ mod tests {
     #[test]
     fn ro_overlays_on_fallback_reaches_the_wrapper() {
         if bubblewrap::check_availability().is_none() {
+            assert!(
+                std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+                "sandbox required by CPLT_TEST_REQUIRE_SANDBOX but bwrap is unavailable"
+            );
             eprintln!("skipped: bwrap not installed");
             return;
         }
