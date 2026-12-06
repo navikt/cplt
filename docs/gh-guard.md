@@ -142,8 +142,9 @@ To let an extension run, name it in your global config:
 cplt config set --force gh_guard.allow_extensions dash   # for gh dash (gh-dash)
 ```
 
-Only the exact names in the list run, and they run unchecked with the gh
-token. Built-in command names are refused at `config set`. The guard runs a
+Only the exact names in the list run. An extension can receive the cached
+github.com token, so list only extensions you trust. Built-in command names
+are refused at `config set`. The guard runs a
 listed name as `gh extension exec <name>`, so a user alias with the same name
 never runs in its place; with no such extension installed, gh fails with
 `extension "<name>" not found`. To set `GH_REPO`, put `-R OWNER/REPO` or
@@ -152,8 +153,11 @@ works. The guard decodes URL paths and removes one trailing `.git` from the
 URL repository name. Malformed values, including invalid URL ports, and other
 flags before the name are refused. If `gh_guard.hosts` is explicitly set,
 even to `["github.com"]`, the repository's host must be listed. `OWNER/REPO`
-uses `github.com` in that case. For these selectors, the guard ignores host
-case and a leading `www.`. Use bare hostnames in the list; selectors may
+uses `github.com` in that case. The guard ignores host case and one leading
+`www.`. It refuses repeated `www.` prefixes because gh would change the host
+when it reads the pin. The guard withholds the cached github.com token when
+the pin names a configured non-github.com host, including a host configured
+with `www.`. Use bare hostnames in the list; selectors may
 include `:443`, and URLs may include a valid port. The pin uses the hostname
 without the port. The guard does not check what the extension does with the
 repository.

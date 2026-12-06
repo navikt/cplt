@@ -211,6 +211,15 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
         return Err(invalid());
     }
     let host = extension_hostname(host);
+    if extension_hostname(&host) != host {
+        return Err(Refusal {
+            headline: format!(
+                "GitHub host '{host}' in the extension pin would change when gh parses it."
+            ),
+            guidance: "Use a host without repeated 'www.' prefixes in -R/--repo.".to_string(),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
     if let Some(hosts) = hosts
         && !hosts
             .iter()
@@ -359,7 +368,7 @@ fn token_withheld_reason_for(
     host_pin: Option<&str>,
     hosts: &[String],
 ) -> Option<&'static str> {
-    let foreign = |h: &str| host_allowed(h, hosts) && !h.eq_ignore_ascii_case(DEFAULT_GH_HOST);
+    let foreign = |h: &str| is_foreign_token_pin(h, hosts);
     let (named, ambiguous) = scan_hostnames(args);
     // git runs `store` and `erase` after every HTTPS auth, and the helper never
     // takes the token, so a notice would be noise or wrong.
@@ -409,7 +418,7 @@ fn github_token_allowed_for(
     if is_auth_git_credential_request(args) {
         return false;
     }
-    let foreign = |h: &str| host_allowed(h, hosts) && !h.eq_ignore_ascii_case(DEFAULT_GH_HOST);
+    let foreign = |h: &str| is_foreign_token_pin(h, hosts);
     // A GH_TOKEN pin naming a tenant, or any argv element naming one, withholds
     // the token: see [`names_token_tenant`].
     !(pin.and_then(foreign_pin_host).is_some_and(foreign)
@@ -428,6 +437,15 @@ fn github_token_allowed_for(
         // included; `exec_real` adds `--hostname github.com` via
         // [`pin_auth_hostname`] so the token can ride along.
         || (auth_host_subcommand(args).is_some() && scan_hostnames(args).0.is_empty()))
+}
+
+/// Extension pins use normalized hosts; other pins can retain the configured spelling.
+fn is_foreign_token_pin(host: &str, hosts: &[String]) -> bool {
+    !host.eq_ignore_ascii_case(DEFAULT_GH_HOST)
+        && (host_allowed(host, hosts)
+            || hosts
+                .iter()
+                .any(|allowed| extension_hostname(allowed).eq_ignore_ascii_case(host)))
 }
 
 /// Index of a `gh auth` subcommand that, with no `--hostname`, acts on every
@@ -9084,6 +9102,45 @@ mod tests {
             let pin = extension_repo_pin(selector, Some(&hosts)).unwrap();
             assert_eq!(pin, "ghe.example/Owner/Repo", "{selector}");
             assert_eq!(pin_host(&pin), "ghe.example", "{selector}");
+        }
+    }
+
+    #[test]
+    fn review_extension_withholds_token_for_normalized_enterprise_pin() {
+        let hosts = ["WWW.GhE.Example".to_string()];
+        let listed = ["dash".to_string()];
+        let (args, pin) = listed_extension_argv_for(
+            &["-R", "ghe.example/Owner/Repo", "dash"],
+            &listed,
+            Some(&hosts),
+        )
+        .unwrap()
+        .unwrap();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        assert!(!github_token_allowed_for(
+            &args,
+            pin.as_deref(),
+            None,
+            &hosts
+        ));
+        assert_eq!(
+            token_withheld_reason_for(&args, pin.as_deref(), None, &hosts),
+            Some(
+                "GitHub token withheld: this repository is pinned to a non-github.com GitHub host."
+            )
+        );
+    }
+
+    #[test]
+    fn review_extension_refuses_host_changed_by_reparsing_pin() {
+        let hosts = ["www.www.example.org".to_string()];
+        for selector in [
+            "www.www.example.org/Owner/Repo",
+            "https://WWW.WWW.Example.org/Owner/Repo",
+        ] {
+            let refusal = extension_repo_pin(selector, Some(&hosts)).unwrap_err();
+            assert!(refusal.headline.contains("would change"), "{refusal}");
         }
     }
 
