@@ -3900,7 +3900,9 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         Ok(r) => r,
         Err(e) => bail!("{e}"),
     };
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     resolved.allow_write_state = cli_allow_write_state;
     // `.cplt.toml`'s deny.env extends this list later; dedup here too for
     // launches without one.
@@ -5559,7 +5561,9 @@ fn resolve_config_only() -> anyhow::Result<config::Resolved> {
     let resolved = config
         .merge(config::CliFlags::default())
         .context("resolving configuration")?;
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     Ok(resolved)
 }
 

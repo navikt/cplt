@@ -127,7 +127,7 @@ fn non_builtin_decision(command: &str, allowed: &[String]) -> Option<PolicyResul
 /// precede it: a `-R`/`--repo` before the name comes back as the repository to
 /// pin through `GH_REPO`, and any other word there is refused.
 pub fn listed_extension_argv(args: &[&str]) -> Option<Result<ExtensionRun, Refusal>> {
-    listed_extension_argv_for(args, gh_extensions(), gh_hosts())
+    listed_extension_argv_for(args, gh_extensions(), configured_gh_hosts())
 }
 
 /// Refusal for a word before a listed extension's name that cannot be carried
@@ -149,7 +149,7 @@ pub type ExtensionRun = (Vec<String>, Option<String>);
 fn listed_extension_argv_for(
     args: &[&str],
     listed: &[String],
-    hosts: &[String],
+    hosts: Option<&[String]>,
 ) -> Option<Result<ExtensionRun, Refusal>> {
     let root = root_command(args).0?;
     let word = args[root];
@@ -177,72 +177,121 @@ fn listed_extension_argv_for(
 
 /// Validate before turning argv into environment variables. The same host is
 /// used for the allowlist check and the eventual GH_REPO/GH_HOST pins.
-fn extension_repo_pin(value: &str, hosts: &[String]) -> Result<String, Refusal> {
-    let url = [
-        "https://",
-        "http://",
-        "ssh://",
-        "git://",
-        "git+https://",
-        "git+ssh://",
-        "git@",
-    ]
-    .iter()
-    .any(|prefix| value.starts_with(prefix));
-    let normalized;
-    let value = if url {
-        // gh also accepts full repository URLs via GH_REPO. Convert those to
-        // the same spelling that exec_real can use to pin GH_HOST.
-        let remote = value.split(['?', '#']).next().unwrap_or_default();
-        let remote = remote.strip_prefix("git+").unwrap_or(remote);
-        let git_url = remote.strip_prefix("git://").map(|r| format!("ssh://{r}"));
-        normalized = crate::trust::normalize_remote_url(git_url.as_deref().unwrap_or(remote));
-        normalized.as_str()
-    } else {
-        value
+fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, Refusal> {
+    let invalid = || Refusal {
+        headline: "Invalid -R/--repo value before a gh extension name.".to_string(),
+        guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
+        agent_note: &[RESTRICTED, NOTE],
     };
-    let (host, repo) = split_member(value);
+    let decoded;
+    let (host, repo, qualified) = if value.contains("://") || value.starts_with("git@") {
+        let (host, path) = extension_url_parts(value).ok_or_else(invalid)?;
+        // gh decodes the URL path before splitting it and removing one clone suffix.
+        decoded = percent_decode(path);
+        let path = decoded.trim_matches('/');
+        (host, path.strip_suffix(".git").unwrap_or(path), true)
+    } else {
+        let (host, repo) = split_member(value);
+        (
+            host.strip_suffix(":443").unwrap_or(host),
+            repo,
+            repo != value,
+        )
+    };
     let valid_component = |s: &str| {
         !s.is_empty()
             && !matches!(s, "." | "..")
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
-    if (url && value == repo)
-        || !repo.split_once('/').is_some_and(|(owner, name)| {
-            !owner.starts_with('-') && valid_component(owner) && valid_component(name)
-        })
-        || crate::config::validate_gh_host(host).is_err()
+    if !repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.starts_with('-') && valid_component(owner) && valid_component(name)
+    }) || crate::config::validate_gh_host(host).is_err()
     {
-        return Err(Refusal {
-            headline: "Invalid -R/--repo value before a gh extension name.".to_string(),
-            guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
-            agent_note: &[RESTRICTED, NOTE],
-        });
+        return Err(invalid());
     }
-    let host = host.to_ascii_lowercase();
-    let host = if url {
-        host.strip_prefix("www.").unwrap_or(&host)
-    } else {
-        &host
-    };
-    if hosts != [DEFAULT_GH_HOST] && !host_allowed(host, hosts) {
+    let host = extension_hostname(host);
+    if let Some(hosts) = hosts
+        && !hosts
+            .iter()
+            .any(|allowed| extension_hostname(allowed) == host)
+    {
         return Err(Refusal {
             headline: format!("GitHub host '{host}' in -R/--repo is outside gh_guard.hosts."),
             guidance: format!("Use a configured host: {}.", hosts.join(", ")),
             agent_note: &[RESTRICTED, NOTE],
         });
     }
-    if value == repo {
-        Ok(repo.to_string())
-    } else {
+    if qualified {
         Ok(format!("{host}/{repo}"))
+    } else {
+        Ok(repo.to_string())
     }
+}
+
+fn extension_hostname(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
+/// A selector names a repository, not a transport endpoint. Check the raw
+/// authority before dropping userinfo and a valid transport port from the pin.
+fn extension_url_parts(value: &str) -> Option<(&str, &str)> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let remote = value.split(['?', '#']).next()?;
+    if let Some(rest) = remote.strip_prefix("git@") {
+        return rest.split_once(':');
+    }
+    let (scheme, rest) = remote.split_once("://")?;
+    if !matches!(
+        scheme,
+        "https" | "http" | "ssh" | "git" | "git+https" | "git+ssh"
+    ) {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/')?;
+    let authority = if let Some((user, host)) = authority.rsplit_once('@') {
+        if !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b))
+            || !user.split('%').skip(1).all(|s| {
+                s.as_bytes()
+                    .get(..2)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            })
+        {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    Some((host, path))
+}
+
+fn configured_gh_hosts() -> Option<&'static [String]> {
+    GH_HOSTS.get().map(Vec::as_slice)
+}
+
+fn default_gh_hosts() -> &'static [String] {
+    static DEFAULT: std::sync::LazyLock<[String; 1]> =
+        std::sync::LazyLock::new(|| [DEFAULT_GH_HOST.to_string()]);
+    &*DEFAULT
 }
 
 /// The GitHub hosts the guard accepts; `["github.com"]` unless configured.
 pub fn gh_hosts() -> &'static [String] {
-    GH_HOSTS.get_or_init(|| vec![DEFAULT_GH_HOST.to_string()])
+    configured_gh_hosts().unwrap_or_else(default_gh_hosts)
 }
 
 static GH_CONFIG_DIR_PIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -1065,10 +1114,10 @@ pub fn pin_host(pin: &str) -> &str {
     split_member(pin.strip_prefix("github.com/").unwrap_or(pin)).0
 }
 
-/// Whether `gh_guard.hosts` is set to anything but the default.
+/// Whether `gh_guard.hosts` was explicitly set.
 #[must_use]
 pub fn hosts_configured() -> bool {
-    gh_hosts() != [DEFAULT_GH_HOST]
+    configured_gh_hosts().is_some()
 }
 
 /// Maximum bytes read from `gh auth git-credential` stdin before refusing.
@@ -2550,12 +2599,20 @@ pub fn evaluate(cmd: &ParsedCommand) -> PolicyResult {
 
 /// Look up the policy decision for a parsed command, respecting policy flags.
 pub fn evaluate_with_policy(cmd: &ParsedCommand, allow_api_write: bool) -> PolicyResult {
+    evaluate_with_extensions(cmd, allow_api_write, gh_extensions())
+}
+
+fn evaluate_with_extensions(
+    cmd: &ParsedCommand,
+    allow_api_write: bool,
+    extensions: &[String],
+) -> PolicyResult {
     // Special handling for `gh api`
     if cmd.command == "api" {
         return evaluate_api(cmd, allow_api_write);
     }
 
-    if let Some(result) = non_builtin_decision(&cmd.command, gh_extensions()) {
+    if let Some(result) = non_builtin_decision(&cmd.command, extensions) {
         return result;
     }
 
@@ -3586,15 +3643,12 @@ pub fn generate_wrapper_script(
     };
     // Only a configured list reaches the wrapper, so with `gh_guard.hosts`
     // unset the script is byte-identical to one written before the key existed.
-    let hosts_flag: String = if policy.hosts == [DEFAULT_GH_HOST] {
-        String::new()
-    } else {
-        policy
-            .hosts
-            .iter()
-            .map(|host| format!(" --gh-host {}", shell_escape(host)))
-            .collect()
-    };
+    let hosts_flag: String = policy
+        .hosts
+        .iter()
+        .flatten()
+        .map(|host| format!(" --gh-host {}", shell_escape(host)))
+        .collect();
     let ext_flag: String = policy
         .allow_extensions
         .iter()
@@ -3768,10 +3822,6 @@ fn arg_reveals_token(arg: &str) -> bool {
 
 /// Evaluate a full command and return a human-friendly verdict.
 ///
-/// Used by `cplt check` (`check.rs`), which explains what the guard would do.
-/// The `gh-gate` subcommand does not come through here: it has the startup
-/// scope captured before launch and calls `gate_with_repo_scope` instead.
-///
 /// Returns the repository scope when one could be resolved, or an error when
 /// the command is blocked. An allowed decision does not imply a scope — a
 /// command that needs none is allowed without resolving one.
@@ -3780,25 +3830,36 @@ pub fn gate(
     project_dir: &Path,
     policy: &GatePolicy,
 ) -> Result<GateApproval, Refusal> {
-    // Trusted, not PATH (#250). The only caller is `cplt check`, which runs in
-    // the UNSANDBOXED parent, so a `git` planted in a write+exec directory on
-    // PATH would execute as the user. `gate_with_git` documents its parameter
-    // as a trusted binary; passing `Path::new("git")` kept that promise by
-    // convention rather than by the code.
-    //
-    // No trusted git means the scope cannot be verified, so the resolver errors
-    // and scope-checked commands are refused. That matches what the gh wrapper
-    // already tells the user in the same situation, and it fails closed: the
-    // alternative is answering a scope question with an unverified answer.
-    // Resolved once, and passed to BOTH consumers: the scope resolver below and
-    // `gate_with_scope_resolver`'s own `real_git`, which #230 uses to verify the
-    // invocation repo of an implicit target. Passing `None` there would silently
-    // skip that check.
+    gate_for_project(
+        args,
+        project_dir,
+        policy,
+        &[],
+        configured_gh_hosts(),
+        gh_extensions(),
+    )
+}
+
+pub(crate) fn gate_for_project(
+    args: &[&str],
+    project_dir: &Path,
+    policy: &GatePolicy,
+    repo_scope: &[String],
+    hosts: Option<&[String]>,
+    extensions: &[String],
+) -> Result<GateApproval, Refusal> {
+    // `check` runs outside the sandbox, so never resolve git through PATH (#250).
+    // Use the same binary to discover scope and verify an implicit target (#230).
     let trusted = crate::git::trusted_git();
-    gate_with_scope_resolver(
+    gate_with_scope_resolver_for(
         args,
         policy,
+        hosts,
+        extensions,
         || {
+            if !repo_scope.is_empty() {
+                return Ok(repo_scope.to_vec());
+            }
             let git = trusted.ok_or_else(|| {
                 "no git in a trusted directory, so the repository scope cannot be verified"
                     .to_string()
@@ -3860,7 +3921,14 @@ fn gate_with_scope_resolver(
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
-    gate_with_scope_resolver_for(args, policy, gh_hosts(), resolve_scope, real_git)
+    gate_with_scope_resolver_for(
+        args,
+        policy,
+        configured_gh_hosts(),
+        gh_extensions(),
+        resolve_scope,
+        real_git,
+    )
 }
 
 /// The one exit of the gate. Every approval that pins a repository (`GH_REPO`)
@@ -3869,17 +3937,19 @@ fn gate_with_scope_resolver(
 fn gate_with_scope_resolver_for(
     args: &[&str],
     policy: &GatePolicy,
-    hosts: &[String],
+    hosts: Option<&[String]>,
+    extensions: &[String],
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
-    let approval = gate_decision(args, policy, hosts, resolve_scope, real_git)?;
+    let approval = gate_decision(args, policy, hosts, extensions, resolve_scope, real_git)?;
     // Writes only: a read by URL follows the same cross-repo read policy as
     // the equivalent `-R` read, which the pin does not restrict either.
     if let Some(pin) = approval.repo_scope.as_deref()
         && let Some(cmd) = parse_command(args)
         && (approval.check_merge_protection
-            || evaluate_with_policy(&cmd, policy.allow_api_write).decision == Decision::ScopeCheck)
+            || evaluate_with_extensions(&cmd, policy.allow_api_write, extensions).decision
+                == Decision::ScopeCheck)
     {
         let (host, repo) = split_member(pin);
         let member = member_name(host, repo);
@@ -3900,13 +3970,15 @@ fn gate_with_scope_resolver_for(
 fn gate_decision(
     args: &[&str],
     policy: &GatePolicy,
-    hosts: &[String],
+    configured_hosts: Option<&[String]>,
+    extensions: &[String],
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
-    if let Some(Err(refusal)) = listed_extension_argv_for(args, gh_extensions(), hosts) {
+    if let Some(Err(refusal)) = listed_extension_argv_for(args, extensions, configured_hosts) {
         return Err(refusal);
     }
+    let hosts = configured_hosts.unwrap_or(default_gh_hosts());
     if let Some(flag) = misplaced_flag(args) {
         return Err(Refusal {
             headline: format!("'{flag}' before the gh subcommand is not allowed."),
@@ -3958,7 +4030,7 @@ fn gate_decision(
         });
     }
 
-    let mut result = evaluate_with_policy(&cmd, policy.allow_api_write);
+    let mut result = evaluate_with_extensions(&cmd, policy.allow_api_write, extensions);
 
     // `allow_pr_merge` turns the merge Block into a ScopeCheck; the ruleset
     // condition is checked by the caller, which can reach the network.
@@ -8875,7 +8947,7 @@ mod tests {
     #[test]
     fn listed_extension_argv_puts_the_name_first() {
         let listed = vec!["dash".to_string()];
-        let run = |a: &[&str]| listed_extension_argv_for(a, &listed, gh_hosts());
+        let run = |a: &[&str]| listed_extension_argv_for(a, &listed, None);
         let ok = |a: &[&str], repo: Option<&str>| {
             let (argv, r) = run(a).unwrap().unwrap();
             assert_eq!(argv[..3], ["extension", "exec", "dash"], "{a:?}");
@@ -8921,7 +8993,7 @@ mod tests {
             &["--repo=host/owner/repo/extra", "dash"],
             &["-R=o/r", "-R", "o/r", "dash"],
         ] {
-            let refusal = listed_extension_argv_for(args, &listed, gh_hosts())
+            let refusal = listed_extension_argv_for(args, &listed, None)
                 .unwrap()
                 .expect_err(&format!("{args:?}"));
             assert!(refusal.headline.contains("Invalid -R/--repo"), "{args:?}");
@@ -8933,7 +9005,7 @@ mod tests {
     fn listed_extension_refuses_repos_outside_configured_hosts() {
         let listed = vec!["dash".to_string()];
         let hosts = vec!["ghe.example".to_string()];
-        let run = |args: &[&str]| listed_extension_argv_for(args, &listed, &hosts).unwrap();
+        let run = |args: &[&str]| listed_extension_argv_for(args, &listed, Some(&hosts)).unwrap();
         for args in [
             &["-R", "other.example/Owner/Repo", "dash"][..],
             &["--repo=https://other.example/Owner/Repo", "dash"],
@@ -8951,6 +9023,89 @@ mod tests {
         let repo = repo.unwrap();
         assert_eq!(repo, "ghe.example/Owner/Repo");
         assert_eq!(pin_host(&repo), "ghe.example");
+    }
+
+    #[test]
+    fn review_extension_explicit_default_restricts_pins() {
+        use crate::config::{CliFlags, Config};
+
+        let selector = "outside.example/Owner/Repo";
+        for (input, configured) in [("", false), ("[gh_guard]\nhosts = ['github.com']", true)] {
+            let policy = toml::from_str::<Config>(input)
+                .unwrap()
+                .merge(CliFlags::default())
+                .unwrap()
+                .gh_guard;
+            let script = generate_wrapper_script("/gh", &[], None, "/c", &policy, None, None);
+            let hosts = policy.hosts.as_deref();
+            let pin = extension_repo_pin(selector, hosts);
+            assert_eq!(script.contains("--gh-host 'github.com'"), configured);
+            if configured {
+                assert!(pin.unwrap_err().headline.contains("outside gh_guard.hosts"));
+            } else {
+                assert_eq!(pin.unwrap(), selector);
+            }
+            assert_eq!(
+                extension_repo_pin("Owner/Repo", hosts).unwrap(),
+                "Owner/Repo"
+            );
+        }
+    }
+
+    #[test]
+    fn review_extension_validates_url_authority_before_dropping_port() {
+        for authority in [
+            "ghe.example:bad",
+            "ghe.example:",
+            "ghe.example:+443",
+            "ghe.example:65536",
+            "ghe.example:443:22",
+            "bad user@ghe.example:443",
+            "bad%zz@ghe.example:443",
+        ] {
+            let selector = format!("https://{authority}/Owner/Repo");
+            assert!(extension_repo_pin(&selector, None).is_err(), "{selector}");
+        }
+        assert_eq!(
+            extension_repo_pin("ssh://user:p%40ss@ghe.example:2222/Owner/Repo", None).unwrap(),
+            "ghe.example/Owner/Repo"
+        );
+    }
+
+    #[test]
+    fn review_extension_normalizes_hosts_in_config_selectors_and_pins() {
+        let hosts = ["WWW.GhE.Example".to_string()];
+        for selector in [
+            "ghe.example/Owner/Repo",
+            "WwW.GhE.Example/Owner/Repo",
+            "WWW.GhE.Example:443/Owner/Repo",
+            "https://www.GhE.Example:443/Owner/Repo",
+        ] {
+            let pin = extension_repo_pin(selector, Some(&hosts)).unwrap();
+            assert_eq!(pin, "ghe.example/Owner/Repo", "{selector}");
+            assert_eq!(pin_host(&pin), "ghe.example", "{selector}");
+        }
+    }
+
+    #[test]
+    fn review_extension_decodes_url_path_and_removes_one_clone_suffix() {
+        for selector in [
+            "https://ghe.example/Owner/Repo.git.git",
+            "https://ghe.example/%4fwner/Repo.git%2Egit/",
+            "git@ghe.example:%4fwner/Repo.git.git",
+            "ghe.example/Owner/Repo.git",
+        ] {
+            assert_eq!(
+                extension_repo_pin(selector, None).unwrap(),
+                "ghe.example/Owner/Repo.git"
+            );
+        }
+        for selector in [
+            "https://ghe.example/%zz/Repo",
+            "https://ghe.example/O/R%2Fextra",
+        ] {
+            assert!(extension_repo_pin(selector, None).is_err(), "{selector}");
+        }
     }
 
     #[test]
@@ -9485,7 +9640,7 @@ mod tests {
     #[test]
     fn wrapper_script_bakes_in_configured_hosts() {
         let policy = crate::config::GhGuardPolicy {
-            hosts: ghe_hosts(),
+            hosts: Some(ghe_hosts()),
             ..Default::default()
         };
         let script = generate_wrapper_script("/usr/bin/gh", &[], None, "/c", &policy, None, None);
@@ -15538,7 +15693,8 @@ mod tests {
         let bare = gate_with_scope_resolver_for(
             &["api", "repos/x/y/commits"],
             &default_policy,
-            &hosts,
+            Some(&hosts),
+            &[],
             || Err("no git".to_string()),
             None,
         )
@@ -15555,7 +15711,8 @@ mod tests {
         let ghe = gate_with_scope_resolver_for(
             &["api", "--hostname", "Example.GHE.com", "repos/x/y/commits"],
             &default_policy,
-            &hosts,
+            Some(&hosts),
+            &[],
             || Ok(scope.to_vec()),
             None,
         )

@@ -959,7 +959,7 @@ fn npm_subcommand<'a>(rest: &[&'a str]) -> Option<&'a str> {
 
 /// Explain whether `argv` would run, is guard-blocked, or needs an `allow_*`.
 ///
-/// Reuses the gh/git guard classifiers ([`crate::gh_proxy::gate`],
+/// Reuses the gh/git guard classifiers ([`crate::gh_proxy::gate_for_project`],
 /// [`crate::gh_proxy::gate_git`]) so the verdict matches what the in-sandbox
 /// wrappers enforce, and the `allow_docker` / `allow_tmp_exec` gates for the
 /// other high-frequency cases. Unrecognized commands get an honest generic
@@ -1144,19 +1144,14 @@ pub fn explain_exec(argv: &[String], ctx: &ExecContext) -> ExecExplain {
             allow_api_write: ctx.gh_guard.allow_api_write,
             allow_pr_merge: ctx.gh_guard.allow_pr_merge,
         };
-        // The scope-aware gate when the launch would have a scope set, the
-        // project-dir one otherwise — the same two shapes `sandbox_exec` picks
-        // between, rather than a third answer only this surface gives.
-        let verdict = if ctx.repo_scope.is_empty() {
-            crate::gh_proxy::gate(&rest, ctx.project_dir, &policy)
-        } else {
-            crate::gh_proxy::gate_with_repo_scope(
-                &rest,
-                &policy,
-                &ctx.repo_scope,
-                crate::git::trusted_git(),
-            )
-        };
+        let verdict = crate::gh_proxy::gate_for_project(
+            &rest,
+            ctx.project_dir,
+            &policy,
+            &ctx.repo_scope,
+            ctx.gh_guard.hosts.as_deref(),
+            &ctx.gh_guard.allow_extensions,
+        );
         return match verdict {
             // `check` makes no network calls, so it cannot say which way this goes.
             Ok(approval) if approval.check_merge_protection => ExecExplain {
@@ -2118,6 +2113,32 @@ mod tests {
             repo_facts: crate::gh_proxy::RepoFacts::default(),
             repo_scope: Vec::new(),
             scratch_dir: true,
+        }
+    }
+
+    #[test]
+    fn review_extension_check_exec_uses_configured_names() {
+        let gh = GhGuardPolicy {
+            enabled: true,
+            allow_extensions: vec!["dash".to_string()],
+            ..GhGuardPolicy::default()
+        };
+        let git = GitGuardPolicy::default();
+        let mut ctx = exec_ctx(&gh, &git, false);
+        for scope in [Vec::new(), vec!["o/r".to_string()]] {
+            ctx.repo_scope = scope;
+            let explain = |selector: &str, extension: &str| {
+                explain_exec(&["gh", "-R", selector, extension].map(str::to_string), &ctx)
+            };
+            assert_eq!(explain("o/r", "dash").decision, Decision::Allowed);
+            let invalid = explain("invalid", "dash");
+            assert_eq!(invalid.decision, Decision::Blocked);
+            assert!(
+                invalid.reason.contains("Invalid -R/--repo"),
+                "{}",
+                invalid.reason
+            );
+            assert_eq!(explain("o/r", "other").decision, Decision::Blocked);
         }
     }
 

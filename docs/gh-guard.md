@@ -148,10 +148,15 @@ listed name as `gh extension exec <name>`, so a user alias with the same name
 never runs in its place; with no such extension installed, gh fails with
 `extension "<name>" not found`. To set `GH_REPO`, put `-R OWNER/REPO` or
 `--repo=HOST/OWNER/REPO` before the extension name. A full repository URL also
-works. Malformed values and other flags before the name are refused. With a
-non-default `gh_guard.hosts` list, the repository's host must be listed.
-`OWNER/REPO` uses `github.com` in that case. The guard does not check what the
-extension does with the repository.
+works. The guard decodes URL paths and removes one trailing `.git` from the
+URL repository name. Malformed values, including invalid URL ports, and other
+flags before the name are refused. If `gh_guard.hosts` is explicitly set,
+even to `["github.com"]`, the repository's host must be listed. `OWNER/REPO`
+uses `github.com` in that case. For these selectors, the guard ignores host
+case and a leading `www.`. Use bare hostnames in the list; selectors may
+include `:443`, and URLs may include a valid port. The pin uses the hostname
+without the port. The guard does not check what the extension does with the
+repository.
 
 gh finds extensions under `$XDG_DATA_HOME/gh/extensions` (default
 `~/.local/share/gh/extensions`). At launch cplt records gh's config directory and this data directory, refuses to start if either is relative or writable inside the sandbox, and pins `GH_CONFIG_DIR` and `XDG_DATA_HOME` on every `gh` the guard runs. The agent cannot redirect them or plant a `gh-<name>` for a listed name.
