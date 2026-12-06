@@ -2001,23 +2001,25 @@ fn git_gate_worktree_remove_preserves_failure_exit_code() {
 }
 
 #[test]
-fn git_gate_worktree_remove_forwards_signals_and_preserves_signal_death() {
+fn git_gate_worktree_remove_leaves_signal_delivery_to_the_process_group() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let temp = tempfile::tempdir().unwrap();
-    for (name, sig) in [
-        ("TERM", libc::SIGTERM),
-        ("HUP", libc::SIGHUP),
-        ("INT", libc::SIGINT),
-        ("QUIT", libc::SIGQUIT),
+    for (name, sig, group) in [
+        ("TERM", libc::SIGTERM, false),
+        ("TERM", libc::SIGTERM, true),
+        ("HUP", libc::SIGHUP, true),
+        ("INT", libc::SIGINT, true),
+        ("QUIT", libc::SIGQUIT, true),
     ] {
         let mut wrapper = worktree_remove_gate(
             &temp,
-            &format!("trap 'kill -KILL $$' {name}\necho $$\nread -r line"),
+            &format!("trap 'kill -KILL $$' {name}\necho $$\nread -r line\nexit 0"),
         )
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2030,18 +2032,79 @@ fn git_gate_worktree_remove_forwards_signals_and_preserves_signal_death() {
             .unwrap();
         let git_pid: u32 = ready.trim().parse().unwrap();
 
-        // SAFETY: the wrapper is our own unreaped subprocess.
-        assert_eq!(unsafe { libc::kill(wrapper_pid as i32, sig) }, 0);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let target = if group {
+            -(wrapper_pid as i32)
+        } else {
+            wrapper_pid as i32
+        };
+        // SAFETY: the wrapper is our unreaped subprocess and leads its own group.
+        assert_eq!(unsafe { libc::kill(target, sig) }, 0);
+        let deadline = Instant::now()
+            + if group {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            };
         while wrapper.try_wait().unwrap().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // EOF releases the fake git even if forwarding failed.
+        // EOF releases the fake git if it received no signal.
         let output = wrapper.wait_with_output().unwrap();
         assert_ne!(git_pid, wrapper_pid);
-        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{name}");
+        if group {
+            assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{name}");
+        } else {
+            assert_eq!(output.status.code(), Some(0), "PID-only {name}");
+        }
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
+}
+
+#[test]
+fn git_gate_worktree_remove_resets_child_signal_dispositions_and_mask() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    for (name, sig) in [("USR1", libc::SIGUSR1), ("USR2", libc::SIGUSR2)] {
+        let mut wrapper = worktree_remove_gate(&temp, &format!("kill -{name} $$; exit 42"));
+        // SAFETY: the callback only changes the launcher's own signals, using
+        // async-signal-safe functions before exec.
+        unsafe {
+            wrapper.pre_exec(|| {
+                let mut mask = std::mem::zeroed();
+                libc::sigemptyset(&raw mut mask);
+                libc::sigaddset(&raw mut mask, libc::SIGUSR2);
+                if libc::signal(libc::SIGUSR1, libc::SIG_IGN) == libc::SIG_ERR
+                    || libc::sigprocmask(libc::SIG_BLOCK, &raw const mask, std::ptr::null_mut())
+                        == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = wrapper.output().unwrap();
+        assert_eq!(output.status.signal(), Some(sig), "{name}: {output:?}");
+    }
+}
+
+#[test]
+fn git_gate_worktree_remove_preserves_exit_status_with_inherited_sigchld_ignore() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut wrapper = worktree_remove_gate(&temp, "exit 42");
+    // SAFETY: signal is async-signal-safe and affects only the launcher.
+    unsafe {
+        wrapper.pre_exec(|| {
+            if libc::signal(libc::SIGCHLD, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = wrapper.output().unwrap();
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
 }
 
 #[test]

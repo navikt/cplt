@@ -7043,6 +7043,86 @@ pub fn git_subcommand_index<S: AsRef<str>>(args: &[S]) -> Option<usize> {
     None
 }
 
+/// Select the worktree removal hint only after known, nonterminal Git globals.
+/// The guard's permissive policy parser intentionally has different rules.
+/// Leave globals added after Git 2.39 to plain exec so older Git can reject them.
+pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
+    while let Some((&arg, rest)) = args.split_first() {
+        match arg {
+            "worktree" => return rest.first() == Some(&"remove"),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--shallow-file" => {
+                let Some((_, tail)) = rest.split_first() else {
+                    return false;
+                };
+                args = tail;
+            }
+            "-p"
+            | "--paginate"
+            | "-P"
+            | "--no-pager"
+            | "--bare"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--no-literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks" => args = rest,
+            _ if arg.split_once('=').is_some_and(|(flag, _)| {
+                matches!(
+                    flag,
+                    "--exec-path" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                )
+            }) =>
+            {
+                args = rest;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn worktree_remove_matcher_stops_at_terminal_or_unknown_options() {
+    for prefix in [
+        &[][..],
+        &["-C", "."],
+        &["-C", "worktree", "--no-pager", "--git-dir=.git"],
+        &["-c", "user.name=Git", "--exec-path=/usr/lib/git-core"],
+    ] {
+        assert!(is_git_worktree_remove(
+            &[prefix, &["worktree", "remove", "wt"]].concat()
+        ));
+    }
+    for option in [
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "--exec-path",
+        "--html-path",
+        "--man-path",
+        "--info-path",
+        "--list-cmds",
+        "--list-cmds=unknown",
+        "--unknown",
+        "--unknown=value",
+        "--",
+        "-C.",
+        "-cuser.name=Git",
+        "-C",
+    ] {
+        assert!(
+            !is_git_worktree_remove(&[option, "worktree", "remove", "wt"]),
+            "{option}"
+        );
+    }
+    assert!(!is_git_worktree_remove(&["worktree", "--help", "remove"]));
+}
+
 /// The `-C` / `--git-dir` / `--work-tree` arguments of a git invocation, in
 /// order, so the guard's own git calls resolve against the repository the
 /// command actually targets rather than the launch repository (#215).
