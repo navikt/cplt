@@ -212,6 +212,7 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
     }
     let host = extension_hostname(host);
     if let Some(hosts) = hosts
+        && hosts != [DEFAULT_GH_HOST]
         && !hosts
             .iter()
             .any(|allowed| extension_hostname(allowed) == host)
