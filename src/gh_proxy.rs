@@ -441,11 +441,7 @@ fn github_token_allowed_for(
 
 /// Extension pins use normalized hosts; other pins can retain the configured spelling.
 fn is_foreign_token_pin(host: &str, hosts: &[String]) -> bool {
-    !host.eq_ignore_ascii_case(DEFAULT_GH_HOST)
-        && (host_allowed(host, hosts)
-            || hosts
-                .iter()
-                .any(|allowed| extension_hostname(allowed).eq_ignore_ascii_case(host)))
+    !host.eq_ignore_ascii_case(DEFAULT_GH_HOST) && host_allowed(host, hosts)
 }
 
 /// Index of a `gh auth` subcommand that, with no `--hostname`, acts on every
