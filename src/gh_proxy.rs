@@ -7084,6 +7084,7 @@ pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
             {
                 args = rest;
             }
+            _ if arg.starts_with('-') => args = rest,
             _ => return false,
         }
     }
