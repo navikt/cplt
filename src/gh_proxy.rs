@@ -183,9 +183,13 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
         guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
         agent_note: &[RESTRICTED, NOTE],
     };
+    let decoded;
     let (host, repo, qualified) = if value.contains("://") || value.starts_with("git@") {
         let (host, path) = extension_url_parts(value).ok_or_else(invalid)?;
-        (host, path.trim_matches('/').trim_end_matches(".git"), true)
+        // gh decodes the URL path before splitting it and removing one clone suffix.
+        decoded = percent_decode(path);
+        let path = decoded.trim_matches('/');
+        (host, path.strip_suffix(".git").unwrap_or(path), true)
     } else {
         let (host, repo) = split_member(value);
         (
