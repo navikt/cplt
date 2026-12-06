@@ -1150,7 +1150,7 @@ pub fn explain_exec(argv: &[String], ctx: &ExecContext) -> ExecExplain {
             &policy,
             &ctx.repo_scope,
             ctx.gh_guard.hosts.as_deref(),
-            &ctx.gh_guard.allow_extensions,
+            &[],
         );
         return match verdict {
             // `check` makes no network calls, so it cannot say which way this goes.
