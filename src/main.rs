@@ -7286,26 +7286,16 @@ fn exec_worktree_remove(mut command: std::process::Command) -> ExitCode {
         }
     };
     if let Some(sig) = status.signal() {
-        // Preserve signal death in waitpid, rather than returning a numeric exit code.
-        // SAFETY: `sig` is kernel-reported and `raise` targets the current thread.
-        unsafe {
-            let mut mask = std::mem::zeroed();
-            libc::sigemptyset(&raw mut mask);
-            libc::sigaddset(&raw mut mask, sig);
-            libc::signal(sig, libc::SIG_DFL);
-            libc::sigprocmask(libc::SIG_UNBLOCK, &raw const mask, std::ptr::null_mut());
-            libc::raise(sig);
-        }
         return ExitCode::from((128 + sig) as u8);
     }
-    if !status.success() {
+    if status.success() {
         // A closed stderr must not replace Git's exit status with a panic.
         let _ = writeln!(
             std::io::stderr(),
             "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
         );
     }
-    ExitCode::from(status.code().unwrap_or(1) as u8)
+    ExitCode::from(u8::from(!status.success()))
 }
 
 /// Run `gh auth git-credential get`: read the blank-line-terminated stdin
