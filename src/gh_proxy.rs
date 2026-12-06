@@ -7046,9 +7046,42 @@ pub fn git_subcommand_index<S: AsRef<str>>(args: &[S]) -> Option<usize> {
 /// Select the worktree removal hint only after known, nonterminal Git globals.
 /// The guard's permissive policy parser intentionally has different rules.
 /// Leave globals added after Git 2.39 to plain exec so older Git can reject them.
-pub fn is_git_worktree_remove(args: &[&str]) -> bool {
-    git_subcommand_index(args)
-        .is_some_and(|index| args[index..].starts_with(&["worktree", "remove"]))
+pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
+    while let Some((&arg, rest)) = args.split_first() {
+        match arg {
+            "worktree" => return rest.first() == Some(&"remove"),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--shallow-file" => {
+                let Some((_, tail)) = rest.split_first() else {
+                    return false;
+                };
+                args = tail;
+            }
+            "-p"
+            | "--paginate"
+            | "-P"
+            | "--no-pager"
+            | "--bare"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--no-literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks" => args = rest,
+            _ if arg.split_once('=').is_some_and(|(flag, _)| {
+                matches!(
+                    flag,
+                    "--exec-path" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                )
+            }) =>
+            {
+                args = rest;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
