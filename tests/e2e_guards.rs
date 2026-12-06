@@ -1959,6 +1959,87 @@ fn git_gate_refuses_worktree_add_and_warn_mode_passes() {
 }
 
 #[test]
+fn git_gate_worktree_remove_prints_one_hint_before_git() {
+    let temp = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["worktree", "remove", "wt"][..], 0),
+        (&["-C", ".", "worktree", "remove", "--force", "wt"][..], 42),
+        (
+            &[
+                "-C",
+                ".",
+                "--no-advice",
+                "--no-lazy-fetch",
+                "worktree",
+                "remove",
+                "wt",
+            ][..],
+            0,
+        ),
+    ] {
+        let output = worktree_remove_gate(&temp, &format!("echo 'git stderr' >&2; exit {code}"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert_eq!(
+            output.stderr,
+            b"cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]\ngit stderr\n",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn git_gate_worktree_remove_hint_ignores_other_commands_and_options() {
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        &["worktree", "list"][..],
+        &["status", "worktree", "remove", "wt"],
+        &["--version", "worktree", "remove", "wt"],
+        &["-C", ".", "--list-cmds=x", "worktree", "remove", "wt"],
+        &["--unknown", "worktree", "remove", "wt"],
+    ] {
+        let output = worktree_remove_gate(&temp, "echo 'git stderr' >&2")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"git stderr\n", "{args:?}");
+    }
+}
+
+#[test]
+fn git_gate_worktree_remove_exec_preserves_pid() {
+    let temp = tempfile::tempdir().unwrap();
+    let wrapper = worktree_remove_gate(&temp, "echo $$")
+        .args(["worktree", "remove", "wt"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wrapper_pid = wrapper.id();
+    let output = wrapper.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, format!("{wrapper_pid}\n").as_bytes());
+}
+
+fn worktree_remove_gate(temp: &tempfile::TempDir, script: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let git = temp.path().join("git");
+    std::fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cplt_cmd();
+    cmd.arg("git-gate")
+        .arg("--real-git")
+        .arg(git)
+        .arg("--")
+        .current_dir(temp.path());
+    cmd
+}
+
+#[test]
 fn cplt_worktree_add_reports_platform_or_session_requirement() {
     let output = cplt_cmd()
         .env_remove("CPLT_WORKTREE_SOCKET")

@@ -7081,6 +7081,15 @@ fn exec_real(
     } else {
         command.args(args);
     }
+    if name == "git" && gh_proxy::is_git_worktree_remove(&arg_refs) {
+        use std::io::Write;
+
+        // A closed stderr must not stop Git from running.
+        let _ = writeln!(
+            std::io::stderr(),
+            "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
+        );
+    }
     let err = command.exec();
     ui::error(&format!("Failed to exec {name}: {err}"));
     ExitCode::FAILURE

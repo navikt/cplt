@@ -326,6 +326,8 @@ directory and any `-C`, with symlinks followed; an unknown option or a `..`
 the guard can't resolve is refused. Otherwise use `cplt worktree add <name>
 <ref>` (and `cplt worktree remove <name> [--force]`) when `CPLT_WORKTREE_SOCKET` is set, on macOS or Linux, or prepare worktrees outside cplt.
 Other `git worktree` subcommands (`list`, `prune`, `remove`, ...) are allowed.
+For `git worktree remove`, the guard prints a hint to run
+`cplt worktree remove <name> [--force]` before replacing itself with Git.
 Warn mode prints the refusal and runs the command.
 
 **Aliases set for one command are refused**, also with push prevention off:
