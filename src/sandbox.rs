@@ -8455,6 +8455,36 @@ mod tests {
         );
     }
 
+    /// #1252: `ro_overlays_on_fallback` reaches the bwrap wrapper after
+    /// `prepare` when `readonly_host_tool_paths` is on, so a spawn-time
+    /// fallback to plain Landlock still warns about every overlay path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ro_overlays_on_fallback_reaches_the_wrapper() {
+        if bubblewrap::check_availability().is_none() {
+            eprintln!("skipped: bwrap not installed");
+            return;
+        }
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+        let home = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+
+        let off = test_config(&home, &[]);
+        let prepared_off = prepare(&off).expect("prepare");
+        let w_off = prepared_off.bwrap_wrapper.as_ref().expect("bwrap active");
+        assert!(
+            w_off.ro_overlays_on_fallback.is_empty(),
+            "key off must not populate ro_overlays_on_fallback"
+        );
+
+        let mut on = test_config(&home, &[]);
+        on.readonly_host_tool_paths = true;
+        let prepared_on = prepare(&on).expect("prepare");
+        let w_on = prepared_on.bwrap_wrapper.as_ref().expect("bwrap active");
+        let expected = crate::env_read_lock(|| host_tool_ro_overlays(&home, true));
+        assert!(!expected.is_empty());
+        assert_eq!(w_on.ro_overlays_on_fallback, expected);
+    }
+
     /// What a launch under Bubblewrap does with the plan: create each entry,
     /// and return what was made alongside what was refused.
     fn create_missing(config: &SandboxConfig) -> (Vec<PathBuf>, Vec<String>) {
