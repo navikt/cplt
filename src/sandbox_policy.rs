@@ -6688,19 +6688,47 @@ mod tests {
                 );
             }
         }
+        let home = tempfile::tempdir().unwrap();
+        let overlays = host_tool_ro_overlays(home.path(), true);
         for r in HOST_EXEC_APP_DIRS {
             let a = APP_DIRS
                 .iter()
                 .find(|a| a.application == r.application)
                 .unwrap();
-            if matches!(r.handling, HostExec::ReadOnly) {
-                for k in r.kinds {
-                    assert!(
-                        !a.write.contains(k),
-                        "{} {k:?} is host-executed but writable",
-                        r.application
-                    );
+            match r.handling {
+                HostExec::ReadOnly => {
+                    for k in r.kinds {
+                        assert!(
+                            !a.write.contains(k),
+                            "{} {k:?} is host-executed but writable",
+                            r.application
+                        );
+                    }
                 }
+                HostExec::Keyed(_) => {
+                    let paths: Vec<PathBuf> = r
+                        .kinds
+                        .iter()
+                        .filter_map(|k| {
+                            k.resolve(a.qualifier, a.organization, a.application, home.path())
+                        })
+                        .collect();
+                    assert!(
+                        !paths.is_empty(),
+                        "{} {:?} is keyed but resolves to no overlay path",
+                        r.application,
+                        r.kinds
+                    );
+                    for p in &paths {
+                        assert!(
+                            overlays.contains(p),
+                            "{} overlay {} missing from host_tool_ro_overlays",
+                            r.application,
+                            p.display()
+                        );
+                    }
+                }
+                HostExec::Gap(_) => {}
             }
         }
         for o in HOST_TOOL_RO_OVERLAYS {
