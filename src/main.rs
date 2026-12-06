@@ -7294,23 +7294,7 @@ fn spawn_worktree_remove(
 ) -> std::io::Result<(std::process::Child, WorktreeWaitSignals)> {
     use std::os::unix::process::CommandExt;
 
-    let mut wait_signals = WorktreeWaitSignals(Vec::with_capacity(5));
-    // Like system(3), ignore terminal interrupts while the foreground group
-    // delivers them to Git. HUP and TERM can also target the whole group. We
-    // can't distinguish those from PID-only sends portably, so never relay them.
-    for (sig, disposition) in [
-        (libc::SIGINT, libc::SIG_IGN),
-        (libc::SIGQUIT, libc::SIG_IGN),
-        (libc::SIGHUP, libc::SIG_IGN),
-        (libc::SIGTERM, libc::SIG_IGN),
-        // SIG_IGN or SA_NOCLDWAIT can discard the child's status on Linux.
-        (libc::SIGCHLD, libc::SIG_DFL),
-    ] {
-        // SAFETY: zero is valid for the sigaction out-parameter.
-        let mut previous = unsafe { std::mem::zeroed() };
-        set_gate_signal_disposition(sig, disposition, &raw mut previous)?;
-        wait_signals.0.push((sig, previous));
-    }
+    let wait_signals = WorktreeWaitSignals(Vec::new());
 
     #[cfg(target_os = "linux")]
     let last_signal = libc::SIGRTMAX();
@@ -7321,7 +7305,7 @@ fn spawn_worktree_remove(
     unsafe {
         command.pre_exec(move || {
             for sig in 1..=last_signal {
-                if matches!(sig, libc::SIGKILL | libc::SIGSTOP) {
+                if matches!(sig, libc::SIGKILL | libc::SIGSTOP | libc::SIGUSR1) {
                     continue;
                 }
                 // Linux libc reserves some signal numbers for its own use.
@@ -7334,7 +7318,7 @@ fn spawn_worktree_remove(
             }
             let mut empty = std::mem::zeroed();
             libc::sigemptyset(&raw mut empty);
-            if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) == -1 {
+            if libc::sigprocmask(libc::SIG_BLOCK, &raw const empty, std::ptr::null_mut()) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -7347,14 +7331,23 @@ fn exec_worktree_remove(mut command: std::process::Command) -> ExitCode {
     use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
 
-    let (mut child, wait_signals) = match spawn_worktree_remove(&mut command) {
+    let mut forward = GateSignalGuard::install_blocked([
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGHUP,
+        libc::SIGTERM,
+    ]);
+    forward.attach_child_and_unblock(0);
+    let (child, wait_signals) = match spawn_worktree_remove(&mut command) {
         Ok(spawned) => spawned,
         Err(err) => {
             ui::error(&format!("Failed to exec git: {err}"));
             return ExitCode::FAILURE;
         }
     };
-    let result = child.wait();
+    forward.attach_child_and_unblock(child.id() as i32);
+    let result = wait_gate_child(child);
+    drop(forward);
     drop(wait_signals);
     let status = match result {
         Ok(status) => status,
