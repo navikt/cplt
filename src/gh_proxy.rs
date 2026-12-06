@@ -268,7 +268,10 @@ fn extension_url_parts(value: &str) -> Option<(&str, &str)> {
     } else {
         authority
     };
-    let host = if let Some((host, _port)) = authority.split_once(':') {
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return None;
+        }
         host
     } else {
         authority
