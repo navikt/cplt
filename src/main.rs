@@ -6955,7 +6955,8 @@ fn run_gh_lookup(real_gh: &Path, repo: &str, args: &[&str]) -> Result<String, St
     String::from_utf8(output.stdout).map_err(|e| format!("gh printed invalid UTF-8: {e}"))
 }
 
-/// Carry out a decided [`GateEffect`], usually by replacing this process.
+/// Carry out a decided [`GateEffect`]. On success `exec` replaces this process,
+/// so the only paths that return are a refusal and a failed exec.
 fn perform_gate_effect(
     real_binary: &Path,
     name: &str,
@@ -6995,7 +6996,7 @@ fn perform_gate_effect(
     }
 }
 
-/// Run the real binary. `repo_scope` pins `GH_REPO`, which
+/// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
 /// only `gh` reads — the git guard always passes `None`. `host_pin` pins
 /// `GH_HOST` for unpinned cross-repo `gh api` reads.
 ///
@@ -7081,27 +7082,34 @@ fn exec_real(
         command.args(args);
     }
     if name == "git" && gh_proxy::is_git_worktree_remove(&arg_refs) {
-        return exec_worktree_remove(command);
+        use std::io::Write;
+
+        // A closed stderr must not stop Git from running.
+        let _ = writeln!(
+            std::io::stderr(),
+            "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
+        );
     }
     let err = command.exec();
     ui::error(&format!("Failed to exec {name}: {err}"));
     ExitCode::FAILURE
 }
 
-/// PID of the active gate child; 0 when no child is attached.
-static GATE_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// PID of the active `gh auth git-credential` child while `exec_credential_helper`
+/// is running; 0 when no child is alive.
+static CREDENTIAL_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// First termination signal received by `exec_credential_helper` (0 if none).
 static CREDENTIAL_FORWARDED_SIGNAL: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(0);
 
-const GATE_FORWARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+const CREDENTIAL_FORWARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
-extern "C" fn forward_gate_signal(sig: libc::c_int) {
+extern "C" fn forward_credential_signal(sig: libc::c_int) {
     use std::sync::atomic::Ordering;
     let _ =
         CREDENTIAL_FORWARDED_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
-    let pid = GATE_CHILD_PID.load(Ordering::SeqCst);
+    let pid = CREDENTIAL_CHILD_PID.load(Ordering::SeqCst);
     if pid > 0 {
         // SAFETY: `pid` is the live child PID stored before unblocking signals
         // and cleared before `child.wait()` reaps it, so PID reuse cannot occur.
@@ -7111,40 +7119,44 @@ extern "C" fn forward_gate_signal(sig: libc::c_int) {
     }
 }
 
-struct GateSignalGuard<const N: usize> {
-    prev_actions: [(libc::c_int, libc::sigaction); N],
+struct CredentialSignalGuard {
+    prev_actions: [(libc::c_int, libc::sigaction); 3],
     installed: bool,
     blocked: bool,
     prev_mask: libc::sigset_t,
 }
 
-impl<const N: usize> GateSignalGuard<N> {
-    fn install_blocked(signals: [libc::c_int; N]) -> Self {
+impl CredentialSignalGuard {
+    fn install_blocked() -> Self {
         use std::sync::atomic::Ordering;
-        GATE_CHILD_PID.store(0, Ordering::SeqCst);
+        CREDENTIAL_CHILD_PID.store(0, Ordering::SeqCst);
         CREDENTIAL_FORWARDED_SIGNAL.store(0, Ordering::SeqCst);
 
         // SAFETY: zeroed sigaction/sigset_t are valid C structs; sigemptyset,
         // sigaddset, sigprocmask, and sigaction are POSIX calls with valid
-        // pointers and async-signal-safe handler `forward_gate_signal`.
+        // pointers and async-signal-safe handler `forward_credential_signal`.
         unsafe {
             let mut block_set: libc::sigset_t = std::mem::zeroed();
             let mut prev_mask: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut block_set);
-            for sig in signals {
+            for sig in CREDENTIAL_FORWARDED_SIGNALS {
                 libc::sigaddset(&raw mut block_set, sig);
             }
             let blocked =
                 libc::sigprocmask(libc::SIG_BLOCK, &raw const block_set, &raw mut prev_mask) == 0;
 
             let mut new_act: libc::sigaction = std::mem::zeroed();
-            new_act.sa_sigaction = forward_gate_signal as *const () as usize;
+            new_act.sa_sigaction = forward_credential_signal as *const () as usize;
             libc::sigemptyset(&raw mut new_act.sa_mask);
             // Leave SA_RESTART unset so a blocked stdin write returns EINTR if
             // a termination signal arrives while writing the credential block.
             new_act.sa_flags = 0;
 
-            let mut prev_actions = signals.map(|sig| (sig, std::mem::zeroed()));
+            let mut prev_actions: [(libc::c_int, libc::sigaction); 3] = [
+                (CREDENTIAL_FORWARDED_SIGNALS[0], std::mem::zeroed()),
+                (CREDENTIAL_FORWARDED_SIGNALS[1], std::mem::zeroed()),
+                (CREDENTIAL_FORWARDED_SIGNALS[2], std::mem::zeroed()),
+            ];
             for (sig, old_act) in &mut prev_actions {
                 libc::sigaction(*sig, std::ptr::null(), old_act);
                 if old_act.sa_sigaction != libc::SIG_IGN {
@@ -7162,7 +7174,7 @@ impl<const N: usize> GateSignalGuard<N> {
     }
 
     fn attach_child_and_unblock(&mut self, child_pid: i32) {
-        GATE_CHILD_PID.store(child_pid, std::sync::atomic::Ordering::SeqCst);
+        CREDENTIAL_CHILD_PID.store(child_pid, std::sync::atomic::Ordering::SeqCst);
         if self.blocked {
             // SAFETY: `self.prev_mask` was initialized by `sigprocmask(SIG_BLOCK, ...)`.
             unsafe {
@@ -7177,9 +7189,9 @@ impl<const N: usize> GateSignalGuard<N> {
     }
 }
 
-impl<const N: usize> Drop for GateSignalGuard<N> {
+impl Drop for CredentialSignalGuard {
     fn drop(&mut self) {
-        GATE_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+        CREDENTIAL_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
         if self.installed {
             for (sig, old_act) in &self.prev_actions {
                 // SAFETY: `old_act` was populated by `sigaction` in `install_blocked`.
@@ -7201,189 +7213,6 @@ impl<const N: usize> Drop for GateSignalGuard<N> {
             self.blocked = false;
         }
     }
-}
-
-/// Block termination signals across spawn so none can arrive before the child PID is known.
-fn spawn_gate_child<const N: usize>(
-    command: &mut std::process::Command,
-    signals: [libc::c_int; N],
-) -> std::io::Result<(std::process::Child, GateSignalGuard<N>)> {
-    use std::os::unix::process::CommandExt;
-
-    let mut sig_guard = GateSignalGuard::install_blocked(signals);
-    let child_actions = sig_guard.prev_actions;
-    let child_mask = sig_guard.prev_mask;
-    // SAFETY: `signal` and `sigprocmask` are async-signal-safe; the captured
-    // C structs were initialized before `spawn()`.
-    unsafe {
-        command.pre_exec(move || {
-            // A terminal signal before exec must not run the parent's forwarding handler.
-            for (sig, action) in &child_actions {
-                if action.sa_sigaction != libc::SIG_IGN {
-                    libc::signal(*sig, libc::SIG_DFL);
-                }
-            }
-            if libc::sigprocmask(
-                libc::SIG_SETMASK,
-                &raw const child_mask,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
-    let child = command.spawn()?;
-    sig_guard.attach_child_and_unblock(child.id() as i32);
-    Ok((child, sig_guard))
-}
-
-fn wait_gate_child(mut child: std::process::Child) -> std::io::Result<std::process::ExitStatus> {
-    // Observe exit without reaping so the handler never signals a recycled PID.
-    loop {
-        // SAFETY: info is a valid out-parameter and WNOWAIT leaves our child unreaped.
-        let r = unsafe {
-            let mut info = std::mem::zeroed();
-            libc::waitid(
-                libc::P_PID,
-                child.id() as libc::id_t,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            GATE_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-            return child.wait();
-        }
-    }
-}
-
-fn set_gate_signal_disposition(
-    sig: libc::c_int,
-    disposition: libc::sighandler_t,
-    previous: *mut libc::sigaction,
-) -> std::io::Result<()> {
-    // SAFETY: sigaction is async-signal-safe. The action has an empty mask and
-    // callers supply SIG_DFL or SIG_IGN.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = disposition;
-        libc::sigemptyset(&raw mut action.sa_mask);
-        if libc::sigaction(sig, &raw const action, previous) == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-struct WorktreeWaitSignals(Vec<(libc::c_int, libc::sigaction)>);
-
-impl Drop for WorktreeWaitSignals {
-    fn drop(&mut self) {
-        for (sig, action) in &self.0 {
-            // SAFETY: these actions were saved by sigaction before spawning Git.
-            unsafe { libc::sigaction(*sig, action, std::ptr::null_mut()) };
-        }
-    }
-}
-
-fn spawn_worktree_remove(
-    command: &mut std::process::Command,
-) -> std::io::Result<(std::process::Child, WorktreeWaitSignals)> {
-    use std::os::unix::process::CommandExt;
-
-    let mut wait_signals = WorktreeWaitSignals(Vec::with_capacity(5));
-    // Like system(3), ignore terminal interrupts while the foreground group
-    // delivers them to Git. HUP and TERM can also target the whole group. We
-    // can't distinguish those from PID-only sends portably, so never relay them.
-    for (sig, disposition) in [
-        (libc::SIGINT, libc::SIG_IGN),
-        (libc::SIGQUIT, libc::SIG_IGN),
-        (libc::SIGHUP, libc::SIG_IGN),
-        (libc::SIGTERM, libc::SIG_IGN),
-        // SIG_IGN or SA_NOCLDWAIT can discard the child's status on Linux.
-        (libc::SIGCHLD, libc::SIG_DFL),
-    ] {
-        // SAFETY: zero is valid for the sigaction out-parameter.
-        let mut previous = unsafe { std::mem::zeroed() };
-        set_gate_signal_disposition(sig, disposition, &raw mut previous)?;
-        wait_signals.0.push((sig, previous));
-    }
-
-    #[cfg(target_os = "linux")]
-    let last_signal = libc::SIGRTMAX();
-    #[cfg(target_os = "macos")]
-    let last_signal = libc::SIGUSR2; // Darwin's highest signal number (31).
-
-    // SAFETY: the callback uses only async-signal-safe calls in the child.
-    unsafe {
-        command.pre_exec(move || {
-            for sig in 1..=last_signal {
-                if matches!(sig, libc::SIGKILL | libc::SIGSTOP) {
-                    continue;
-                }
-                // Linux libc reserves some signal numbers for its own use.
-                if let Err(err) =
-                    set_gate_signal_disposition(sig, libc::SIG_DFL, std::ptr::null_mut())
-                    && err.raw_os_error() != Some(libc::EINVAL)
-                {
-                    return Err(err);
-                }
-            }
-            let mut empty = std::mem::zeroed();
-            libc::sigemptyset(&raw mut empty);
-            if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    Ok((command.spawn()?, wait_signals))
-}
-
-fn exec_worktree_remove(mut command: std::process::Command) -> ExitCode {
-    use std::io::Write;
-    use std::os::unix::process::ExitStatusExt;
-
-    let (mut child, wait_signals) = match spawn_worktree_remove(&mut command) {
-        Ok(spawned) => spawned,
-        Err(err) => {
-            ui::error(&format!("Failed to exec git: {err}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let result = child.wait();
-    drop(wait_signals);
-    let status = match result {
-        Ok(status) => status,
-        Err(err) => {
-            ui::error(&format!("Failed to wait for git: {err}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(sig) = status.signal() {
-        // Preserve signal death in waitpid, rather than returning a numeric exit code.
-        // SAFETY: `sig` is kernel-reported and `raise` targets the current thread.
-        unsafe {
-            let mut mask = std::mem::zeroed();
-            libc::sigemptyset(&raw mut mask);
-            libc::sigaddset(&raw mut mask, sig);
-            libc::signal(sig, libc::SIG_DFL);
-            libc::sigprocmask(libc::SIG_UNBLOCK, &raw const mask, std::ptr::null_mut());
-            libc::raise(sig);
-        }
-        return ExitCode::from((128 + sig) as u8);
-    }
-    if !status.success() {
-        // A closed stderr must not replace Git's exit status with a panic.
-        let _ = writeln!(
-            std::io::stderr(),
-            "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
-        );
-    }
-    ExitCode::from(status.code().unwrap_or(1) as u8)
 }
 
 /// Run `gh auth git-credential get`: read the blank-line-terminated stdin
@@ -7408,13 +7237,35 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
     }
     command.stdin(std::process::Stdio::piped());
 
-    let (mut child, sig_guard) = match spawn_gate_child(&mut command, GATE_FORWARDED_SIGNALS) {
-        Ok(spawned) => spawned,
+    let mut sig_guard = CredentialSignalGuard::install_blocked();
+    // Restore the caller's original signal mask in the child so the temporary
+    // SIG_BLOCK around spawn() is never inherited by `gh`.
+    let child_mask = sig_guard.prev_mask;
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `sigprocmask` is async-signal-safe and `child_mask` is a
+        // plain Copy `libc::sigset_t` populated before `spawn()`.
+        unsafe {
+            command.pre_exec(move || {
+                libc::sigprocmask(
+                    libc::SIG_SETMASK,
+                    &raw const child_mask,
+                    std::ptr::null_mut(),
+                );
+                Ok(())
+            });
+        }
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(err) => {
+            drop(sig_guard);
             ui::error(&format!("Failed to exec {name}: {err}"));
             return ExitCode::FAILURE;
         }
     };
+    let child_pid = child.id();
+    sig_guard.attach_child_and_unblock(i32::try_from(child_pid).unwrap_or(0));
 
     let mut write_failed: Option<std::io::Error> = None;
     if let Some(mut child_stdin) = child.stdin.take() {
@@ -7444,7 +7295,27 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
         drop(child_stdin);
     }
 
-    let wait_res = wait_gate_child(child);
+    // Wait for exit without reaping first so CREDENTIAL_CHILD_PID can be cleared
+    // before `child.wait()` frees the PID (#724 pattern).
+    loop {
+        // SAFETY: zeroed siginfo_t is a valid out-parameter for waitid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `child_pid` is our own unreaped child; WNOWAIT leaves it for `child.wait()`.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child_pid as libc::id_t,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            CREDENTIAL_CHILD_PID.store(0, Ordering::SeqCst);
+            break;
+        }
+    }
+
+    let wait_res = child.wait();
     let forwarded_sig = CREDENTIAL_FORWARDED_SIGNAL.load(Ordering::SeqCst);
     drop(sig_guard);
 
@@ -7750,7 +7621,7 @@ fn decide_git_gate(
     }
 }
 
-/// Handle `cplt git-gate` — evaluate a git command and run the real binary if allowed.
+/// Handle `cplt git-gate` — evaluate a git command and exec the real binary if allowed.
 #[allow(clippy::too_many_arguments)] // policy flags + the baked launch facts; a struct here would only rename them
 fn run_git_gate(
     real_git: &Path,

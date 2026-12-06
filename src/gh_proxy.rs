@@ -7045,13 +7045,12 @@ pub fn git_subcommand_index<S: AsRef<str>>(args: &[S]) -> Option<usize> {
 
 /// Select the worktree removal hint only after known, nonterminal Git globals.
 /// The guard's permissive policy parser intentionally has different rules.
-/// Leave globals added after Git 2.39 to plain exec so older Git can reject them.
 pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
     while let Some((&arg, rest)) = args.split_first() {
         match arg {
             "worktree" => return rest.first() == Some(&"remove"),
             "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-            | "--shallow-file" => {
+            | "--shallow-file" | "--attr-source" => {
                 let Some((_, tail)) = rest.split_first() else {
                     return false;
                 };
@@ -7063,6 +7062,8 @@ pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
             | "--no-pager"
             | "--bare"
             | "--no-replace-objects"
+            | "--no-lazy-fetch"
+            | "--no-advice"
             | "--literal-pathspecs"
             | "--no-literal-pathspecs"
             | "--glob-pathspecs"
@@ -7072,7 +7073,12 @@ pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
             _ if arg.split_once('=').is_some_and(|(flag, _)| {
                 matches!(
                     flag,
-                    "--exec-path" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                    "--exec-path"
+                        | "--git-dir"
+                        | "--work-tree"
+                        | "--namespace"
+                        | "--config-env"
+                        | "--attr-source"
                 )
             }) =>
             {
@@ -7092,6 +7098,7 @@ fn worktree_remove_matcher_stops_at_terminal_or_unknown_options() {
         &["-C", "."],
         &["-C", "worktree", "--no-pager", "--git-dir=.git"],
         &["-c", "user.name=Git", "--exec-path=/usr/lib/git-core"],
+        &["--no-advice", "--no-lazy-fetch", "--attr-source=HEAD"],
     ] {
         assert!(is_git_worktree_remove(
             &[prefix, &["worktree", "remove", "wt"]].concat()
@@ -7120,7 +7127,13 @@ fn worktree_remove_matcher_stops_at_terminal_or_unknown_options() {
             "{option}"
         );
     }
-    assert!(!is_git_worktree_remove(&["worktree", "--help", "remove"]));
+    for args in [
+        &["status", "worktree", "remove"][..],
+        &["worktree", "list"],
+        &["worktree", "--help", "remove"],
+    ] {
+        assert!(!is_git_worktree_remove(args), "{args:?}");
+    }
 }
 
 /// The `-C` / `--git-dir` / `--work-tree` arguments of a git invocation, in
