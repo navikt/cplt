@@ -211,6 +211,15 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
         return Err(invalid());
     }
     let host = extension_hostname(host);
+    if extension_hostname(&host) != host {
+        return Err(Refusal {
+            headline: format!(
+                "GitHub host '{host}' in the extension pin would change when gh parses it."
+            ),
+            guidance: "Use a host without repeated 'www.' prefixes in -R/--repo.".to_string(),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
     if let Some(hosts) = hosts
         && !hosts
             .iter()
