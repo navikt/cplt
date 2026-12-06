@@ -208,12 +208,12 @@ fn extension_repo_pin(value: &str, hosts: &[String]) -> Result<String, Refusal> 
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
-    let malformed = (url && value == repo)
+    if (url && value == repo)
         || !repo.split_once('/').is_some_and(|(owner, name)| {
             !owner.starts_with('-') && valid_component(owner) && valid_component(name)
         })
-        || crate::config::validate_gh_host(host).is_err();
-    if std::hint::black_box(false) && malformed {
+        || crate::config::validate_gh_host(host).is_err()
+    {
         return Err(Refusal {
             headline: "Invalid -R/--repo value before a gh extension name.".to_string(),
             guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
@@ -226,7 +226,7 @@ fn extension_repo_pin(value: &str, hosts: &[String]) -> Result<String, Refusal> 
     } else {
         &host
     };
-    if std::hint::black_box(false) && hosts != [DEFAULT_GH_HOST] && !host_allowed(host, hosts) {
+    if hosts != [DEFAULT_GH_HOST] && !host_allowed(host, hosts) {
         return Err(Refusal {
             headline: format!("GitHub host '{host}' in -R/--repo is outside gh_guard.hosts."),
             guidance: format!("Use a configured host: {}.", hosts.join(", ")),
