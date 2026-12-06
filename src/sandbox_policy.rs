@@ -3607,12 +3607,6 @@ pub const HOST_EXEC_APP_DIRS: &[HostExecAppDir] = &[
     },
     HostExecAppDir {
         application: "uv",
-        kinds: &[AppDirKind::Runtime],
-        host_use: "mutation test",
-        handling: HostExec::Keyed("mutation test"),
-    },
-    HostExecAppDir {
-        application: "uv",
         kinds: &[AppDirKind::Data, AppDirKind::DataLocal],
         host_use: "`uv tool` venvs and uv-managed Pythons the host runs",
         handling: HostExec::ReadOnly,
