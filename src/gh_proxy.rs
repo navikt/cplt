@@ -230,8 +230,7 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
 }
 
 fn extension_hostname(host: &str) -> String {
-    let host = host.to_ascii_lowercase();
-    host.strip_prefix("www.").unwrap_or(&host).to_string()
+    host.to_ascii_lowercase()
 }
 
 /// A selector names a repository, not a transport endpoint. Check the raw
