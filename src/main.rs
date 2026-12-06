@@ -7089,6 +7089,7 @@ fn exec_real(
             std::io::stderr(),
             "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
         );
+        return ExitCode::from(command.status().unwrap().code().unwrap_or(1) as u8);
     }
     let err = command.exec();
     ui::error(&format!("Failed to exec {name}: {err}"));
