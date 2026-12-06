@@ -126,13 +126,13 @@ fn non_builtin_decision(command: &str, allowed: &[String]) -> Option<PolicyResul
 /// gh reads the first word after `extension exec` as the name, so nothing may
 /// precede it: a `-R`/`--repo` before the name comes back as the repository to
 /// pin through `GH_REPO`, and any other word there is refused.
-pub fn listed_extension_argv(args: &[&str]) -> Option<Result<ExtensionRun, String>> {
-    listed_extension_argv_for(args, gh_extensions())
+pub fn listed_extension_argv(args: &[&str]) -> Option<Result<ExtensionRun, Refusal>> {
+    listed_extension_argv_for(args, gh_extensions(), gh_hosts())
 }
 
 /// Refusal for a word before a listed extension's name that cannot be carried
 /// over to `gh extension exec <name>`.
-pub fn extension_flag_refusal(flag: &str) -> Refusal {
+fn extension_flag_refusal(flag: &str) -> Refusal {
     Refusal {
         headline: format!("'{flag}' before a gh extension name is not allowed."),
         guidance: "The guard runs a listed extension as 'gh extension exec <name>', where \
@@ -149,7 +149,8 @@ pub type ExtensionRun = (Vec<String>, Option<String>);
 fn listed_extension_argv_for(
     args: &[&str],
     listed: &[String],
-) -> Option<Result<ExtensionRun, String>> {
+    hosts: &[String],
+) -> Option<Result<ExtensionRun, Refusal>> {
     let root = root_command(args).0?;
     let word = args[root];
     if is_gh_builtin(word) || !listed.iter().any(|n| n == word) {
@@ -159,19 +160,84 @@ fn listed_extension_argv_for(
     let mut prefix = args[..root].iter();
     while let Some(&a) = prefix.next() {
         let value = match a {
-            "-R" | "--repo" => prefix.next().copied(),
-            _ => a
-                .strip_prefix("--repo=")
-                .or_else(|| a.strip_prefix("-R").filter(|v| !v.is_empty())),
+            "-R" | "--repo" => prefix.next().copied().unwrap_or_default(),
+            _ if a.starts_with("--repo=") => &a["--repo=".len()..],
+            _ if a.starts_with("-R") => &a["-R".len()..],
+            _ => return Some(Err(extension_flag_refusal(a))),
         };
-        match value {
-            Some(v) if !v.is_empty() => repo = Some(v.to_string()),
-            _ => return Some(Err(a.to_string())),
+        match extension_repo_pin(value, hosts) {
+            Ok(pin) => repo = Some(pin),
+            Err(refusal) => return Some(Err(refusal)),
         }
     }
     let mut out = vec!["extension".to_string(), "exec".to_string()];
     out.extend(args[root..].iter().map(ToString::to_string));
     Some(Ok((out, repo)))
+}
+
+/// Validate before turning argv into environment variables. The same host is
+/// used for the allowlist check and the eventual GH_REPO/GH_HOST pins.
+fn extension_repo_pin(value: &str, hosts: &[String]) -> Result<String, Refusal> {
+    let url = [
+        "https://",
+        "http://",
+        "ssh://",
+        "git://",
+        "git+https://",
+        "git+ssh://",
+        "git@",
+    ]
+    .iter()
+    .any(|prefix| value.starts_with(prefix));
+    let normalized;
+    let value = if url {
+        // gh also accepts full repository URLs via GH_REPO. Convert those to
+        // the same spelling that exec_real can use to pin GH_HOST.
+        let remote = value.split(['?', '#']).next().unwrap_or_default();
+        let remote = remote.strip_prefix("git+").unwrap_or(remote);
+        let git_url = remote.strip_prefix("git://").map(|r| format!("ssh://{r}"));
+        normalized = crate::trust::normalize_remote_url(git_url.as_deref().unwrap_or(remote));
+        normalized.as_str()
+    } else {
+        value
+    };
+    let (host, repo) = split_member(value);
+    let valid_component = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if (url && value == repo)
+        || !repo.split_once('/').is_some_and(|(owner, name)| {
+            !owner.starts_with('-') && valid_component(owner) && valid_component(name)
+        })
+        || crate::config::validate_gh_host(host).is_err()
+    {
+        return Err(Refusal {
+            headline: "Invalid -R/--repo value before a gh extension name.".to_string(),
+            guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
+    let host = host.to_ascii_lowercase();
+    let host = if url {
+        host.strip_prefix("www.").unwrap_or(&host)
+    } else {
+        &host
+    };
+    if hosts != [DEFAULT_GH_HOST] && !host_allowed(host, hosts) {
+        return Err(Refusal {
+            headline: format!("GitHub host '{host}' in -R/--repo is outside gh_guard.hosts."),
+            guidance: format!("Use a configured host: {}.", hosts.join(", ")),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
+    if value == repo {
+        Ok(repo.to_string())
+    } else {
+        Ok(format!("{host}/{repo}"))
+    }
 }
 
 /// The GitHub hosts the guard accepts; `["github.com"]` unless configured.
@@ -3838,6 +3904,9 @@ fn gate_decision(
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
+    if let Some(Err(refusal)) = listed_extension_argv_for(args, gh_extensions(), hosts) {
+        return Err(refusal);
+    }
     if let Some(flag) = misplaced_flag(args) {
         return Err(Refusal {
             headline: format!("'{flag}' before the gh subcommand is not allowed."),
@@ -3847,9 +3916,6 @@ fn gate_decision(
                 .to_string(),
             agent_note: &[RESTRICTED, NOTE],
         });
-    }
-    if let Some(Err(flag)) = listed_extension_argv(args) {
-        return Err(extension_flag_refusal(&flag));
     }
     let Some(cmd) = parse_command(args) else {
         // No command parsed — this happens for `gh --help`, `gh --version`, `gh help`, etc.
@@ -8809,7 +8875,7 @@ mod tests {
     #[test]
     fn listed_extension_argv_puts_the_name_first() {
         let listed = vec!["dash".to_string()];
-        let run = |a: &[&str]| listed_extension_argv_for(a, &listed);
+        let run = |a: &[&str]| listed_extension_argv_for(a, &listed, gh_hosts());
         let ok = |a: &[&str], repo: Option<&str>| {
             let (argv, r) = run(a).unwrap().unwrap();
             assert_eq!(argv[..3], ["extension", "exec", "dash"], "{a:?}");
@@ -8820,6 +8886,14 @@ mod tests {
         ok(&["-Rfoo/bar", "dash"], Some("foo/bar"));
         ok(&["--repo=o/r", "dash"], Some("o/r"));
         ok(&["--repo", "o/r", "dash"], Some("o/r"));
+        ok(
+            &["--repo=custom.example/Owner/Repo", "dash"],
+            Some("custom.example/Owner/Repo"),
+        );
+        ok(
+            &["--repo=https://GitHub.COM/Owner/Repo.git", "dash"],
+            Some("github.com/Owner/Repo"),
+        );
         for a in [
             &["--", "dash"][..],
             &["-h", "x", "dash"],
@@ -8830,6 +8904,53 @@ mod tests {
         }
         assert!(run(&["pr", "list"]).is_none());
         assert!(run(&["other"]).is_none());
+    }
+
+    #[test]
+    fn listed_extension_refuses_malformed_repo_values() {
+        let listed = vec!["dash".to_string()];
+        for args in [
+            &["-R=o/r", "dash"][..],
+            &["-R", "--", "dash"],
+            &["-R", "", "dash"],
+            &["--repo", "--", "dash"],
+            &["--repo=", "dash"],
+            &["-R", "owner", "dash"],
+            &["--repo=/repo", "dash"],
+            &["--repo=host/owner/", "dash"],
+            &["--repo=host/owner/repo/extra", "dash"],
+            &["-R=o/r", "-R", "o/r", "dash"],
+        ] {
+            let refusal = listed_extension_argv_for(args, &listed, gh_hosts())
+                .unwrap()
+                .expect_err(&format!("{args:?}"));
+            assert!(refusal.headline.contains("Invalid -R/--repo"), "{args:?}");
+            assert!(refusal.guidance.contains("OWNER/REPO"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn listed_extension_refuses_repos_outside_configured_hosts() {
+        let listed = vec!["dash".to_string()];
+        let hosts = vec!["ghe.example".to_string()];
+        let run = |args: &[&str]| listed_extension_argv_for(args, &listed, &hosts).unwrap();
+        for args in [
+            &["-R", "other.example/Owner/Repo", "dash"][..],
+            &["--repo=https://other.example/Owner/Repo", "dash"],
+            &[
+                "--repo=other.example/Owner/Repo",
+                "-Rghe.example/o/r",
+                "dash",
+            ],
+            &["-R", "Owner/Repo", "dash"],
+        ] {
+            let refusal = run(args).expect_err(&format!("{args:?}"));
+            assert!(refusal.headline.contains("outside gh_guard.hosts"));
+        }
+        let (_, repo) = run(&["-RGHE.Example/Owner/Repo", "dash"]).unwrap();
+        let repo = repo.unwrap();
+        assert_eq!(repo, "ghe.example/Owner/Repo");
+        assert_eq!(pin_host(&repo), "ghe.example");
     }
 
     #[test]

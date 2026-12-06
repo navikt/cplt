@@ -6842,10 +6842,10 @@ fn decide_gh_gate(
         }
         // Fail closed: a plain exec of `gh <flag> <name>` could run a same-named alias.
         Ok(_) if matches!(extension, Some(Err(_))) => {
-            let Some(Err(flag)) = extension else {
+            let Some(Err(refusal)) = extension else {
                 unreachable!()
             };
-            refusal_effect(policy.mode, gh_proxy::extension_flag_refusal(&flag))
+            refusal_effect(policy.mode, refusal)
         }
         Ok((approval, None)) if matches!(extension, Some(Ok(_))) => {
             let Some(Ok((args, repo))) = extension else {
