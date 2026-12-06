@@ -1958,6 +1958,92 @@ fn git_gate_refuses_worktree_add_and_warn_mode_passes() {
     assert!(ok, "git worktree list should be allowed");
 }
 
+fn worktree_remove_gate(temp: &tempfile::TempDir, script: &str) -> std::process::Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let git = temp.path().join("git");
+    std::fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cplt_cmd();
+    cmd.arg("git-gate")
+        .arg("--real-git")
+        .arg(git)
+        .args(["--", "-C", ".", "worktree", "remove", "wt"])
+        .current_dir(temp.path());
+    cmd
+}
+
+#[test]
+fn git_gate_worktree_remove_prints_one_hint_on_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = worktree_remove_gate(&temp, "echo 'git: removal failed' >&2; exit 42")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.stderr,
+        b"git: removal failed\ncplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]\n"
+    );
+}
+
+#[test]
+fn git_gate_worktree_remove_prints_no_hint_on_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = worktree_remove_gate(&temp, "exit 0").output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
+fn git_gate_worktree_remove_preserves_failure_exit_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = worktree_remove_gate(&temp, "exit 42").output().unwrap();
+    assert_eq!(output.status.code(), Some(42));
+}
+
+#[test]
+fn git_gate_worktree_remove_forwards_signals_and_preserves_signal_death() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    for (name, sig) in [
+        ("TERM", libc::SIGTERM),
+        ("HUP", libc::SIGHUP),
+        ("INT", libc::SIGINT),
+        ("QUIT", libc::SIGQUIT),
+    ] {
+        let mut wrapper = worktree_remove_gate(
+            &temp,
+            &format!("trap 'kill -KILL $$' {name}\necho $$\nread -r line"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let wrapper_pid = wrapper.id();
+        let mut ready = String::new();
+        BufReader::new(wrapper.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let git_pid: u32 = ready.trim().parse().unwrap();
+
+        // SAFETY: the wrapper is our own unreaped subprocess.
+        assert_eq!(unsafe { libc::kill(wrapper_pid as i32, sig) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wrapper.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // EOF releases the fake git even if forwarding failed.
+        let output = wrapper.wait_with_output().unwrap();
+        assert_ne!(git_pid, wrapper_pid);
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{name}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    }
+}
+
 #[test]
 fn cplt_worktree_add_reports_platform_or_session_requirement() {
     let output = cplt_cmd()
