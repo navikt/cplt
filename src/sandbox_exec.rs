@@ -3075,20 +3075,28 @@ mod child_pid_tests {
     }
 
     fn check_forwarded_signals(case: &str) {
+        use std::os::unix::process::CommandExt;
+
         let home = tempfile::tempdir().unwrap();
         let mut cmd = signal_test_command("signal_supervisor");
-        if case == "ignored-hup" {
-            use std::os::unix::process::CommandExt;
-
-            // SAFETY: signal is async-signal-safe and changes only the forked fixture.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+        let hup_disposition = if case == "ignored-hup" {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: signal is async-signal-safe and changes only the forked fixture.
+        unsafe {
+            cmd.pre_exec(move || {
+                for (signal, disposition) in [
+                    (libc::SIGHUP, hup_disposition),
+                    (libc::SIGTERM, libc::SIG_DFL),
+                ] {
+                    if libc::signal(signal, disposition) == libc::SIG_ERR {
                         return Err(std::io::Error::last_os_error());
                     }
-                    Ok(())
-                });
-            }
+                }
+                Ok(())
+            });
         }
         let output = cmd
             .env("CPLT_SIGNAL_TEST_CASE", case)
