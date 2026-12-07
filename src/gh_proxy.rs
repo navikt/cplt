@@ -2727,7 +2727,7 @@ fn valid_api_ident(segment: &str) -> bool {
 /// Allowlist of `repos/{owner}/{repo}/...` sub-paths permitted for cross-repo
 /// REST GET reads (code and project data only; secrets, hooks, advisories,
 /// collaborators, traffic, and environment secrets/variables stay scoped to the
-/// startup repository).
+/// repositories in the configured scope).
 fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
     let valid_tail = |tail: &[&str]| !tail.is_empty() && tail.iter().all(|s| valid_api_ident(s));
 
@@ -2747,7 +2747,11 @@ fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
         | ["deployments"]
         | ["environments"] => true,
         ["commits", sha] => valid_api_ident(sha),
-        ["commits", sha, "check-runs" | "status" | "statuses"] => valid_api_ident(sha),
+        [
+            "commits",
+            sha,
+            "check-runs" | "status" | "statuses" | "comments" | "pulls",
+        ] => valid_api_ident(sha),
         ["compare", tail @ ..] => valid_tail(tail),
         ["contents", tail @ ..] | ["releases", tail @ ..] => {
             tail.iter().all(|s| valid_api_ident(s))
@@ -2755,10 +2759,14 @@ fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
         ["git", "blobs" | "trees" | "commits" | "tags", tail @ ..] => valid_tail(tail),
         ["git", "refs", tail @ ..] => tail.iter().all(|s| valid_api_ident(s)),
         ["branches", branch] => valid_api_ident(branch),
+        ["issues" | "pulls", "comments", id] => valid_api_ident(id),
         ["pulls", n] => valid_api_ident(n),
         ["pulls", n, "files" | "commits" | "reviews" | "comments"] => valid_api_ident(n),
+        ["pulls", n, "reviews", id] | ["pulls", n, "reviews", id, "comments"] => {
+            valid_api_ident(n) && valid_api_ident(id)
+        }
         ["issues", n] => valid_api_ident(n),
-        ["issues", n, "comments" | "events" | "timeline"] => valid_api_ident(n),
+        ["issues", n, "comments" | "events" | "timeline" | "labels"] => valid_api_ident(n),
         ["actions", "runs"] | ["actions", "workflows"] => true,
         ["actions", "runs", id] => valid_api_ident(id),
         ["actions", "runs", id, "jobs" | "logs"] => valid_api_ident(id),
@@ -15747,6 +15755,114 @@ mod tests {
     }
 
     #[test]
+    fn api_cross_repo_comment_and_review_reads() {
+        let scope = ["holyjak/cplt".to_string()];
+        let default_policy = GatePolicy::default();
+        let write_policy = GatePolicy {
+            allow_api_write: true,
+            ..GatePolicy::default()
+        };
+        let mut refused_reads = Vec::new();
+
+        for path in [
+            "issues/comments/7438342482",
+            "pulls/comments/42",
+            "pulls/1/reviews/42",
+            "pulls/1/reviews/42/comments",
+            "commits/abc123/comments",
+            "commits/abc123/pulls",
+            "issues/1/labels",
+        ] {
+            let upstream = format!("repos/navikt/cplt/{path}");
+            let startup = format!("repos/holyjak/cplt/{path}");
+            match gate_with_repo_scope(&["api", &upstream], &default_policy, &scope, None) {
+                Ok(approval) => {
+                    assert_eq!(approval.repo_scope, None, "{upstream}");
+                    assert_eq!(
+                        approval.host_pin.as_deref(),
+                        Some("github.com"),
+                        "{upstream}"
+                    );
+                }
+                Err(err) => refused_reads.push(format!("{upstream}: {err}")),
+            }
+            for method in ["POST", "PATCH", "PUT", "DELETE"] {
+                let cross_repo = ["api", &upstream, "-X", method];
+                for policy in [&default_policy, &write_policy] {
+                    assert!(
+                        gate_with_repo_scope(&cross_repo, policy, &scope, None).is_err(),
+                        "allowed cross-repo {method} {upstream}"
+                    );
+                }
+                let in_scope = ["api", &startup, "--method", method];
+                assert!(
+                    gate_with_repo_scope(&in_scope, &default_policy, &scope, None).is_err(),
+                    "allowed {method} {startup} by default"
+                );
+                let result = gate_with_repo_scope(&in_scope, &write_policy, &scope, None);
+                if method == "DELETE" {
+                    assert!(result.is_err(), "allowed in-scope DELETE {startup}");
+                } else {
+                    let approval = result
+                        .unwrap_or_else(|e| panic!("refused in-scope {method} {startup}: {e}"));
+                    assert_eq!(
+                        approval.repo_scope.as_deref(),
+                        Some("github.com/holyjak/cplt")
+                    );
+                }
+            }
+        }
+        assert!(refused_reads.is_empty(), "{}", refused_reads.join("\n"));
+
+        let endpoint =
+            "https://api.github.com/repos/navikt/cplt/pulls/1/reviews/%34%32/comments/?per_page=5";
+        assert!(
+            gate_with_repo_scope(
+                &["api", endpoint, "--method=get", "-f", "page=2"],
+                &default_policy,
+                &scope,
+                None,
+            )
+            .is_ok()
+        );
+        for args in [
+            &["api", endpoint, "-f", "page=2"][..],
+            &["api", endpoint, "-X", "GET", "--input=-"],
+            &["api", endpoint, "-X", "GET", "--method=POST"],
+            &[
+                "api",
+                endpoint,
+                "-X",
+                "GET",
+                "-H",
+                "X-HTTP-Method-Override: PATCH",
+            ],
+        ] {
+            assert!(
+                gate_with_repo_scope(args, &write_policy, &scope, None).is_err(),
+                "{args:?}"
+            );
+        }
+        for path in [
+            "issues/comments/%2F42",
+            "pulls/comments/42%2F",
+            "pulls/1/reviews/..",
+            "pulls/1/reviews/%2e%2e/comments",
+            "pulls/1/reviews//comments",
+            "pulls/1//reviews/42",
+            "commits//comments",
+            "commits/abc%2F123/pulls",
+            "issues//labels",
+        ] {
+            let endpoint = format!("repos/navikt/cplt/{path}");
+            assert!(
+                gate_with_repo_scope(&["api", &endpoint], &write_policy, &scope, None).is_err(),
+                "allowed malformed path {endpoint}"
+            );
+        }
+    }
+
+    #[test]
     fn api_cross_repo_get_reads_and_refusals() {
         let scope = ["navikt/cplt".to_string()];
         let default_policy = GatePolicy::default();
@@ -15926,6 +16042,7 @@ mod tests {
             &["api", "-X", "PUT", "repos/navikt/cplt/pulls/1/merge"],
             &["api", "repos/x/y/merges", "-f", "base=main"],
             &["api", "repos/x/y/pulls/1/merge"],
+            &["api", "repos/x/y/pulls/1/requested_reviewers"],
             &["api", "repos/x/y/secret-scanning/alerts"],
             &["api", "repos/x/y/hooks"],
             &["api", "repos/x/y/security-advisories"],
