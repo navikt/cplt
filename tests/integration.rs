@@ -6980,6 +6980,107 @@ public class T2 {
     }
 
     #[test]
+    fn real_profile_scopes_graalvm_signal_semaphore() {
+        require_sandbox!();
+        let Some(py) = common::sandbox_python3() else {
+            return;
+        };
+        let project = fs::canonicalize(".").unwrap();
+        let home = home_dir();
+        let profile = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            profile.path(),
+            generate_profile(&default_opts(&project, &home), &[]),
+        )
+        .unwrap();
+
+        // The outer interpreter owns a real host semaphore. Opening a nonexistent
+        // name would only prove ENOENT, not that Seatbelt enforces the boundary.
+        let probe = r"
+import subprocess, sys
+setup = r'''
+import ctypes, errno, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+lib.sem_open.restype = ctypes.c_void_p
+lib.sem_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+lib.sem_unlink.argtypes = [ctypes.c_char_p]
+for op in ('sem_close', 'sem_post', 'sem_trywait'):
+    getattr(lib, op).argtypes = [ctypes.c_void_p]
+FAILED = ctypes.c_void_p(-1).value
+
+def check(result, operation):
+    assert result == 0, (operation, ctypes.get_errno())
+'''
+exec(setup)
+
+child = setup + r'''
+name = ('/cSunMiscSignal-' + str(os.getpid())).encode()
+handle = lib.sem_open(name, os.O_CREAT | os.O_EXCL, ctypes.c_uint(0o600), ctypes.c_uint(0))
+assert handle != FAILED, ('create signal semaphore', ctypes.get_errno())
+try:
+    check(lib.sem_unlink(name), 'unlink signal semaphore')
+    check(lib.sem_post(handle), 'post signal semaphore')
+    # Nonblocking wait consumes the posted permit without risking a hung test.
+    check(lib.sem_trywait(handle), 'wait signal semaphore')
+finally:
+    lib.sem_close(handle)
+    lib.sem_unlink(name)
+
+for name in sys.argv[1:]:
+    handle = lib.sem_open(name.encode(), 0)
+    error = ctypes.get_errno()
+    if handle != FAILED:
+        lib.sem_close(handle)
+        raise AssertionError(('host semaphore unexpectedly accessible', name))
+    assert error in (errno.EACCES, errno.EPERM), (name, error)
+print('SIGNAL_SEMAPHORE_OK; HOST_SEMAPHORES_DENIED')
+'''
+
+# Include near-misses to enforce both anchors and the numeric-only PID suffix.
+pid = str(os.getpid())
+names = [('/cplt-' + pid).encode(),
+         ('/xcSunMiscSignal-' + pid).encode(),
+         ('/cSunMiscSignal-' + pid + 'x').encode(),
+         ('/cSunMiscSignal-x' + pid).encode()]
+handles = []
+try:
+    for name in names:
+        handle = lib.sem_open(name, os.O_CREAT | os.O_EXCL, ctypes.c_uint(0o600), ctypes.c_uint(0))
+        assert handle != FAILED, ('create host semaphore', name, ctypes.get_errno())
+        handles.append((name, handle))
+    result = subprocess.run(
+        ['/usr/bin/sandbox-exec', '-f', sys.argv[1], sys.executable, '-I', '-c',
+         child] + [n.decode() for n in names],
+        capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    print(result.stdout, end='')
+finally:
+    for name, handle in handles:
+        lib.sem_close(handle)
+        lib.sem_unlink(name)
+";
+        let command = format!(
+            "{py} -I -c '{}' '{}'",
+            probe.replace('\'', "'\\''"),
+            profile.path().to_str().unwrap().replace('\'', "'\\''"),
+        );
+        let output = common::native_cmd(Path::new("/bin/sh"))
+            .args(["-c", &command])
+            .output()
+            .expect("failed to run semaphore probe");
+        assert!(
+            output.status.success(),
+            "semaphore probe failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("SIGNAL_SEMAPHORE_OK; HOST_SEMAPHORES_DENIED")
+        );
+    }
+
+    #[test]
     fn real_profile_allows_jvm_attach_socket_in_tmp() {
         let Some(py) = crate::common::sandbox_python3() else {
             return;

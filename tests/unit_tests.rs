@@ -779,6 +779,20 @@ fn sbpl_path_allows_normal_path() {
 // ============================================================
 
 #[test]
+fn profile_scopes_graalvm_signal_semaphore() {
+    let profile = generate_profile(&base_profile_options(), &[]);
+    assert!(
+        profile.contains(
+            r#"(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))"#
+        )
+    );
+    assert!(
+        !profile.contains("(allow ipc-posix-sem)"),
+        "unrelated host semaphores must remain denied"
+    );
+}
+
+#[test]
 fn profile_contains_deny_default() {
     let p = generate_profile(
         &SandboxConfig {
