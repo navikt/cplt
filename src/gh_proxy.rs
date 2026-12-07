@@ -2727,7 +2727,7 @@ fn valid_api_ident(segment: &str) -> bool {
 /// Allowlist of `repos/{owner}/{repo}/...` sub-paths permitted for cross-repo
 /// REST GET reads (code and project data only; secrets, hooks, advisories,
 /// collaborators, traffic, and environment secrets/variables stay scoped to the
-/// startup repository).
+/// repositories in the configured scope).
 fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
     let valid_tail = |tail: &[&str]| !tail.is_empty() && tail.iter().all(|s| valid_api_ident(s));
 
@@ -2761,11 +2761,7 @@ fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
         ["branches", branch] => valid_api_ident(branch),
         ["issues" | "pulls", "comments", id] => valid_api_ident(id),
         ["pulls", n] => valid_api_ident(n),
-        [
-            "pulls",
-            n,
-            "files" | "commits" | "reviews" | "comments" | "requested_reviewers",
-        ] => valid_api_ident(n),
+        ["pulls", n, "files" | "commits" | "reviews" | "comments"] => valid_api_ident(n),
         ["pulls", n, "reviews", id] | ["pulls", n, "reviews", id, "comments"] => {
             valid_api_ident(n) && valid_api_ident(id)
         }
@@ -15773,7 +15769,6 @@ mod tests {
             "pulls/comments/42",
             "pulls/1/reviews/42",
             "pulls/1/reviews/42/comments",
-            "pulls/1/requested_reviewers",
             "commits/abc123/comments",
             "commits/abc123/pulls",
             "issues/1/labels",
@@ -15855,7 +15850,6 @@ mod tests {
             "pulls/1/reviews/%2e%2e/comments",
             "pulls/1/reviews//comments",
             "pulls/1//reviews/42",
-            "pulls//requested_reviewers",
             "commits//comments",
             "commits/abc%2F123/pulls",
             "issues//labels",
@@ -16048,6 +16042,7 @@ mod tests {
             &["api", "-X", "PUT", "repos/navikt/cplt/pulls/1/merge"],
             &["api", "repos/x/y/merges", "-f", "base=main"],
             &["api", "repos/x/y/pulls/1/merge"],
+            &["api", "repos/x/y/pulls/1/requested_reviewers"],
             &["api", "repos/x/y/secret-scanning/alerts"],
             &["api", "repos/x/y/hooks"],
             &["api", "repos/x/y/security-advisories"],

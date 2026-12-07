@@ -493,12 +493,13 @@ cplt config set --force gh_guard.allow_api_write true
 REST `GET` requests (including `-X GET` with `-f`/`-F` query parameters, without `--input`) are allowed cross-repo on:
 
 - `/repos/{owner}/{repo}` (repo root) and these code/project sub-paths only:
-  - `commits`, `commits/{sha}` and its `check-runs`, `status`, `statuses`
+  - `commits`, `commits/{sha}` and its `check-runs`, `status`, `statuses`, `comments`, `pulls`
   - `compare/*`, `contents/*`, `readme`
   - `git/{blobs,trees,commits,refs,tags}/*`
   - `branches`, `branches/{b}`, `tags`, `releases`, `releases/*`
   - `pulls`, `pulls/{n}` and its `files`, `commits`, `reviews`, `comments`
-  - `issues`, `issues/{n}` and its `comments`, `events`, `timeline`
+  - `pulls/comments/{id}`, `pulls/{n}/reviews/{id}` and its `comments`
+  - `issues`, `issues/{n}` and its `comments`, `events`, `timeline`, `labels`, plus `issues/comments/{id}`
   - `labels`, `milestones`, `languages`, `topics`, `contributors`
   - `actions/runs`, `actions/runs/{id}` and its `jobs`, `logs`
   - `actions/workflows`, `actions/workflows/{id}/runs`
@@ -650,17 +651,14 @@ dependencies or upstream issues.
 
 Raw `gh api` can reach any REST endpoint — including repository secrets,
 webhooks, security advisories, org audit logs, and user events — so cross-repo
-reads are restricted to an explicit allowlist of code and project endpoints
-(`is_allowed_cross_repo_subpath` in `src/gh_proxy.rs`). That includes reads of
-individual issue and pull request comments, individual reviews and their
-comments, requested reviewers, issue labels, and a commit's comments and
-associated pull requests. For example:
+reads are restricted to the code and project endpoints listed under
+[API scope enforcement](#api-scope-enforcement). For example:
 
 ```sh
 gh api repos/navikt/cplt/issues/comments/7438342482
 ```
 
-All other repository paths and all writes stay scoped to the startup repository.
+All other repository paths and all writes stay limited to repositories in the configured scope.
 
 ## Error messages
 
