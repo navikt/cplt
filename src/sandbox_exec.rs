@@ -1925,7 +1925,14 @@ fn install_signal_forwarding(child_pid: i32) {
                 #[cfg(target_os = "linux")]
                 let errno = libc::__errno_location();
                 let saved_errno = *errno;
-                libc::kill(pid, sig);
+                libc::kill(
+                    pid,
+                    if sig == libc::SIGHUP {
+                        libc::SIGTERM
+                    } else {
+                        sig
+                    },
+                );
                 *errno = saved_errno;
             }
             CHILD_PID.store(FORWARDED, SeqCst);
