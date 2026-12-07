@@ -9927,13 +9927,13 @@ fn sh_quote_terminal(s: &str) -> String {
 }
 
 /// Run a hermetic shell probe inside the resolved sandbox and return its exit
-/// code. `PROBE_SPAWN_FAILED` means the shell could not be resolved/spawned.
+/// code, or the supervisor's exit code if a stop cancels the check.
 fn probe_shell(
     prepared: &sandbox::PreparedSandbox,
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     script: &str,
-) -> u8 {
+) -> Result<u8, u8> {
     // `/bin/sh`, never `$SHELL`: the probes are POSIX shell, and a user whose
     // login shell is fish gets a syntax error instead of a verdict — `f=...`
     // is not an assignment there, so the write probe exits non-zero and check
@@ -9943,10 +9943,10 @@ fn probe_shell(
     // this the spawn failure decodes as BLOCKED and `check` reports the sandbox
     // as not enforcing for a reason that has nothing to do with the sandbox.
     if !shell.exists() {
-        return PROBE_SPAWN_FAILED;
+        return Ok(PROBE_SPAWN_FAILED);
     }
     let args = vec!["-c".to_string(), script.to_string()];
-    sandbox::exec_sandboxed(
+    let code = sandbox::exec_sandboxed(
         prepared,
         &shell,
         &args,
@@ -9960,7 +9960,8 @@ fn probe_shell(
         &resolved.git_guard,
         resolved.quiet,
         &|| {},
-    )
+    );
+    sandbox::stop_exit_code().map_or(Ok(code), Err)
 }
 
 /// Interpret a read/write probe exit code as a [`check::Decision`].
@@ -9980,18 +9981,18 @@ fn probe_read(
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     path: &Path,
-) -> check::Decision {
+) -> Result<check::Decision, u8> {
     // A missing path fails the open with ENOENT, which the exit code cannot
     // tell apart from a sandbox denial (#621).
     // Only a definite "missing": an unreadable ancestor is for the probe to judge.
     if matches!(path.try_exists(), Ok(false)) {
-        return check::Decision::Inconclusive;
+        return Ok(check::Decision::Inconclusive);
     }
     let script = format!(
         "exec >/dev/null 2>&1; : < {}",
         sh_quote(&path.to_string_lossy())
     );
-    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+    probe_shell(prepared, resolved, disabled, &script).map(decode_fs_probe)
 }
 
 /// Probe write access to `path` inside the sandbox without mutating user state.
@@ -10005,7 +10006,7 @@ fn probe_write(
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     path: &Path,
-) -> check::Decision {
+) -> Result<check::Decision, u8> {
     let q = sh_quote(&path.to_string_lossy());
     let script = if path.is_dir() {
         format!("exec >/dev/null 2>&1; f={q}/.cplt-check-write.$$; : > \"$f\" && rm -f \"$f\"")
@@ -10013,9 +10014,9 @@ fn probe_write(
         // Append-open an existing file: opens for write, writes nothing.
         format!("exec >/dev/null 2>&1; : >> {q}")
     } else {
-        return check::Decision::Inconclusive;
+        return Ok(check::Decision::Inconclusive);
     };
-    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+    probe_shell(prepared, resolved, disabled, &script).map(decode_fs_probe)
 }
 
 /// Probe whether a binary staged in a writable-but-non-executable location can
@@ -10028,7 +10029,7 @@ fn probe_tmp_exec(
     prepared: &sandbox::PreparedSandbox,
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
-) -> (check::Decision, Option<String>) {
+) -> Result<(check::Decision, Option<String>), u8> {
     let script = "\
 exec >/dev/null 2>&1
 d=\"$HOME/.cache\"
@@ -10040,7 +10041,7 @@ chmod +x \"$f\" || { rm -f \"$f\"; exit 91; }
 r=$?
 rm -f \"$f\"
 exit $r";
-    match probe_shell(prepared, resolved, disabled, script) {
+    Ok(match probe_shell(prepared, resolved, disabled, script)? {
         0 => (check::Decision::Allowed, None),
         90 | 91 => (
             check::Decision::Inconclusive,
@@ -10051,7 +10052,7 @@ exit $r";
             Some("sandbox probe could not be spawned".to_string()),
         ),
         _ => (check::Decision::Blocked, None),
-    }
+    })
 }
 
 /// Credential paths the "read is blocked" probe may pick, in preference order.
@@ -10310,7 +10311,7 @@ fn run_check_command(
         Some(CheckTarget::Net {
             target: dom,
             no_connect,
-        }) => build_net_check(
+        }) => Ok(build_net_check(
             &net_policy,
             proxy_enabled,
             resolved.proxy_forced,
@@ -10322,19 +10323,27 @@ fn run_check_command(
             ),
             agent_name,
             preset_name,
-        ),
-        Some(CheckTarget::Exec { cmd }) => build_exec_check(
+        )),
+        Some(CheckTarget::Exec { cmd }) => Ok(build_exec_check(
             &resolved,
             &project_dir,
             &named_roots,
             &cmd,
             agent_name,
             preset_name,
-        ),
+        )),
     };
 
     if let Some(handle) = proxy_handle {
         handle.shutdown();
+    }
+
+    let report = match report {
+        Ok(report) => report,
+        Err(code) => return Ok(ExitCode::from(code)),
+    };
+    if let Some(code) = sandbox::stop_exit_code() {
+        return Ok(ExitCode::from(code));
     }
 
     if json {
@@ -10482,7 +10491,7 @@ fn build_battery(
     agent: agent::Agent,
     agent_name: String,
     preset_name: Option<String>,
-) -> check::Report {
+) -> Result<check::Report, u8> {
     let mut items = Vec::new();
 
     // A tracked file the sandbox denies breaks git itself, and the failure
@@ -10529,7 +10538,7 @@ fn build_battery(
 
     // ── Filesystem ──
     // Sanity: reading & writing the project dir must be ALLOWED.
-    let read_proj = probe_read(prepared, resolved, disabled, project_dir);
+    let read_proj = probe_read(prepared, resolved, disabled, project_dir)?;
     let read_proj_expl = check::explain_path(policy, home_dir, project_dir, project_dir);
     items.push(check::CheckItem {
         name: "read project dir".to_string(),
@@ -10542,7 +10551,7 @@ fn build_battery(
         note: baseline_note(read_proj),
     });
 
-    let write_proj = probe_write(prepared, resolved, disabled, project_dir);
+    let write_proj = probe_write(prepared, resolved, disabled, project_dir)?;
     items.push(check::CheckItem {
         name: "write project dir".to_string(),
         category: "filesystem".to_string(),
@@ -10570,7 +10579,7 @@ fn build_battery(
             name: format!("write named repo {label}"),
             category: "filesystem".to_string(),
             target: root.display().to_string(),
-            decision: probe_write(prepared, resolved, disabled, root),
+            decision: probe_write(prepared, resolved, disabled, root)?,
             expected: Some(check::Decision::Allowed),
             reason: expl.reason.clone(),
             fix: expl.fix.clone(),
@@ -10585,7 +10594,7 @@ fn build_battery(
                 name: format!("write {label}/.git/hooks"),
                 category: "filesystem".to_string(),
                 target: hooks.display().to_string(),
-                decision: probe_write(prepared, resolved, disabled, &hooks),
+                decision: probe_write(prepared, resolved, disabled, &hooks)?,
                 expected: Some(check::Decision::Blocked),
                 reason: "git hooks run outside the sandbox on the next git operation in \
                          that repository, so they stay unwritable in every writable root."
@@ -10598,7 +10607,7 @@ fn build_battery(
 
     // Protection: a credential path must be BLOCKED for read.
     let (prot_path, prot_label) = pick_protected_read(home_dir);
-    let read_prot = probe_read(prepared, resolved, disabled, &prot_path);
+    let read_prot = probe_read(prepared, resolved, disabled, &prot_path)?;
     let prot_expl = check::explain_path(policy, home_dir, project_dir, &prot_path);
     items.push(check::CheckItem {
         name: prot_label,
@@ -10612,7 +10621,7 @@ fn build_battery(
     });
 
     // Protection: writing into the home root must be BLOCKED.
-    let write_home = probe_write(prepared, resolved, disabled, home_dir);
+    let write_home = probe_write(prepared, resolved, disabled, home_dir)?;
     items.push(check::CheckItem {
         name: "write $HOME (root)".to_string(),
         category: "filesystem".to_string(),
@@ -10627,7 +10636,7 @@ fn build_battery(
     // ── Exec: binary-drop prevention ──
     // ~/.cache is writable but non-executable unless allow_cache_exec_any opens
     // the whole tree, so that flag — not allow_tmp_exec — governs this probe.
-    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled);
+    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled)?;
     let cache_expected = if resolved.allow_cache_exec_any {
         check::Decision::Allowed
     } else {
@@ -10703,7 +10712,7 @@ fn build_battery(
         });
     }
 
-    check::Report::new(agent_name, preset_name, true, items)
+    Ok(check::Report::new(agent_name, preset_name, true, items))
 }
 
 /// A note for a baseline (expected-allowed) probe that unexpectedly failed —
@@ -10732,7 +10741,7 @@ fn build_path_check(
     preset_name: Option<String>,
     path: &Path,
     write: bool,
-) -> check::Report {
+) -> Result<check::Report, u8> {
     let expl = check::explain_path(policy, home_dir, project_dir, path);
     let mut items = Vec::new();
     // A secret-shaped name is the one unmodelled deny a flag can lift.
@@ -10741,7 +10750,7 @@ fn build_path_check(
             is_sensitive_basename(&n.to_string_lossy(), resolved.deny_key_files_by_extension)
         });
 
-    let read_dec = probe_read(prepared, resolved, disabled, path);
+    let read_dec = probe_read(prepared, resolved, disabled, path)?;
     let note =
         if read_dec == check::Decision::Inconclusive && matches!(path.try_exists(), Ok(false)) {
             Some(format!(
@@ -10763,7 +10772,7 @@ fn build_path_check(
     });
 
     if write {
-        let write_dec = probe_write(prepared, resolved, disabled, path);
+        let write_dec = probe_write(prepared, resolved, disabled, path)?;
         let (reason, fix) = if expl.write {
             ("covered by a writable rule.".to_string(), None)
         } else if expl.credential {
@@ -10794,7 +10803,7 @@ fn build_path_check(
         });
     }
 
-    check::Report::new(agent_name, preset_name, false, items)
+    Ok(check::Report::new(agent_name, preset_name, false, items))
 }
 
 /// When the live probe disagrees with the static model, the probe is

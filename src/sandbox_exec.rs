@@ -1663,7 +1663,6 @@ fn wait_agent(child: std::process::Child) -> u8 {
 /// [`forward_and_wait`], plus the signal that killed the child, if any.
 fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) {
     let child_pid = child.id() as i32;
-    install_signal_forwarding(child_pid);
 
     // WNOWAIT leaves the zombie in place so we can disarm forwarding before
     // reaping frees the PID for reuse (#727).
@@ -1685,6 +1684,8 @@ fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) 
     // keep the PID reserved until that handler has returned from kill().
     if CHILD_PID.compare_exchange(child_pid, 0, SeqCst, SeqCst) == Err(FORWARDING) {
         while CHILD_PID.load(SeqCst) == FORWARDING {
+            #[cfg(test)]
+            signal_test_hooks::WAITER_BLOCKED.store(true, SeqCst);
             std::thread::yield_now();
         }
     }
@@ -1893,12 +1894,16 @@ fn seal_fds(max: libc::c_int, keep: &[std::os::unix::io::RawFd]) {
 fn spawn_and_wait(cmd: &mut Command) -> u8 {
     ignore_terminal_stop_signals();
 
-    let child = match cmd.spawn() {
-        Ok(c) => c,
+    let child = match spawn_forwarded_child(cmd) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            restore_terminal_stop_signals();
+            return stop_exit_code().unwrap();
+        }
         Err(e) => {
             ui::error(&spawn_error_message(&e));
             restore_terminal_stop_signals();
-            return 1;
+            return stop_exit_code().unwrap_or(1);
         }
     };
 
@@ -1911,40 +1916,71 @@ fn spawn_and_wait(cmd: &mut Command) -> u8 {
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 const FORWARDING: i32 = -1;
 const FORWARDED: i32 = -2;
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-fn install_signal_forwarding(child_pid: i32) {
+/// Exit status for a launch or check cancelled by the supervisor's first stop signal.
+pub fn stop_exit_code() -> Option<u8> {
+    let sig = STOP_SIGNAL.load(SeqCst);
+    (sig != 0).then_some((128 + sig) as u8)
+}
+
+pub(super) fn install_signal_forwarding() {
     extern "C" fn forward_signal(sig: i32) {
-        // Both signals compete for the same PID. Only the winning swap can send.
-        if let Ok(pid) =
-            CHILD_PID.fetch_update(SeqCst, SeqCst, |pid| (pid > 0).then_some(FORWARDING))
-        {
-            // SAFETY: the waiter keeps this PID reserved until we publish completion.
-            unsafe {
-                #[cfg(target_os = "macos")]
-                let errno = libc::__error();
-                #[cfg(target_os = "linux")]
-                let errno = libc::__errno_location();
-                let saved_errno = *errno;
-                libc::kill(pid, sig);
-                *errno = saved_errno;
-            }
-            CHILD_PID.store(FORWARDED, SeqCst);
+        if STOP_SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst).is_ok() {
+            forward_pending_signal();
         }
     }
 
     unsafe {
         libc::signal(
-            libc::SIGTERM,
-            forward_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
             libc::SIGHUP,
             forward_signal as *const () as libc::sighandler_t,
         );
+        libc::signal(
+            libc::SIGTERM,
+            forward_signal as *const () as libc::sighandler_t,
+        );
     }
-    // Arm only after both handlers are installed. Leave them in place during
-    // cleanup, and keep the one-shot spent even if bubblewrap falls back.
-    let _ = CHILD_PID.compare_exchange(0, child_pid, SeqCst, SeqCst);
+}
+
+fn forward_pending_signal() {
+    let sig = STOP_SIGNAL.load(SeqCst);
+    // The publisher and handler both check after recording their half of the
+    // handoff. Only one can claim the PID, even when they race on two threads.
+    if sig != 0
+        && let Ok(pid) =
+            CHILD_PID.fetch_update(SeqCst, SeqCst, |pid| (pid > 0).then_some(FORWARDING))
+    {
+        #[cfg(test)]
+        signal_test_hooks::pause_before_kill();
+        // SAFETY: the waiter keeps this PID reserved until we publish completion.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            let errno = libc::__error();
+            #[cfg(target_os = "linux")]
+            let errno = libc::__errno_location();
+            let saved_errno = *errno;
+            libc::kill(pid, sig);
+            *errno = saved_errno;
+        }
+        CHILD_PID.store(FORWARDED, SeqCst);
+    }
+}
+
+fn publish_child_pid(pid: i32) {
+    CHILD_PID.store(pid, SeqCst);
+    forward_pending_signal();
+}
+
+fn spawn_forwarded_child(cmd: &mut Command) -> std::io::Result<Option<std::process::Child>> {
+    // A stop after this check belongs to this launch, even if spawn has not
+    // returned a PID yet. A stop already recorded cancels the launch entirely.
+    if stop_exit_code().is_some() {
+        return Ok(None);
+    }
+    let child = cmd.spawn()?;
+    publish_child_pid(child.id() as i32);
+    Ok(Some(child))
 }
 
 // ── macOS: Seatbelt / sandbox-exec ────────────────────────────
@@ -2387,9 +2423,9 @@ fn transfer_policy_bytes(
 }
 
 #[cfg(target_os = "linux")]
-fn stop_bwrap_child(child: &mut std::process::Child) {
+fn stop_bwrap_child(mut child: std::process::Child) {
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = forward_and_wait(child);
 }
 
 /// Run the agent under bwrap: `bwrap [ns args] -- <cplt re-entry helper>`.
@@ -2581,17 +2617,24 @@ fn exec_bwrap(
     seal_inherited_fds(&mut cmd, keep);
 
     ignore_terminal_stop_signals();
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    let child = match spawn_forwarded_child(&mut cmd) {
+        Ok(Some(c)) => c,
+        outcome => {
             restore_terminal_stop_signals();
             unsafe {
                 libc::close(policy_read_fd);
                 libc::close(policy_write_fd);
                 libc::close(read_fd);
                 libc::close(write_fd);
+                if info_fds[0] >= 0 {
+                    libc::close(info_fds[0]);
+                    libc::close(info_fds[1]);
+                }
             }
-            return bwrap_setup_failed(wrapper, &format!("failed to spawn bwrap: {e}"));
+            return match outcome {
+                Err(e) => bwrap_setup_failed(wrapper, &format!("failed to spawn bwrap: {e}")),
+                Ok(_) => BwrapOutcome::Ran(stop_exit_code().unwrap()),
+            };
         }
     };
 
@@ -2613,10 +2656,13 @@ fn exec_bwrap(
     if let Err(err) = transfer {
         // Kill and reap bwrap before closing the write end: closing first
         // would hand the helper EOF on a truncated policy.
-        stop_bwrap_child(&mut child);
+        stop_bwrap_child(child);
         unsafe {
             libc::close(policy_write_fd);
             libc::close(read_fd);
+            if info_fds[0] >= 0 {
+                libc::close(info_fds[0]);
+            }
         }
         restore_terminal_stop_signals();
         let detail = match err {
@@ -2633,15 +2679,15 @@ fn exec_bwrap(
     }
 
     let mut protect = || -> bool {
+        if stop_exit_code().is_some() {
+            return false;
+        }
         if info_fds[0] < 0 {
             return true;
         }
         let result = read_info_pid(info_fds[0]).and_then(crate::worktree_ns::attach_and_protect);
-        unsafe {
-            libc::close(info_fds[0]);
-        }
         match result {
-            Ok(()) => true,
+            Ok(()) => stop_exit_code().is_none(),
             Err(e) => {
                 ui::error(&format!("sandbox.allow_git_worktrees: {e}"));
                 false
@@ -2651,6 +2697,9 @@ fn exec_bwrap(
     let confirm = read_confirm_byte(read_fd, &mut protect);
     unsafe {
         libc::close(read_fd);
+        if info_fds[0] >= 0 {
+            libc::close(info_fds[0]);
+        }
     }
 
     match confirm {
@@ -2660,7 +2709,7 @@ fn exec_bwrap(
             // whoever raced the bind mount turn off bubblewrap at will.
             let _ = forward_and_wait(child);
             restore_terminal_stop_signals();
-            return BwrapOutcome::Ran(1);
+            return BwrapOutcome::Ran(stop_exit_code().unwrap_or(1));
         }
         ConfirmResult::Eof => {
             // Helper never completed the confirm handshake and never execed the
@@ -2676,7 +2725,7 @@ fn exec_bwrap(
             // ack byte, a helper that wrote its confirm byte right after `poll`
             // timed out will see EOF/ECONNRESET on its ack read and exit without
             // calling `execve`. Kill and reap `bwrap` before falling back (#588).
-            stop_bwrap_child(&mut child);
+            stop_bwrap_child(child);
             restore_terminal_stop_signals();
             return bwrap_setup_failed(
                 wrapper,
@@ -2723,6 +2772,9 @@ fn bwrap_setup_failed(
     wrapper: &super::bubblewrap::BubblewrapWrapper,
     detail: &str,
 ) -> BwrapOutcome {
+    if let Some(code) = stop_exit_code() {
+        return BwrapOutcome::Ran(code);
+    }
     if wrapper.strict {
         // Strict comes from --use-bubblewrap, the MCP broker, or
         // sandbox.allow_git_config_write = false (#386); name all three.
@@ -2934,6 +2986,25 @@ fn read_confirm_byte_with_timeout(
 }
 
 #[cfg(test)]
+mod signal_test_hooks {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    pub(super) static PAUSE_KILL: AtomicBool = AtomicBool::new(false);
+    pub(super) static PID_CLAIMED: AtomicBool = AtomicBool::new(false);
+    pub(super) static WAITER_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn pause_before_kill() {
+        if PAUSE_KILL.load(SeqCst) {
+            PID_CLAIMED.store(true, SeqCst);
+            while PAUSE_KILL.load(SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod child_pid_tests {
     use super::*;
 
@@ -2950,18 +3021,8 @@ mod child_pid_tests {
 
     /// #724: once the child is reaped, the forwarding handler must have no pid.
     #[test]
-    #[allow(clippy::disallowed_methods)] // fixed /bin/sh
     fn forward_and_wait_clears_child_pid() {
-        let child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 3"])
-            .spawn()
-            .unwrap();
-        assert_eq!(forward_and_wait(child), 3);
-        assert_eq!(CHILD_PID.load(std::sync::atomic::Ordering::SeqCst), 0);
-        unsafe {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
-        }
+        check_forwarded_signals("clear");
     }
 
     #[test]
@@ -2977,6 +3038,21 @@ mod child_pid_tests {
     #[test]
     fn hup_is_forwarded_as_hup() {
         check_forwarded_signals("hup");
+    }
+
+    #[test]
+    fn stop_cancels_further_children_after_distinct_pids() {
+        check_forwarded_signals("cancel");
+    }
+
+    #[test]
+    fn hup_before_publish_is_forwarded() {
+        check_forwarded_signals("pending-hup");
+    }
+
+    #[test]
+    fn waiter_keeps_pid_reserved_until_kill_finishes() {
+        check_forwarded_signals("in-flight");
     }
 
     fn check_forwarded_signals(case: &str) {
@@ -3017,24 +3093,54 @@ mod child_pid_tests {
         let home = std::env::var_os("HOME").unwrap();
         let scratch = crate::scratch::ScratchDir::create(Path::new(&home)).unwrap();
         let path = scratch.path().to_owned();
+        install_signal_forwarding();
+        let previous_pid = if matches!(case.as_str(), "clear" | "cancel") {
+            let child = spawn_forwarded_child(Command::new("/bin/sh").args(["-c", "exit 3"]))
+                .unwrap()
+                .unwrap();
+            let pid = child.id();
+            assert_eq!(forward_and_wait(child), 3);
+            assert_eq!(CHILD_PID.load(SeqCst), 0);
+            if case == "clear" {
+                return;
+            }
+            Some(pid)
+        } else {
+            None
+        };
         // cat keeps the shell alive until both raises complete. EOF also lets
         // the target exit if a regression kills the supervisor.
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "trap 'echo TERM' TERM; trap 'echo HUP' HUP; echo ready; /bin/cat >/dev/null; exit 0",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap 'echo TERM' TERM; trap 'echo HUP' HUP; echo ready; /bin/cat >/dev/null; exit 0",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+        let mut child = if case == "cancel" {
+            spawn_forwarded_child(&mut cmd).unwrap().unwrap()
+        } else {
+            cmd.spawn().unwrap()
+        };
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         assert_eq!(lines.next().unwrap().unwrap(), "ready");
-        install_signal_forwarding(child.id() as i32);
+        assert_ne!(previous_pid, Some(child.id()));
+        if case == "pending-hup" {
+            assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        }
+        if case != "cancel" {
+            publish_child_pid(child.id() as i32);
+        }
+        if case == "in-flight" {
+            check_wait_during_kill(child);
+            return;
+        }
         let signals: &[i32] = match case.as_str() {
             "term-hup" => &[libc::SIGTERM, libc::SIGHUP],
             "term-term" => &[libc::SIGTERM, libc::SIGTERM],
             "hup" => &[libc::SIGHUP],
+            "pending-hup" => &[],
+            "cancel" => &[libc::SIGTERM],
             _ => unreachable!(),
         };
         for &sig in signals {
@@ -3044,12 +3150,72 @@ mod child_pid_tests {
         drop(child.stdin.take());
         assert_eq!(forward_and_wait(child), 0);
         let received = lines.collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(received, [if case == "hup" { "HUP" } else { "TERM" }]);
+        let expected = if matches!(case.as_str(), "hup" | "pending-hup") {
+            "HUP"
+        } else {
+            "TERM"
+        };
+        assert_eq!(received, [expected]);
+        if case == "cancel" {
+            assert_eq!(stop_exit_code(), Some(128 + libc::SIGTERM as u8));
+            let unexpected =
+                spawn_forwarded_child(Command::new("/bin/sh").args(["-c", "exit 4"])).unwrap();
+            if let Some(child) = unexpected {
+                let _ = forward_and_wait(child);
+                panic!("started another child after the stop request");
+            }
+        }
         if case == "term-term" {
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         }
         drop(scratch);
         assert!(!path.exists());
+    }
+
+    fn check_wait_during_kill(mut child: std::process::Child) {
+        use signal_test_hooks::{PAUSE_KILL, PID_CLAIMED, WAITER_BLOCKED};
+        use std::sync::mpsc::TryRecvError;
+        use std::time::{Duration, Instant};
+
+        PAUSE_KILL.store(true, SeqCst);
+        let handler = std::thread::spawn(|| unsafe { libc::raise(libc::SIGTERM) });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !PID_CLAIMED.load(SeqCst) {
+            assert!(Instant::now() < deadline, "handler did not claim PID");
+            std::thread::yield_now();
+        }
+
+        let pid = child.id();
+        drop(child.stdin.take()); // Let the child exit while the handler still owns its PID.
+        let (send, done) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || send.send(forward_and_wait(child)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !WAITER_BLOCKED.load(SeqCst) {
+            assert_eq!(
+                done.try_recv(),
+                Err(TryRecvError::Empty),
+                "waiter reaped before kill"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "waiter did not reach the reap guard"
+            );
+            std::thread::yield_now();
+        }
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let reserved = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        PAUSE_KILL.store(false, SeqCst);
+        assert_eq!(reserved, 0, "exited child must still be waitable");
+        assert_eq!(handler.join().unwrap(), 0);
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        waiter.join().unwrap();
     }
 
     #[test]

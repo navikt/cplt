@@ -107,7 +107,7 @@ pub(crate) mod bubblewrap_probe {
 }
 #[path = "sandbox_exec.rs"]
 mod exec;
-pub use exec::{GH_TOKEN_DIR_ENV, SCRATCH_DIR_ENV, opencode_handover_planned};
+pub use exec::{GH_TOKEN_DIR_ENV, SCRATCH_DIR_ENV, opencode_handover_planned, stop_exit_code};
 #[path = "sandbox_landlock.rs"]
 pub(crate) mod landlock_mod;
 
@@ -3821,6 +3821,10 @@ pub fn exec_sandboxed(
     quiet: bool,
     on_launch: &dyn Fn(),
 ) -> u8 {
+    exec::install_signal_forwarding();
+    if let Some(code) = exec::stop_exit_code() {
+        return code;
+    }
     exec::exec(
         sandbox,
         copilot_bin,
