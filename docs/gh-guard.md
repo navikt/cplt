@@ -651,8 +651,16 @@ dependencies or upstream issues.
 Raw `gh api` can reach any REST endpoint — including repository secrets,
 webhooks, security advisories, org audit logs, and user events — so cross-repo
 reads are restricted to an explicit allowlist of code and project endpoints
-(`is_allowed_cross_repo_subpath` in `src/gh_proxy.rs`), while all other
-repository paths and all writes stay scoped to the startup repository.
+(`is_allowed_cross_repo_subpath` in `src/gh_proxy.rs`). That includes reads of
+individual issue and pull request comments, individual reviews and their
+comments, requested reviewers, issue labels, and a commit's comments and
+associated pull requests. For example:
+
+```sh
+gh api repos/navikt/cplt/issues/comments/7438342482
+```
+
+All other repository paths and all writes stay scoped to the startup repository.
 
 ## Error messages
 
