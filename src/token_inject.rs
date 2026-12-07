@@ -169,9 +169,7 @@ fn build(system: &str, user: &str, scratch: &Path) -> Result<Injector, String> {
     write_new(&full_bundle, &format!("{system}{user}{ca_pem}"))?;
     write_new(&node_bundle, &format!("{user}{ca_pem}"))?;
 
-    let mut client = ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
+    let mut client = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.alpn_protocols = vec![b"http/1.1".to_vec()];
