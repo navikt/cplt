@@ -185,8 +185,9 @@ fn build(system: &str, user: &str, scratch: &Path) -> Result<Injector, String> {
     })
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// Keep both TLS legs independent of the process-wide provider.
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Validity for session certs: an hour back for clock skew, a week ahead.

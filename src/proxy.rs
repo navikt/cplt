@@ -5189,13 +5189,11 @@ mod tests {
             let der: rustls::pki_types::CertificateDer = der.unwrap();
             roots.add(der).unwrap();
         }
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder_with_provider(crate::token_inject::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let mut tls =
             rustls::ClientConnection::new(Arc::new(cfg), "api.github.com".try_into().unwrap())
                 .unwrap();
