@@ -3272,7 +3272,7 @@ fn days_to_ymd(days: u64) -> (u64, u64, u64) {
 use std::net::ToSocketAddrs;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ── classify_connect: the shared static gate order ──
@@ -5189,13 +5189,11 @@ mod tests {
             let der: rustls::pki_types::CertificateDer = der.unwrap();
             roots.add(der).unwrap();
         }
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder_with_provider(crate::token_inject::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let mut tls =
             rustls::ClientConnection::new(Arc::new(cfg), "api.github.com".try_into().unwrap())
                 .unwrap();
@@ -6405,7 +6403,10 @@ mod tests {
     /// Build a proxy that forwards through `upstream`, optionally with a
     /// blocklist file. Timeout kept short so the tests fail fast rather than
     /// hang if something is wrong.
-    fn make_proxy_with_upstream(upstream: UpstreamProxy, blocked_file: PathBuf) -> ProxyHandle {
+    pub(crate) fn make_proxy_with_upstream(
+        upstream: UpstreamProxy,
+        blocked_file: PathBuf,
+    ) -> ProxyHandle {
         start(ProxyOptions {
             port: 0,
             blocked_file: Some(blocked_file),
