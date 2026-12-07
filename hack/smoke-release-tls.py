@@ -10,7 +10,7 @@ import socket
 import ssl
 import subprocess
 import sys
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile, gettempdir
 import time
 
 
@@ -96,6 +96,12 @@ def smoke(binaries, root, certs):
     config = Path(env["XDG_CONFIG_HOME"]) / "cplt" / "config.toml"
     config.parent.mkdir()
     env["CPLT_CONFIG"] = str(config)
+    if sys.platform == "darwin":
+        # A cold xcrun lookup can run xcodebuild under Rosetta. Populate its
+        # cache natively first, in the same temp directory cplt hands xcrun.
+        env["TMPDIR"] = gettempdir()
+        subprocess.run(["/usr/bin/xcrun", "--find", "git"], cwd=project, env=env,
+                       stdin=subprocess.DEVNULL, check=True, timeout=30)
 
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
         listener.bind(("127.0.0.1", 0))
