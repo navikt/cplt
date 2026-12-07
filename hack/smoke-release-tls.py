@@ -10,7 +10,7 @@ import socket
 import ssl
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 
@@ -120,24 +120,39 @@ upstream = "http://127.0.0.1:{listener.getsockname()[1]}"
         for binary in dict.fromkeys(binaries):
             subprocess.run([binary, "--version"], cwd=project, env=env, check=True, timeout=15)
         for binary, limit_hello, expect_drop in cases:
-            origin = executor.submit(serve_origin, listener, context, limit_hello)
-            child = subprocess.run([binary, "exec", "--", "/bin/sh", "-eu", "-c", f'''
+            # The fixture supplies its own project and has no interactive input.
+            command = [binary, "--project-dir", project, "exec", "--", "/bin/sh", "-eu", "-c", f'''
 printf '%s\\n' "$GH_TOKEN"
 exec /usr/bin/curl -q --fail --silent --show-error --max-time 15 --http1.1 \\
     --proxy "$HTTPS_PROXY" --noproxy '' --cacert "$SSL_CERT_FILE" \\
     --header "Authorization: Bearer $GH_TOKEN" --output /dev/null \\
     --write-out '%{{http_code}}\\n' https://{HOST}/user
-'''], cwd=project, env=env, stdout=subprocess.PIPE, text=True, timeout=45)
-            if not expect_drop:
-                child.check_returncode()
+''']
+            with TemporaryFile(mode="w+t") as output, subprocess.Popen(
+                command, cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=output
+            ) as child:
+                origin = executor.submit(serve_origin, listener, context, limit_hello)
+                try:
+                    status = child.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if sys.platform == "darwin":
+                            subprocess.run(["/usr/bin/sample", str(child.pid), "1", "10", "-file", "/dev/stdout"],
+                                           check=False, timeout=10)
+                    finally:
+                        child.kill()
+                    raise
+                output.seek(0)
+                lines = output.read().splitlines()
+            if not expect_drop and status != 0:
+                raise subprocess.CalledProcessError(status, command)
             version = origin.result()
-            lines = child.stdout.splitlines()
             if (len(lines) != 2 or lines[0] == TOKEN
                     or not re.fullmatch(r"gho_[A-Za-z0-9]+", lines[0])
                     or len(lines[0]) != len(TOKEN)):
                 raise RuntimeError("child did not receive only a placeholder")
             if expect_drop:
-                if version or child.returncode == 0 or lines[1] != "000":
+                if version or status == 0 or lines[1] != "000":
                     raise RuntimeError("oversized ClientHello did not fail closed")
                 print("Child saw only a placeholder and the HTTPS request failed closed.", flush=True)
             else:
