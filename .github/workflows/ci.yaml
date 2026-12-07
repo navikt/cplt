@@ -867,12 +867,42 @@ jobs:
         if: runner.os == 'Linux' || matrix.target == 'x86_64-apple-darwin'
         run: python3 -B hack/check-release-abi.py '${{ matrix.target }}' 'target/${{ matrix.target }}/release/cplt'
 
-      - name: Smoke test release binary startup
+      - name: Smoke test native macOS release binary startup
+        if: matrix.target == 'aarch64-apple-darwin'
         run: |
           scratch=$(mktemp -d "$RUNNER_TEMP/cplt-artifact.XXXXXX")
           export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache"
           export XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/run"
+          export XDG_CONFIG_DIRS="$scratch/config-dirs" XDG_DATA_DIRS="$scratch/data-dirs"
           'target/${{ matrix.target }}/release/cplt' --version
+
+      - name: Smoke test Intel startup and intercepted TLS under Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          test "$(uname -m)" = arm64
+          hosts=$(mktemp "$RUNNER_TEMP/cplt-hosts.XXXXXX")
+          cp /etc/hosts "$hosts"
+          trap 'sudo cp "$hosts" /etc/hosts' EXIT
+          # Resolve locally, then send CONNECT to the fixture's loopback upstream.
+          printf '\n127.0.0.1 api.github.com\n' | sudo tee -a /etc/hosts >/dev/null
+          TMPDIR="$RUNNER_TEMP" python3 -B hack/smoke-release-tls.py 'target/${{ matrix.target }}/release/cplt'
+
+      - name: Smoke test Linux startup and intercepted TLS on glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          docker build --tag cplt-artifact-smoke:rocky9 - <<'EOF'
+          FROM rockylinux:9
+          RUN dnf -y install python3 openssl git && dnf clean all
+          EOF
+          docker run --rm --network none --add-host api.github.com:127.0.0.1 \
+            --mount "type=bind,source=$PWD/target/${{ matrix.target }}/release/cplt,target=/cplt,readonly" \
+            --mount "type=bind,source=$PWD/hack/smoke-release-tls.py,target=/smoke.py,readonly" \
+            cplt-artifact-smoke:rocky9 /bin/bash -euc '
+              glibc=$(getconf GNU_LIBC_VERSION)
+              printf "%s (%s)\n" "$glibc" "$(uname -m)"
+              test "$glibc" = "glibc 2.34"
+              python3 -B /smoke.py /cplt
+            '
 
       - name: Package
         run: |
