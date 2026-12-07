@@ -2038,7 +2038,7 @@ Be clear about what that flag buys: it restores read and write on every device n
 
 ## Stopping cplt from a script
 
-cplt ignores SIGINT while the agent runs, because Ctrl-C already reaches the agent through the terminal. To stop cplt from a script, send SIGTERM, which cplt passes on to the agent.
+cplt ignores SIGINT while the agent runs, because Ctrl-C already reaches the agent through the terminal. To stop cplt from a script, send SIGTERM. cplt forwards the first SIGTERM or SIGHUP unchanged to its direct child, then ignores both signals while waiting and cleaning up. SIGKILL still stops cplt immediately and skips cleanup.
 
 ## macOS: directory clones only from package-manager caches
 

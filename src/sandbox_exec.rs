@@ -6,6 +6,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 use super::env::build_sandbox_env;
 use super::policy::HardeningCategory;
@@ -1642,7 +1643,7 @@ fn restore_terminal_stop_signals() {
     }
 }
 
-/// Forward SIGTERM/SIGHUP to an already-spawned child and wait for it,
+/// Forward the first SIGTERM or SIGHUP to an already-spawned child and wait for it,
 /// translating the exit status to a u8 exit code (128 + signal if killed).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn forward_and_wait(child: std::process::Child) -> u8 {
@@ -1664,9 +1665,8 @@ fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) 
     let child_pid = child.id() as i32;
     install_signal_forwarding(child_pid);
 
-    // Clear CHILD_PID before the child is reaped, so a late SIGTERM/SIGHUP
-    // can never be forwarded to a recycled pid (#724). WNOWAIT waits for exit
-    // but leaves the zombie in place: the pid stays ours until `wait()` below.
+    // WNOWAIT leaves the zombie in place so we can disarm forwarding before
+    // reaping frees the PID for reuse (#727).
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let r = unsafe {
@@ -1677,12 +1677,15 @@ fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) 
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        if r == 0 {
-            CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             break;
         }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            break;
+    }
+    // If a handler on another thread claimed the PID before we disarmed it,
+    // keep the PID reserved until that handler has returned from kill().
+    if CHILD_PID.compare_exchange(child_pid, 0, SeqCst, SeqCst) == Err(FORWARDING) {
+        while CHILD_PID.load(SeqCst) == FORWARDING {
+            std::thread::yield_now();
         }
     }
 
@@ -1695,9 +1698,6 @@ fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) 
         ),
         Err(e) => {
             ui::error(&format!("Error waiting for child: {e}"));
-            unsafe {
-                libc::kill(child_pid, libc::SIGTERM);
-            }
             (1, None)
         }
     }
@@ -1907,24 +1907,28 @@ fn spawn_and_wait(cmd: &mut Command) -> u8 {
     status
 }
 
-/// Pid the SIGTERM/SIGHUP handler forwards to; 0 means none.
-static CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Positive while armed, 0 between children, or one of the forwarding states below.
+static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+const FORWARDING: i32 = -1;
+const FORWARDED: i32 = -2;
 
 fn install_signal_forwarding(child_pid: i32) {
-    use std::sync::atomic::Ordering;
-
-    CHILD_PID.store(child_pid, Ordering::SeqCst);
-
     extern "C" fn forward_signal(sig: i32) {
-        use std::sync::atomic::Ordering;
-        let pid = CHILD_PID.load(Ordering::SeqCst);
-        if pid > 0 {
+        // Both signals compete for the same PID. Only the winning swap can send.
+        if let Ok(pid) =
+            CHILD_PID.fetch_update(SeqCst, SeqCst, |pid| (pid > 0).then_some(FORWARDING))
+        {
+            // SAFETY: the waiter keeps this PID reserved until we publish completion.
             unsafe {
+                #[cfg(target_os = "macos")]
+                let errno = libc::__error();
+                #[cfg(target_os = "linux")]
+                let errno = libc::__errno_location();
+                let saved_errno = *errno;
                 libc::kill(pid, sig);
+                *errno = saved_errno;
             }
-        }
-        unsafe {
-            libc::signal(sig, libc::SIG_DFL);
+            CHILD_PID.store(FORWARDED, SeqCst);
         }
     }
 
@@ -1938,6 +1942,9 @@ fn install_signal_forwarding(child_pid: i32) {
             forward_signal as *const () as libc::sighandler_t,
         );
     }
+    // Arm only after both handlers are installed. Leave them in place during
+    // cleanup, and keep the one-shot spent even if bubblewrap falls back.
+    let _ = CHILD_PID.compare_exchange(0, child_pid, SeqCst, SeqCst);
 }
 
 // ── macOS: Seatbelt / sandbox-exec ────────────────────────────
@@ -2955,6 +2962,94 @@ mod child_pid_tests {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::signal(libc::SIGHUP, libc::SIG_DFL);
         }
+    }
+
+    #[test]
+    fn term_then_hup_forwards_once() {
+        check_forwarded_signals("term-hup");
+    }
+
+    #[test]
+    fn repeated_term_survives_through_cleanup() {
+        check_forwarded_signals("term-term");
+    }
+
+    #[test]
+    fn hup_is_forwarded_as_hup() {
+        check_forwarded_signals("hup");
+    }
+
+    fn check_forwarded_signals(case: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let output = signal_test_command("signal_supervisor")
+            .env("CPLT_SIGNAL_TEST_CASE", case)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{case}: {}\n{}\n{}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[allow(clippy::disallowed_methods)] // Re-exec the test binary to isolate signal dispositions.
+    fn signal_test_command(test: &str) -> Command {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", &format!("{module}::{test}")]);
+        cmd
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture"]
+    #[allow(clippy::disallowed_methods)] // Fixed /bin/sh for the signal target.
+    fn signal_supervisor() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        let Ok(case) = std::env::var("CPLT_SIGNAL_TEST_CASE") else {
+            return;
+        };
+        let home = std::env::var_os("HOME").unwrap();
+        let scratch = crate::scratch::ScratchDir::create(Path::new(&home)).unwrap();
+        let path = scratch.path().to_owned();
+        // cat keeps the shell alive until both raises complete. EOF also lets
+        // the target exit if a regression kills the supervisor.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'echo TERM' TERM; trap 'echo HUP' HUP; echo ready; /bin/cat >/dev/null; exit 0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        install_signal_forwarding(child.id() as i32);
+        let signals: &[i32] = match case.as_str() {
+            "term-hup" => &[libc::SIGTERM, libc::SIGHUP],
+            "term-term" => &[libc::SIGTERM, libc::SIGTERM],
+            "hup" => &[libc::SIGHUP],
+            _ => unreachable!(),
+        };
+        for &sig in signals {
+            // raise returns after the handler on this thread has run.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+        }
+        drop(child.stdin.take());
+        assert_eq!(forward_and_wait(child), 0);
+        let received = lines.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(received, [if case == "hup" { "HUP" } else { "TERM" }]);
+        if case == "term-term" {
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }
+        drop(scratch);
+        assert!(!path.exists());
     }
 
     #[test]
