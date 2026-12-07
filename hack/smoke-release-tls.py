@@ -3,7 +3,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from http.client import parse_headers
-import os
 from pathlib import Path
 import re
 import socket
