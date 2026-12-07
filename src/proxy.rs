@@ -3272,7 +3272,7 @@ fn days_to_ymd(days: u64) -> (u64, u64, u64) {
 use std::net::ToSocketAddrs;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ── classify_connect: the shared static gate order ──
@@ -6403,7 +6403,10 @@ mod tests {
     /// Build a proxy that forwards through `upstream`, optionally with a
     /// blocklist file. Timeout kept short so the tests fail fast rather than
     /// hang if something is wrong.
-    fn make_proxy_with_upstream(upstream: UpstreamProxy, blocked_file: PathBuf) -> ProxyHandle {
+    pub(crate) fn make_proxy_with_upstream(
+        upstream: UpstreamProxy,
+        blocked_file: PathBuf,
+    ) -> ProxyHandle {
         start(ProxyOptions {
             port: 0,
             blocked_file: Some(blocked_file),

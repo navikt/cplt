@@ -83,6 +83,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt -- --check
 
+      - name: Test release ABI guards
+        run: python3 -B hack/test-check-release-abi.py
+
       - name: Run offline probe checks
         run: python3 --version && python3 -B hack/test-probe-copilot-no-auth.py && python3 -B hack/test-probe-copilot-auth-contract.py && python3 -B hack/test-probe-linux-secret-service.py && python3 -B hack/test-check-pr-body.py
 
@@ -844,22 +847,32 @@ jobs:
           toolchain: "1.94"
           targets: ${{ matrix.target }}
 
-      - name: Cache cargo registry and build
+      - name: Cache cargo downloads for cold builds
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: pr-build-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: pr-build-${{ matrix.target }}-
+          key: pr-cargo-downloads-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: pr-cargo-downloads-${{ matrix.target }}-
 
       - name: Build release binary
         run: |
           SHORT_SHA="${{ github.event.pull_request.head.sha }}"
           SHORT_SHA="${SHORT_SHA:0:7}"
           VERSION="pr${{ github.event.pull_request.number }}-${SHORT_SHA}"
-          CPLT_LONG_VERSION="$VERSION" cargo build --release --target ${{ matrix.target }}
+          CPLT_LONG_VERSION="$VERSION" cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Check release ABI
+        if: runner.os == 'Linux' || matrix.target == 'x86_64-apple-darwin'
+        run: python3 -B hack/check-release-abi.py '${{ matrix.target }}' 'target/${{ matrix.target }}/release/cplt'
+
+      - name: Smoke test release binary startup
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/cplt-artifact.XXXXXX")
+          export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache"
+          export XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/run"
+          'target/${{ matrix.target }}/release/cplt' --version
 
       - name: Package
         run: |
