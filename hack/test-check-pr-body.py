@@ -18,6 +18,17 @@ assert spec is not None and spec.loader is not None
 check_pr_body = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_pr_body)
 
+ARTIFACT_CHECKS = (
+    "Build (x86_64-apple-darwin)",
+    "Build (aarch64-apple-darwin)",
+    "Build (x86_64-unknown-linux-gnu)",
+    "Build (aarch64-unknown-linux-gnu)",
+)
+ARTIFACT_RUNS = [
+    {"id": i, "name": name, "status": "completed", "conclusion": "success", "app_slug": "github-actions"}
+    for i, name in enumerate(ARTIFACT_CHECKS, start=60)
+]
+
 
 class RequiredCodeJobsTests(unittest.TestCase):
     def required_jobs(self, extra_matrix=""):
@@ -158,7 +169,7 @@ Fake
                 {"id": 28, "name": "doctor-fix-e2e-shipped", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 50, "name": "unit-tests", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
                 {"id": 51, "name": "integration-tests (e2e)", "status": "completed", "conclusion": "skipped", "app_slug": "github-actions"},
-            ]
+            ] + ARTIFACT_RUNS
         )
 
         def fake_gh_api(args):
@@ -202,14 +213,18 @@ Fake
                 {"id": 26, "name": "mcp-broker-e2e-ubuntu-24.04", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 27, "name": "doctor-fix-e2e-own", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
                 {"id": 28, "name": "doctor-fix-e2e-shipped", "status": "completed", "conclusion": "success", "app_slug": "github-actions"},
+            ] + ARTIFACT_RUNS + [
+                {"id": 70, "name": "Build (aarch64-unknown-linux-gnu)", "status": "completed",
+                 "conclusion": "failure", "app_slug": "github-actions"},
             ]
         )
         with patch.object(check_pr_body, "run_gh_api", return_value=check_runs_lines):
             errors = check_pr_body.verify_code_checks("navikt/cplt", "abcdef1234567")
-        self.assertEqual(len(errors), 3)
+        self.assertEqual(len(errors), 4)
         self.assertTrue(any("'unit-tests' did not succeed" in e for e in errors))
         self.assertTrue(any("'integration-tests (e2e)' is still in_progress" in e for e in errors))
         self.assertTrue(any("'linux-integration-tests' has not started" in e for e in errors))
+        self.assertTrue(any("'Build (aarch64-unknown-linux-gnu)' did not succeed" in e for e in errors))
 
     def test_verify_code_checks_waits_for_pending_code_run(self):
         env = {
