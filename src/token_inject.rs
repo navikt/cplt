@@ -612,7 +612,9 @@ impl Injector {
         let cert = params
             .signed_by(&key, &self.ca)
             .map_err(|e| e.to_string())?;
-        let mut cfg = ServerConfig::builder()
+        let mut cfg = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone(), self.ca_der.clone()],
