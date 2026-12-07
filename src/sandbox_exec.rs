@@ -1931,15 +1931,29 @@ pub(super) fn install_signal_forwarding() {
         }
     }
 
-    unsafe {
-        libc::signal(
-            libc::SIGHUP,
-            forward_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGTERM,
-            forward_signal as *const () as libc::sighandler_t,
-        );
+    for sig in [libc::SIGHUP, libc::SIGTERM] {
+        // SAFETY: both signal numbers are valid and sigaction writes into `old`.
+        unsafe {
+            let mut old = std::mem::zeroed::<libc::sigaction>();
+            if libc::sigaction(sig, std::ptr::null(), &raw mut old) != 0 {
+                let err = std::io::Error::last_os_error();
+                ui::warn(&format!(
+                    "Could not read disposition for signal {sig}: {err}"
+                ));
+                continue;
+            }
+            // An ignored disposition survives exec; a caught handler becomes SIG_DFL.
+            if old.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            if libc::signal(sig, forward_signal as *const () as libc::sighandler_t) == libc::SIG_ERR
+            {
+                let err = std::io::Error::last_os_error();
+                ui::warn(&format!(
+                    "Could not install forwarding for signal {sig}: {err}"
+                ));
+            }
+        }
     }
 }
 
@@ -3041,6 +3055,11 @@ mod child_pid_tests {
     }
 
     #[test]
+    fn inherited_hup_ignore_survives_spawn() {
+        check_forwarded_signals("ignored-hup");
+    }
+
+    #[test]
     fn stop_cancels_further_children_after_distinct_pids() {
         check_forwarded_signals("cancel");
     }
@@ -3057,7 +3076,21 @@ mod child_pid_tests {
 
     fn check_forwarded_signals(case: &str) {
         let home = tempfile::tempdir().unwrap();
-        let output = signal_test_command("signal_supervisor")
+        let mut cmd = signal_test_command("signal_supervisor");
+        if case == "ignored-hup" {
+            use std::os::unix::process::CommandExt;
+
+            // SAFETY: signal is async-signal-safe and changes only the forked fixture.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let output = cmd
             .env("CPLT_SIGNAL_TEST_CASE", case)
             .env("HOME", home.path())
             .output()
@@ -3094,6 +3127,27 @@ mod child_pid_tests {
         let scratch = crate::scratch::ScratchDir::create(Path::new(&home)).unwrap();
         let path = scratch.path().to_owned();
         install_signal_forwarding();
+        if case == "ignored-hup" {
+            let mut child = spawn_forwarded_child(
+                Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "echo ready; /bin/cat >/dev/null; kill -HUP \"$$\"; exit 0",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap()
+            .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "ready");
+            // SAFETY: raise sends HUP to this isolated supervisor fixture.
+            assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+            drop(child.stdin.take());
+            assert_eq!(forward_and_wait(child), 0, "child must survive HUP");
+            assert_eq!(stop_exit_code(), None, "supervisor must ignore HUP");
+            return;
+        }
         let previous_pid = if matches!(case.as_str(), "clear" | "cancel") {
             let child = spawn_forwarded_child(Command::new("/bin/sh").args(["-c", "exit 3"]))
                 .unwrap()
