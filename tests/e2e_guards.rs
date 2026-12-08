@@ -1938,7 +1938,7 @@ fn gh_gate_refuses_git_suffix_as_other_repo() {
     );
     assert_refused(&stderr, ok, "outside the startup repo");
     let (_, stderr, ok) = gh_gate(&["pr", "close", "42", "-R", "navikt/cplt.git"]);
-    assert_refused(&stderr, ok, "outside the startup repo");
+    assert_refused(&stderr, ok, "invalid -R/--repo value");
 }
 
 // ============================================================
