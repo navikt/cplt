@@ -6868,7 +6868,7 @@ enum GateEffect {
     /// operation cannot retarget away from the repo the guard approved.
     ExecScoped(String),
     /// Run the real binary with `GH_HOST` pinned to this host and no `GH_REPO`
-    /// pin: an approved cross-repo `gh api` read.
+    /// pin: an approved cross-repo read.
     ExecHost(String),
     /// Like `ExecScoped`, but run `args` instead of the invocation: a merge the
     /// protection check rewrote to the pull request number and head it checked.
@@ -7108,7 +7108,7 @@ fn perform_gate_effect(
 
 /// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
 /// only `gh` reads — the git guard always passes `None`. `host_pin` pins
-/// `GH_HOST` for unpinned cross-repo `gh api` reads.
+/// `GH_HOST` for cross-repo reads without a repository pin.
 ///
 /// `GH_HOST` and `GH_REPO` are scrubbed on EVERY approved exec, pin or no pin.
 /// They are inherited targeting: `GH_HOST` redirects a read at whatever GHES the

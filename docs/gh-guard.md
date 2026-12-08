@@ -150,8 +150,9 @@ never runs in its place; with no such extension installed, gh fails with
 `extension "<name>" not found`. To set `GH_REPO`, put `-R OWNER/REPO` or
 `--repo=HOST/OWNER/REPO` before the extension name. A full repository URL also
 works. The guard decodes URL paths and removes one trailing `.git` from the
-URL repository name. Malformed values, including invalid URL ports, and other
-flags before the name are refused. If `gh_guard.hosts` is explicitly set,
+URL repository name. Shorthand with a `.git` suffix is refused. Malformed
+values, including invalid URL ports, and other flags before the name are
+refused. If `gh_guard.hosts` is explicitly set,
 even to `["github.com"]`, the repository's host must be listed. `OWNER/REPO`
 uses `github.com` in that case. The guard ignores host case and one leading
 `www.`. It refuses repeated `www.` prefixes because gh would change the host
@@ -244,7 +245,12 @@ targets a repository in the scope captured at sandbox startup:
 1. At sandbox startup, reads `remote.origin.url` with the trusted Git binary, from the project root and from every repository named with `--repo-dir` / `sandbox.repo_dirs`. A named root whose origin is not a GitHub URL is warned about and left out of the set
 2. Ignores global/system config, config includes, and inherited `GIT_*` variables
 3. Bakes the verified `owner/repo` set and trusted Git path into the wrapper; unavailable scope remains fail-closed
-4. If the command has `-R`/`--repo`, checks it for membership in that set
+4. If the command has `-R`/`--repo`, checks it for membership in that set.
+   `-R OWNER/REPO`, `-R github.com/OWNER/REPO`, and `--repo=github.com/OWNER/REPO`
+   all name the same repository for the scope check. The host is matched
+   case-insensitively. Other hosts keep their own scope identity. Shorthand
+   requires a bare hostname when one is given and rejects trailing slashes and
+   `.git` suffixes. Use `-R OWNER/REPO` without `.git`.
 5. Otherwise, resolves the invocation cwd with the trusted Git binary and requires that repo to be a member
 6. Preserves explicit `/repos/owner/repo/...` API endpoint checks without requiring cwd matching
 7. Rejects a conflicting `--hostname` or fully qualified non-GitHub API endpoint
@@ -259,6 +265,7 @@ Repo-scoped `Allow` commands get the same cwd check (step 5) when their target
 is implicit, so a read invoked from a repository outside the set is blocked
 instead of silently answered from a member. Allow-tier commands that resolve no
 repository from the cwd are unaffected and stay usable from any directory.
+An out-of-scope read with `-R HOST/OWNER/REPO` keeps the explicit host.
 
 Unlike `ScopeCheck`, an *unverifiable* cwd is not fatal for a read. What happens
 then depends on the size of the set: with a single repository in scope the
