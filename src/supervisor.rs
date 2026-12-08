@@ -218,7 +218,7 @@ pub(crate) extern "C" fn record_signal(signal: i32) {
 fn record(cause: i32) {
     if STATE
         .fetch_update(SeqCst, SeqCst, |state| {
-            (state & (RETIRED | CAUSE) == 0).then_some(state | cause)
+            (state & RETIRED == 0).then_some((state & !CAUSE) | cause)
         })
         .is_ok()
     {
