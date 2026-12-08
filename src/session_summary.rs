@@ -156,10 +156,6 @@ pub fn set_path(path: Target) {
     with(|s| s.path = Some(path));
 }
 
-pub fn clear_path() {
-    with(|s| s.path = None);
-}
-
 /// The path from [`ENV`], if set and non-empty. Read only by the parent.
 pub fn path_from_env() -> Option<PathBuf> {
     std::env::var_os(ENV)
@@ -167,7 +163,7 @@ pub fn path_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Drop the path (it was refused). Nothing is written afterwards.
+/// Whether the launch path was entered.
 pub fn launched() -> bool {
     with(|s| s.launched)
 }

@@ -508,6 +508,9 @@ sandbox child if still live, then `SIGKILL` if that child is still live after
 two seconds. If the child retires first, cplt keeps its result. Descendants
 can survive on Seatbelt and plain Landlock ([#1339](https://github.com/navikt/cplt/issues/1339)).
 
+On caller loss, cplt writes a requested [session summary](docs/configuration.md#session-summary-for-a-wrapper-cplt_session_summary)
+only if it has already validated the target against the sandbox's write grants.
+
 ### PATH shims (opt-in)
 
 An alias only reaches an interactive shell that read your rc file. It does nothing for `zsh -c`, a script, `command copilot`, or an agent your IDE starts. PATH shims cover those:

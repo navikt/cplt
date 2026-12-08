@@ -121,48 +121,48 @@ fn summary(path: &Path, out: &Output, code: i32) -> serde_json::Value {
     value
 }
 
-fn already_closed_on_entry(exec: bool) {
-    let dir = common::home_temp_dir("supervisor");
-    let output = common::home_temp_dir("supervisor-summary");
-    let path = output.path().join("summary.json");
+fn already_closed_on_entry(exec: bool, separate_grant: bool) {
+    let project = common::home_temp_dir("supervisor");
+    let grant = common::home_temp_dir("supervisor-write-grant");
+    let dir = if separate_grant { &grant } else { &project };
+    let path = dir.path().join("summary.json");
+    std::fs::write(&path, "keep").unwrap();
     let (reader, writer) = io::pipe().unwrap();
     drop(writer);
-    let mut cmd = command(dir.path());
+    let mut cmd = command(project.path());
     handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
+    if separate_grant {
+        cmd.arg("--allow-write").arg(grant.path());
+    }
     launch_args(&mut cmd, exec, "exit 99", false);
     let out = cmd.env("CPLT_SESSION_SUMMARY", &path).output().unwrap();
-    let value = summary(&path, &out, 143);
-    assert_eq!(value["stop_cause"], "supervisor-lost");
-    assert!(value.get("child_exit_code").is_none() && value.get("child_signal").is_none());
+    assert_eq!(
+        out.status.code(),
+        Some(143),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
 }
 
 #[test]
-fn agent_writes_summary_when_writer_is_already_closed() {
-    already_closed_on_entry(false);
+fn agent_already_closed_on_entry_keeps_project_target() {
+    already_closed_on_entry(false, false);
 }
 
 #[test]
-fn exec_writes_summary_when_writer_is_already_closed() {
-    already_closed_on_entry(true);
+fn exec_already_closed_on_entry_keeps_project_target() {
+    already_closed_on_entry(true, false);
 }
 
 #[test]
-fn early_summary_uses_only_canonical_agent_names() {
-    let project = common::home_temp_dir("supervisor");
-    let output = common::home_temp_dir("supervisor-summary");
-    for (requested, expected) in [("SH", "shell"), ("/private/argument", "unknown")] {
-        let path = output.path().join("summary.json");
-        let (reader, writer) = io::pipe().unwrap();
-        drop(writer);
-        let mut cmd = command(project.path());
-        handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
-        let out = cmd
-            .args(["--agent", requested])
-            .env("CPLT_SESSION_SUMMARY", &path)
-            .output()
-            .unwrap();
-        assert_eq!(summary(&path, &out, 143)["agent"], expected);
-    }
+fn agent_already_closed_on_entry_keeps_write_grant_target() {
+    already_closed_on_entry(false, true);
+}
+
+#[test]
+fn exec_already_closed_on_entry_keeps_write_grant_target() {
+    already_closed_on_entry(true, true);
 }
 
 #[test]
@@ -208,21 +208,23 @@ fn supervised_exec_reports_resolved_summary_config() {
 }
 
 #[test]
-fn early_eof_keeps_summary_target_refusals() {
+fn summary_refuses_a_symlink_target() {
     use std::os::unix::fs::symlink;
-    let dir = common::home_temp_dir("supervisor");
-    let path = dir.path().join("summary.json");
-    let victim = dir.path().join("victim");
+    let project = common::home_temp_dir("supervisor");
+    let output = common::home_temp_dir("supervisor-summary");
+    let path = output.path().join("summary.json");
+    let victim = output.path().join("victim");
     std::fs::write(&victim, "keep").unwrap();
     symlink(&victim, &path).unwrap();
-    let (reader, writer) = io::pipe().unwrap();
-    drop(writer);
-    let mut cmd = command(dir.path());
+    let (reader, _writer) = io::pipe().unwrap();
+    let mut cmd = command(project.path());
     handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
-    launch_args(&mut cmd, true, "exit 99", false);
+    launch_args(&mut cmd, true, "exit 7", false);
     let out = cmd.env("CPLT_SESSION_SUMMARY", &path).output().unwrap();
-    assert_eq!(out.status.code(), Some(143));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not writing the session summary"));
+    assert_eq!(out.status.code(), Some(7));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the path exists and is not a regular file")
+    );
     assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
     assert_eq!(std::fs::read_to_string(victim).unwrap(), "keep");
 }

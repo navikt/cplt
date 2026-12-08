@@ -6387,7 +6387,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     warn_shim_target_without_exec(&policy, &agent_bin);
 
     cplt::supervisor::checkpoint()?;
-    validate_session_summary(&resolved, &policy, &prepared, &home_dir);
+    validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
 
     // Preflight: verify the sandbox mechanism works on this system
     if !resolved.no_validate {
@@ -6582,27 +6582,12 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::from(exit_code))
 }
 
-fn set_session_summary_target(path: &Path, on_path: impl Fn(&Path) -> Option<(PathBuf, PathBuf)>) {
-    match cplt::session_summary::path_refusal(path, on_path) {
-        Ok(checked) => cplt::session_summary::set_path(checked),
-        Err(why) => ui::warn_id(
-            "warn.session-summary-path-refused",
-            &format!(
-                "not writing the session summary to {}: {why}. Point {} outside the \
-                 project and every write grant.",
-                path.display(),
-                cplt::session_summary::ENV
-            ),
-        ),
-    }
-}
-
 fn validate_session_summary(
     resolved: &config::Resolved,
     policy: &sandbox::LandlockPolicy,
     prepared: &sandbox::PreparedSandbox,
     home_dir: &Path,
-) {
+) -> std::io::Result<()> {
     // Assembly has now loaded the managed layer against the launch's write grants.
     cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
     cplt::session_summary::set_settings(
@@ -6616,9 +6601,7 @@ fn validate_session_summary(
     if let Some(path) = cplt::session_summary::path_from_env()
         && cplt::session_summary::launched()
     {
-        // Replace the pre-launch target. After spawn the emitted write grants
-        // matter too, including trees the policy model omits on macOS.
-        cplt::session_summary::clear_path();
+        // Include emitted write grants the policy model omits on macOS.
         let mut writable = policy.clone();
         writable
             .fs_rules
@@ -6638,10 +6621,26 @@ fn validate_session_summary(
                         },
                     }),
             );
-        set_session_summary_target(&path, |p| {
+        match cplt::session_summary::path_refusal(&path, |p| {
             cplt::check::writable_tree_on_path(&writable, home_dir, p)
-        });
+        }) {
+            Ok(checked) => {
+                // A stop observed during validation must leave no target to write.
+                cplt::supervisor::checkpoint()?;
+                cplt::session_summary::set_path(checked);
+            }
+            Err(why) => ui::warn_id(
+                "warn.session-summary-path-refused",
+                &format!(
+                    "not writing the session summary to {}: {why}. Point {} outside the \
+                     project and every write grant.",
+                    path.display(),
+                    cplt::session_summary::ENV
+                ),
+            ),
+        }
     }
+    Ok(())
 }
 
 /// Parse with the same grammar as the launch, before clean_env can reuse a
@@ -6701,19 +6700,10 @@ fn run_supervised(cli: Cli, reader: std::os::fd::OwnedFd) -> anyhow::Result<Exit
     let agent = if matches!(cli.command, Some(Command::Exec { .. })) {
         "shell"
     } else {
-        cli.agent
-            .as_deref()
-            .and_then(|name| name.parse::<agent::Agent>().ok())
-            .as_ref()
-            .map_or("unknown", agent::Agent::binary_name)
+        "unknown" // Replaced by the resolved agent before summary validation.
     };
     Watcher::install()?;
     cplt::session_summary::begin(agent);
-    if let Some(path) = cplt::session_summary::path_from_env() {
-        // No sandbox child can have run yet. Pin and check the target now for
-        // pre-spawn cancellation, then check the emitted grants before launch.
-        set_session_summary_target(&path, |_| None);
-    }
     let _watcher = Watcher::start(reader)?;
     checkpoint()?;
     run(cli)
@@ -9924,7 +9914,7 @@ fn run_exec_command(
 
     cplt::supervisor::checkpoint()?;
     if cplt::supervisor::active() {
-        validate_session_summary(&resolved, &policy, &prepared, &home_dir);
+        validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
     }
     // Preflight: verify the sandbox mechanism works on this system.
     // Respects --no-validate (same as the main agent flow).
