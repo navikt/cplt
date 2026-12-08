@@ -6637,8 +6637,7 @@ fn validate_session_summary(
                     }),
             );
         set_session_summary_target(&path, |p| {
-            let _ = (home_dir, p);
-            None
+            cplt::check::writable_tree_on_path(&writable, home_dir, p)
         });
     }
 }
