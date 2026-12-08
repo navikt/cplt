@@ -41,7 +41,7 @@ pub struct ParsedCommand {
     /// Subcommand within the group (e.g., "create", "delete").
     /// None for commands that don't have subcommands (e.g., "gh api ...").
     pub subcommand: Option<String>,
-    /// The `-R`/`--repo` flag value, if present.
+    /// The `-R`/`--repo` flag value, with `github.com/OWNER/REPO` reduced to `OWNER/REPO`.
     pub repo_flag: Option<String>,
     /// For `gh api`: the HTTP method (from `-X`/`--method`).
     pub method: Option<String>,
@@ -198,14 +198,8 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
             repo != value,
         )
     };
-    let valid_component = |s: &str| {
-        !s.is_empty()
-            && !matches!(s, "." | "..")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
     if !repo.split_once('/').is_some_and(|(owner, name)| {
-        !owner.starts_with('-') && valid_component(owner) && valid_component(name)
+        !owner.starts_with('-') && valid_repo_component(owner) && valid_repo_component(name)
     }) || crate::config::validate_gh_host(host).is_err()
     {
         return Err(invalid());
@@ -236,6 +230,13 @@ fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, R
     } else {
         Ok(repo.to_string())
     }
+}
+
+fn valid_repo_component(s: &str) -> bool {
+    !s.is_empty()
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn extension_hostname(host: &str) -> String {
@@ -976,8 +977,9 @@ const REPO_OPERAND_SUBCOMMANDS: &[&str] = &[
 fn repo_selector_values<'a>(args: &[&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
     let mut out: Vec<std::borrow::Cow<str>> =
         repo_flag_values(args).into_iter().map(Into::into).collect();
-    if let Some(cmd) = parse_command(args) {
-        out.extend(cmd.repo_flag.clone().map(Into::into));
+    // Host checks must see the original spelling, including clustered flags.
+    if let Some(cmd) = parse_command_raw(args) {
+        out.extend(cmd.repo_flag.map(Into::into));
         if cmd.command == "repo"
             && let Some(sub) = cmd.subcommand.as_deref()
             && REPO_OPERAND_SUBCOMMANDS.contains(&sub)
@@ -2323,6 +2325,34 @@ fn canonical_subcommand<'a>(command: &str, word: &'a str) -> &'a str {
 /// Expects `args` to be the arguments *after* the `gh` binary name,
 /// i.e. `["pr", "create", "--title", "fix: bug"]`.
 pub fn parse_command(args: &[&str]) -> Option<ParsedCommand> {
+    parse_command_with_raw_repo(args).map(|(cmd, _)| cmd)
+}
+
+fn shorthand_repo_flag(value: &str) -> Option<(&str, &str)> {
+    let (host, repo) = split_member(value);
+    let (owner, name) = repo.split_once('/')?;
+    (!host.is_empty()
+        && !host.contains(|c: char| c.is_whitespace() || c.is_control())
+        && valid_repo_component(owner)
+        && valid_repo_component(name))
+    .then_some((host, repo))
+}
+
+fn parse_command_with_raw_repo(args: &[&str]) -> Option<(ParsedCommand, Option<String>)> {
+    let mut cmd = parse_command_raw(args)?;
+    let raw_repo = cmd.repo_flag.clone();
+    // Normalize only shorthand for github.com. Clone URLs and other hosts
+    // must not turn into a github.com scope member.
+    if let Some((host, repo)) = raw_repo.as_deref().and_then(shorthand_repo_flag)
+        && host.eq_ignore_ascii_case(DEFAULT_GH_HOST)
+        && raw_repo.as_deref() != Some(repo)
+    {
+        cmd.repo_flag = Some(repo.to_string());
+    }
+    Some((cmd, raw_repo))
+}
+
+fn parse_command_raw(args: &[&str]) -> Option<ParsedCommand> {
     if args.is_empty() {
         return None;
     }
@@ -4015,7 +4045,7 @@ fn gate_decision(
             agent_note: &[RESTRICTED, NOTE],
         });
     }
-    let Some(cmd) = parse_command(args) else {
+    let Some((cmd, raw_repo)) = parse_command_with_raw_repo(args) else {
         // No command parsed — this happens for `gh --help`, `gh --version`, `gh help`, etc.
         // These are read-only informational invocations — always allow.
         return Ok(GateApproval::default());
@@ -4097,7 +4127,7 @@ fn gate_decision(
     // Every word that could select a repository must agree with the one the
     // parser picked; otherwise an arity mismatch could gate one repository
     // while gh targets another. Nothing needs two, so refuse rather than pick.
-    if repo_selector_ambiguous(args, cmd.repo_flag.as_deref()) {
+    if repo_selector_ambiguous(args, raw_repo.as_deref()) {
         return Err(Refusal {
             headline: "'gh' was given an ambiguous repository selector.".to_string(),
             guidance: "Pass a single -R/--repo, and do not start a flag value with \
@@ -4133,6 +4163,17 @@ fn gate_decision(
         return Err(Refusal {
             headline: "'gh' was given a host with non-ASCII characters.".to_string(),
             guidance: "Spell the GitHub host in ASCII, for example 'github.com'.".to_string(),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
+
+    // Full URLs keep their existing handling, without shorthand normalization.
+    if raw_repo.as_deref().is_some_and(|value| {
+        !value.contains("://") && !value.starts_with("git@") && shorthand_repo_flag(value).is_none()
+    }) {
+        return Err(Refusal {
+            headline: "'gh' was given an invalid -R/--repo value.".to_string(),
+            guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
             agent_note: &[RESTRICTED, NOTE],
         });
     }
@@ -4304,7 +4345,7 @@ fn gate_decision(
                             .as_deref()
                             .map(|s| format!(" {s}"))
                             .unwrap_or_default(),
-                        cmd.repo_flag
+                        raw_repo
                             .as_deref()
                             .or(cmd.api_endpoint.as_deref())
                             .unwrap_or("unknown"),
@@ -8634,6 +8675,123 @@ mod tests {
         assert_eq!(cmd.command, "issue");
         assert_eq!(cmd.subcommand.as_deref(), Some("list"));
         assert_eq!(cmd.repo_flag.as_deref(), Some("owner/repo"));
+    }
+
+    #[test]
+    fn github_host_qualified_repo_flag_matches_write_scope() {
+        let scope = || Ok(vec!["navikt/cplt".to_string()]);
+        for args in [
+            &["pr", "create", "-R", "github.com/navikt/cplt"][..],
+            &["pr", "create", "--repo=GitHub.com/Navikt/Cplt"],
+            &["--repo", "github.com/navikt/cplt", "pr", "create"],
+        ] {
+            let approval =
+                gate_with_scope_resolver_for(args, &GatePolicy::default(), None, &[], scope, None)
+                    .unwrap();
+            assert_eq!(
+                approval.repo_scope.as_deref(),
+                Some("github.com/navikt/cplt")
+            );
+        }
+
+        let args = ["pr", "view", "1", "--repo=GitHub.com/navikt/other"];
+        let read = |members: &[&str]| {
+            gate_with_scope_resolver_for(
+                &args,
+                &GatePolicy::default(),
+                None,
+                &[],
+                || Ok(members.iter().map(ToString::to_string).collect()),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read(&["navikt/cplt", "navikt/other"]).repo_scope.as_deref(),
+            Some("github.com/navikt/other")
+        );
+        let cross_repo = read(&["navikt/cplt"]);
+        assert!(github_token_allowed_for(
+            &args,
+            cross_repo.repo_scope.as_deref(),
+            None,
+            default_gh_hosts()
+        ));
+
+        for value in [
+            "github.com/navikt/cplt.git",
+            "https://github.com/navikt/cplt",
+        ] {
+            assert!(
+                gate_with_scope_resolver_for(
+                    &["pr", "create", "-R", value],
+                    &GatePolicy::default(),
+                    None,
+                    &[],
+                    scope,
+                    None,
+                )
+                .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn enterprise_repo_flag_stays_outside_github_scope() {
+        let args = ["pr", "create", "--repo=Example.Ghe.com/navikt/cplt"];
+        let scope = || Ok(vec!["navikt/cplt".to_string()]);
+        let hosts = ghe_hosts();
+        let refusal = gate_with_scope_resolver_for(
+            &args,
+            &GatePolicy::default(),
+            Some(&hosts),
+            &[],
+            scope,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            refusal
+                .headline
+                .contains("'Example.Ghe.com/navikt/cplt' which is outside")
+        );
+        assert!(!refusal.guidance.contains("gh repo clone"));
+        assert!(!github_token_allowed_for(
+            &args,
+            Some("github.com/navikt/cplt"),
+            None,
+            &hosts
+        ));
+    }
+
+    #[test]
+    fn malformed_repo_flag_is_refused_even_for_reads() {
+        for value in [
+            "github.com//cplt",
+            "github.com/navikt/",
+            "github.com/navikt/cplt/",
+            "github.com/navikt/cplt/extra",
+            "github.com/../cplt",
+            "github.com/navikt/..",
+            "github.com/navikt/cplt ",
+            "github.com/nav ikt/cplt",
+            "/navikt/cplt",
+        ] {
+            let refusal = gate_with_scope_resolver_for(
+                &["pr", "view", "1", "--repo", value],
+                &GatePolicy::default(),
+                None,
+                &[],
+                || Ok(vec!["navikt/cplt".to_string()]),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                refusal.headline.contains("invalid -R/--repo value"),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

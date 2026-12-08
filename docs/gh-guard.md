@@ -244,7 +244,11 @@ targets a repository in the scope captured at sandbox startup:
 1. At sandbox startup, reads `remote.origin.url` with the trusted Git binary, from the project root and from every repository named with `--repo-dir` / `sandbox.repo_dirs`. A named root whose origin is not a GitHub URL is warned about and left out of the set
 2. Ignores global/system config, config includes, and inherited `GIT_*` variables
 3. Bakes the verified `owner/repo` set and trusted Git path into the wrapper; unavailable scope remains fail-closed
-4. If the command has `-R`/`--repo`, checks it for membership in that set
+4. If the command has `-R`/`--repo`, checks it for membership in that set.
+   `-R OWNER/REPO`, `-R github.com/OWNER/REPO`, and `--repo=github.com/OWNER/REPO`
+   all name the same repository for the scope check. The host is matched
+   case-insensitively. Other hosts keep their own scope identity. A trailing
+   slash is invalid in shorthand, and a `.git` suffix is part of the repository name.
 5. Otherwise, resolves the invocation cwd with the trusted Git binary and requires that repo to be a member
 6. Preserves explicit `/repos/owner/repo/...` API endpoint checks without requiring cwd matching
 7. Rejects a conflicting `--hostname` or fully qualified non-GitHub API endpoint
