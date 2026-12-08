@@ -6706,7 +6706,7 @@ fn run_supervised(cli: Cli, reader: std::os::fd::OwnedFd) -> anyhow::Result<Exit
     if let Some(path) = cplt::session_summary::path_from_env() {
         // No sandbox child can have run yet. Pin and check the target now for
         // pre-spawn cancellation, then check the emitted grants before launch.
-        let _ = path;
+        set_session_summary_target(&path, |_| None);
     }
     let _watcher = Watcher::start(reader)?;
     checkpoint()?;
