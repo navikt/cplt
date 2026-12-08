@@ -3136,7 +3136,9 @@ fn supervised_ack(
         match crate::supervisor::authorize(&mut send) {
             None => return ConfirmResult::Refused,
             Some(Ok(())) => return ConfirmResult::Confirmed,
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                let _ = send();
+            }
             Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => loop {
                 let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                     return ConfirmResult::Unknown;
