@@ -232,7 +232,7 @@ pub fn supervised_child_started(bubblewrap: bool) {
 
 pub fn supervised_child_exited(code: Option<i32>, signal: Option<i32>) {
     with(|s| {
-        s.child_exit_code = code;
+        s.child_exit_code = code.filter(|_| crate::supervisor::stop_exit_code().is_none());
         s.child_signal = signal;
         if !s.child_is_bwrap {
             s.signal = signal;
