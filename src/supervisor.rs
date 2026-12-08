@@ -423,7 +423,8 @@ fn signal_owned_child(pid: i32, sig: i32) {
 fn child_wait_fd(stop: RawFd, stop_sent: bool) -> libc::pollfd {
     // The stop fd stays readable forever. Once latched it cannot wake us
     // with new information; parking on it during grace would busy-loop.
-    pollfd(if stop_sent { -1 } else { stop }, libc::POLLIN)
+    let _ = stop_sent;
+    pollfd(stop, libc::POLLIN)
 }
 
 pub(crate) fn status_code(status: ExitStatus) -> u8 {
