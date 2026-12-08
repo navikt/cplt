@@ -99,9 +99,7 @@ pub fn check_startup() -> io::Result<()> {
         };
         if fd >= 0 {
             unsafe { libc::close(fd) };
-            return Err(io::Error::other(
-                "--supervisor-fd requires a session without a controlling terminal",
-            ));
+            return Ok(());
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
