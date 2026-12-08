@@ -202,7 +202,8 @@ fn reexec(
     // CommandExt::exec resets SIGPIPE before execve, even on failure. Keep
     // the launcher able to handle EPIPE while cancelling a setup helper.
     if let Some(action) = pipe_action
-        && unsafe { libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) } != 0
+        && unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), std::ptr::null_mut()) } != 0
+        && action.sa_sigaction == libc::SIG_IGN
     {
         eprintln!(
             "cplt: cannot restore SIGPIPE after failed self-exec: {}",
