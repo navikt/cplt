@@ -254,6 +254,20 @@ pub(crate) fn authorize<T>(attempt: impl FnOnce() -> T) -> Option<T> {
     Some(result)
 }
 
+/// Authorize one setup spawn against the same stop state as the agent spawn.
+/// The caller owns waiting for the child and must not treat it as the agent.
+pub fn spawn_setup_child(cmd: &mut std::process::Command) -> io::Result<Child> {
+    if active() {
+        authorize(|| cmd.spawn()).ok_or_else(cancelled)?
+    } else {
+        cmd.spawn()
+    }
+}
+
+fn cancelled() -> io::Error {
+    io::Error::other("supervised launch cancelled")
+}
+
 pub fn stop_exit_code() -> Option<u8> {
     match cause() {
         0 => None,
@@ -267,7 +281,7 @@ pub fn checkpoint() -> io::Result<()> {
     if cause() == 0 {
         Ok(())
     } else {
-        Err(io::Error::other("supervised launch cancelled"))
+        Err(cancelled())
     }
 }
 
@@ -317,7 +331,8 @@ pub(crate) fn poll_setup(fd: RawFd, events: i16, ms: i32) -> io::Result<i32> {
     result
 }
 
-fn nonblocking(fd: RawFd) -> io::Result<()> {
+/// Use nonblocking reads when a setup child can leave a pipe open in a descendant.
+pub fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         Err(io::Error::last_os_error())
@@ -610,6 +625,18 @@ mod tests {
     use super::*;
     use std::os::fd::FromRawFd;
     use std::process::Stdio;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // The fixture deliberately names an absent test executable.
+    fn caller_loss_refuses_setup_spawn() {
+        isolated("supervisor::tests::caller_loss_refuses_setup_spawn", || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cmd = std::process::Command::new(dir.path().join("absent"));
+            lose_caller();
+            let error = spawn_setup_child(&mut cmd).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+        });
+    }
 
     #[test]
     fn claim_rejects_writers_files_sockets_and_env_aliases() {

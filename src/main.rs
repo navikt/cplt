@@ -5897,15 +5897,6 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     if !cli.print_profile && mcp_status.is_none() {
         let summary_path = cplt::session_summary::path_from_env();
         cplt::session_summary::begin(active_agent.binary_name());
-        cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
-        cplt::session_summary::set_settings(
-            config::BOOL_KEYS
-                .iter()
-                .zip(&resolved.bool_layers)
-                .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
-                .map(|(row, _)| format!("{}.{}", row.section, row.key))
-                .collect(),
-        );
         if summary_path.is_some() {
             let raw = std::env::var(cplt::session_summary::HOSTS_ENV).unwrap_or_default();
             let (_, bad) = cplt::session_summary::parse_suffixes(&raw);
@@ -6396,7 +6387,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     warn_shim_target_without_exec(&policy, &agent_bin);
 
     cplt::supervisor::checkpoint()?;
-    validate_session_summary(&policy, &prepared, &home_dir);
+    validate_session_summary(&resolved, &policy, &prepared, &home_dir);
 
     // Preflight: verify the sandbox mechanism works on this system
     if !resolved.no_validate {
@@ -6607,10 +6598,21 @@ fn set_session_summary_target(path: &Path, on_path: impl Fn(&Path) -> Option<(Pa
 }
 
 fn validate_session_summary(
+    resolved: &config::Resolved,
     policy: &sandbox::LandlockPolicy,
     prepared: &sandbox::PreparedSandbox,
     home_dir: &Path,
 ) {
+    // Assembly has now loaded the managed layer against the launch's write grants.
+    cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
+    cplt::session_summary::set_settings(
+        config::BOOL_KEYS
+            .iter()
+            .zip(&resolved.bool_layers)
+            .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
+            .map(|(row, _)| format!("{}.{}", row.section, row.key))
+            .collect(),
+    );
     if let Some(path) = cplt::session_summary::path_from_env()
         && cplt::session_summary::launched()
     {
@@ -6699,7 +6701,11 @@ fn run_supervised(cli: Cli, reader: std::os::fd::OwnedFd) -> anyhow::Result<Exit
     let agent = if matches!(cli.command, Some(Command::Exec { .. })) {
         "shell"
     } else {
-        cli.agent.as_deref().unwrap_or("unknown")
+        cli.agent
+            .as_deref()
+            .and_then(|name| name.parse::<agent::Agent>().ok())
+            .as_ref()
+            .map_or("unknown", agent::Agent::binary_name)
     };
     Watcher::install()?;
     cplt::session_summary::begin(agent);
@@ -9918,7 +9924,7 @@ fn run_exec_command(
 
     cplt::supervisor::checkpoint()?;
     if cplt::supervisor::active() {
-        validate_session_summary(&policy, &prepared, &home_dir);
+        validate_session_summary(&resolved, &policy, &prepared, &home_dir);
     }
     // Preflight: verify the sandbox mechanism works on this system.
     // Respects --no-validate (same as the main agent flow).

@@ -7001,6 +7001,75 @@ mod tests {
         assert!(text.rfind(";; Broker staging is private").unwrap() > text.rfind(&grant).unwrap());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn caller_loss_between_bwrap_and_landlock_prevents_fallback_spawn() {
+        use crate::{session_summary, supervisor};
+        supervisor::test_hooks::isolated(
+            "sandbox::tests::caller_loss_between_bwrap_and_landlock_prevents_fallback_spawn",
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path();
+                let project = home.join("project");
+                std::fs::create_dir(&project).unwrap();
+                let mut sandbox = prepare(&SandboxConfig {
+                    project_dir: &project,
+                    use_bubblewrap: Some(false),
+                    agent: Agent::Shell,
+                    ..test_config(home, &[])
+                })
+                .unwrap();
+                sandbox.bwrap_wrapper = Some(bubblewrap::BubblewrapWrapper {
+                    bwrap_path: home.join("absent-bwrap"),
+                    bwrap_args: Vec::new(),
+                    fs_rules: Vec::new(),
+                    net_rules: Vec::new(),
+                    bind_rules: Vec::new(),
+                    restrict_net_connect: false,
+                    restrict_net_bind: false,
+                    strict: false,
+                    deny_mask_count: 0,
+                    socket_mask_count: 0,
+                    proc_limited_on_fallback: false,
+                    ro_overlays_on_fallback: Vec::new(),
+                    proxy_forced: false,
+                    plain_file: None,
+                });
+                let path = home.join("summary.json");
+                session_summary::begin("shell");
+                session_summary::set_path(session_summary::Target::open(&path).unwrap());
+                let fallback = std::cell::Cell::new(false);
+                let code = super::exec::exec(
+                    &sandbox,
+                    Path::new("/bin/sh"),
+                    &["-c".into(), "exit 7".into()],
+                    &project,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    &crate::config::GhGuardPolicy::default(),
+                    &crate::config::GitGuardPolicy::default(),
+                    true,
+                    &|| {
+                        assert!(!fallback.replace(true));
+                        supervisor::test_hooks::lose_caller();
+                    },
+                );
+                assert!(fallback.get(), "the dispatcher must try the Landlock path");
+                assert_eq!(code, 143);
+                session_summary::write_if_requested();
+                let value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(
+                    value.get("startup_ms").is_none(),
+                    "Landlock spawned: {value}"
+                );
+            },
+        );
+    }
+
     /// #1017: with the OAuth guard on, v2's explicit service port is bindable.
     #[cfg(target_os = "linux")]
     #[test]

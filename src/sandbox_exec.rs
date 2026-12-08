@@ -3277,11 +3277,6 @@ mod supervisor_setup_tests {
         );
         assert_ne!(result, ConfirmResult::Confirmed);
         assert_eq!(attempts, 1);
-        assert_eq!(
-            crate::supervisor::authorize(|| ()),
-            None,
-            "no fallback after stop"
-        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 mod common;
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -40,7 +40,7 @@ fn handoff(cmd: &mut Command, fd: RawFd, sigchld: libc::sighandler_t) {
     }
 }
 
-fn launch_args(cmd: &mut Command, exec: bool, script: &str, bwrap: bool) {
+fn launch_options(cmd: &mut Command, bwrap: bool) {
     cmd.args([
         "--yes",
         "--quiet",
@@ -57,6 +57,10 @@ fn launch_args(cmd: &mut Command, exec: bool, script: &str, bwrap: bool) {
             "--no-bubblewrap"
         });
     }
+}
+
+fn launch_args(cmd: &mut Command, exec: bool, script: &str, bwrap: bool) {
+    launch_options(cmd, bwrap);
     if exec {
         cmd.args(["exec", "--", "/bin/sh", "-c", script]);
     } else {
@@ -119,7 +123,8 @@ fn summary(path: &Path, out: &Output, code: i32) -> serde_json::Value {
 
 fn already_closed_on_entry(exec: bool) {
     let dir = common::home_temp_dir("supervisor");
-    let path = dir.path().join("summary.json");
+    let output = common::home_temp_dir("supervisor-summary");
+    let path = output.path().join("summary.json");
     let (reader, writer) = io::pipe().unwrap();
     drop(writer);
     let mut cmd = command(dir.path());
@@ -139,6 +144,67 @@ fn agent_writes_summary_when_writer_is_already_closed() {
 #[test]
 fn exec_writes_summary_when_writer_is_already_closed() {
     already_closed_on_entry(true);
+}
+
+#[test]
+fn early_summary_uses_only_canonical_agent_names() {
+    let project = common::home_temp_dir("supervisor");
+    let output = common::home_temp_dir("supervisor-summary");
+    for (requested, expected) in [("SH", "shell"), ("/private/argument", "unknown")] {
+        let path = output.path().join("summary.json");
+        let (reader, writer) = io::pipe().unwrap();
+        drop(writer);
+        let mut cmd = command(project.path());
+        handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
+        let out = cmd
+            .args(["--agent", requested])
+            .env("CPLT_SESSION_SUMMARY", &path)
+            .output()
+            .unwrap();
+        assert_eq!(summary(&path, &out, 143)["agent"], expected);
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)] // The managed-config account-home seam is debug-only.
+fn supervised_exec_reports_resolved_summary_config() {
+    let home = common::scratch_home();
+    let project = common::home_temp_dir("supervisor");
+    let outside = common::home_temp_dir("supervisor-summary");
+    let path = outside.path().join("summary.json");
+    let managed_dir = home.join(".config/cplt/managed.d");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    let managed = managed_dir.join("supervisor.toml");
+    std::fs::write(
+        &managed,
+        "managed_by = \"supervisor-test\"\nschema = 1\n[allow]\ndomains = [\"managed.example\"]\n",
+    )
+    .unwrap();
+    let (reader, _writer) = io::pipe().unwrap();
+    let mut cmd = command(project.path());
+    handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
+    cmd.arg("--no-validate");
+    launch_args(&mut cmd, true, "exit 7", false);
+    let out = cmd
+        .env("CPLT_TEST_ACCOUNT_HOME", home)
+        .env("CPLT_MANAGED_CONFIG", managed)
+        .env("CPLT_SESSION_SUMMARY", &path)
+        .output()
+        .unwrap();
+    let value = summary(&path, &out, 7);
+    assert_eq!(
+        value["managed_layer_used"],
+        true,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        value["settings_in_effect"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("sandbox.validate")),
+        "{value}"
+    );
 }
 
 #[test]
@@ -512,35 +578,45 @@ fn caller_loss_releases_scratch_and_preserves_project_changes() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn supervisor_reader_identity_is_absent_in_bubblewrap_agent() {
-    require_sandbox!();
+fn check_supervisor_reader_identity(bwrap: bool) {
     use std::os::unix::fs::MetadataExt;
     let dir = common::home_temp_dir("supervisor");
     let (reader, _writer) = io::pipe().unwrap();
     let fd = reader.as_raw_fd();
-    let meta = std::fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
-    // The fd number can be reused inside the namespace. Check every open
-    // file by identity and access mode; merely seeing EOF would miss a leak.
+    let meta = std::fs::File::from(reader.as_fd().try_clone_to_owned().unwrap())
+        .metadata()
+        .unwrap();
+    // fstat the process's own descriptors: /proc is not readable under plain
+    // Landlock, and an fd number can be reused without leaking the pipe.
     let script = format!(
         r#"
-for path in /proc/$$/fd/*; do
-    [ "$(stat -Lc '%d:%i' "$path")" = '{}:{}' ] || continue
-    while read -r key flags rest; do
-        if [ "$key" = flags: ]; then
-            case "$flags" in *0|*4) exit 98;; esac
-        fi
-    done < /proc/$$/fdinfo/${{path##*/}}
-done
-exit 7
+    my $limit = POSIX::sysconf(POSIX::_SC_OPEN_MAX());
+    die "cannot determine fd limit: $!" unless $limit > 0;
+    for my $fd (0 .. $limit - 1) {{
+        my @st = POSIX::fstat($fd);
+        if (!@st) {{
+            die "fstat($fd): $!" if $fd == 0 || $! != EBADF;
+            next;
+        }}
+        die "supervisor pipe inherited at fd $fd" if $st[0] == {} && $st[1] == {};
+    }}
+    exit 7;
 "#,
         meta.dev(),
         meta.ino()
     );
     let mut cmd = command(dir.path());
     handoff(&mut cmd, fd, libc::SIG_DFL);
-    launch_args(&mut cmd, true, &script, true);
+    launch_options(&mut cmd, bwrap);
+    cmd.args([
+        "exec",
+        "--",
+        "/usr/bin/perl",
+        "-MPOSIX",
+        "-MErrno=EBADF",
+        "-e",
+        &script,
+    ]);
     let out = cmd.output().unwrap();
     assert_eq!(
         out.status.code(),
@@ -548,6 +624,18 @@ exit 7
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn supervisor_reader_identity_is_absent_in_direct_agent() {
+    check_supervisor_reader_identity(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_reader_identity_is_absent_in_bubblewrap_agent() {
+    require_sandbox!();
+    check_supervisor_reader_identity(true);
 }
 
 #[cfg(target_os = "linux")]
