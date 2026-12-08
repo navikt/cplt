@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 fn command(dir: &Path) -> Command {
     let mut cmd = common::cplt_cmd();
     cmd.current_dir(dir)
+        .arg("--project-dir")
+        .arg(dir)
         .env("SHELL", "/bin/sh")
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(Stdio::null());
@@ -67,11 +69,8 @@ fn output_before_deadline(mut child: Child) -> Output {
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let out = child.wait_with_output().unwrap();
-            panic!(
-                "cplt did not exit: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let status = child.wait().unwrap();
+            panic!("cplt did not exit before the test deadline: {status}");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -303,7 +302,6 @@ fn running_session(
     let path = home.path().join("summary.json");
     let (reader, writer) = io::pipe().unwrap();
     let mut cmd = command(dir);
-    cmd.arg("--project-dir").arg(dir);
     handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
     launch_args(&mut cmd, exec, script, bwrap);
     let mut child = cmd
@@ -322,7 +320,6 @@ fn running_session(
     }
     // Keep stdin open through termination: the fixture must not advance because
     // wait_with_output closed stdin. The pipe is only released during teardown.
-    let _stdin = child.stdin.take();
     let out = output_before_deadline(child);
     let expected = if signal.is_some() { 7 } else { 143 };
     summary(&path, &out, expected)
@@ -477,6 +474,41 @@ fn sandbox_write_grants_still_refuse_the_summary_target() {
     assert!(
         !path.exists() && err.contains("which the sandbox can write"),
         "{err}"
+    );
+}
+
+#[test]
+fn caller_loss_releases_scratch_and_preserves_project_changes() {
+    let dir = common::home_temp_dir("supervisor-cleanup");
+    let (reader, writer) = io::pipe().unwrap();
+    let mut cmd = command(dir.path());
+    handoff(&mut cmd, reader.as_raw_fd(), libc::SIG_DFL);
+    cmd.arg("--scratch-dir");
+    launch_args(
+        &mut cmd,
+        true,
+        r#"echo dirty > dirty; printf '%s\n' "$TMPDIR" > scratch-path; printf R; read -r line"#,
+        false,
+    );
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ready(&mut child);
+    let scratch_path = std::fs::read_to_string(dir.path().join("scratch-path")).unwrap();
+    let scratch = Path::new(scratch_path.trim());
+    assert!(
+        scratch.starts_with(common::scratch_home()) && scratch.is_dir(),
+        "the fixture must start with a live scratch directory"
+    );
+    drop(writer);
+    assert_eq!(output_before_deadline(child).status.code(), Some(143));
+    assert!(!scratch.exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dirty")).unwrap(),
+        "dirty\n"
     );
 }
 

@@ -173,11 +173,20 @@ fn reexec(
         .arg(fd.to_string())
         .args(args.iter().skip(1))
         .env_clear();
-    if let Some(reader) = supervisor
-        && let Err(err) = crate::supervisor::set_inheritable(reader, true)
-    {
-        unsafe { libc::close(fd) };
-        return Err(err);
+    let mut pipe_action = None;
+    if let Some(reader) = supervisor {
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        let prep =
+            if unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &raw mut action) } == 0 {
+                crate::supervisor::set_inheritable(reader, true)
+            } else {
+                Err(std::io::Error::last_os_error())
+            };
+        if let Err(err) = prep {
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        pipe_action = Some(action);
     }
     #[cfg(test)]
     if let Some(inspect) = before_exec {
@@ -188,6 +197,17 @@ fn reexec(
         && let Err(err) = crate::supervisor::set_inheritable(reader, false)
     {
         eprintln!("cplt: cannot reseal --supervisor-fd after failed self-exec: {err}");
+        std::process::exit(1);
+    }
+    // CommandExt::exec resets SIGPIPE before execve, even on failure. Keep
+    // the launcher able to handle EPIPE while cancelling a setup helper.
+    if let Some(action) = pipe_action
+        && unsafe { libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) } != 0
+    {
+        eprintln!(
+            "cplt: cannot restore SIGPIPE after failed self-exec: {}",
+            std::io::Error::last_os_error()
+        );
         std::process::exit(1);
     }
     // SAFETY: our read end; the exec did not happen.
@@ -402,13 +422,41 @@ mod tests {
     #[test]
     fn failed_exec_attempt_reseals_the_supervisor_reader() {
         use std::os::fd::AsRawFd;
-        let (read, _write) = std::io::pipe().unwrap();
-        let fd = read.as_raw_fd();
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
-        let inspect = || assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, 0);
-        let err = reexec(&[], Some(fd), true, Some(&inspect)).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        crate::supervisor::test_hooks::isolated(
+            "clean_env::tests::failed_exec_attempt_reseals_the_supervisor_reader",
+            || {
+                let (read, _write) = std::io::pipe().unwrap();
+                let fd = read.as_raw_fd();
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+                let inspect = || assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, 0);
+                let err = reexec(&[], Some(fd), true, Some(&inspect)).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+            },
+        );
+    }
+
+    #[test]
+    fn failed_supervised_exec_preserves_sigpipe() {
+        use std::os::fd::AsRawFd;
+        crate::supervisor::test_hooks::isolated(
+            "clean_env::tests::failed_supervised_exec_preserves_sigpipe",
+            || {
+                let (read, _write) = std::io::pipe().unwrap();
+                assert_ne!(
+                    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) },
+                    libc::SIG_ERR
+                );
+                let err = reexec(&[], Some(read.as_raw_fd()), true, None).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+                let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+                assert_eq!(
+                    unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &raw mut action) },
+                    0
+                );
+                assert_eq!(action.sa_sigaction, libc::SIG_IGN);
+            },
+        );
     }
 
     #[test]
