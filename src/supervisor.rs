@@ -361,7 +361,6 @@ pub(crate) fn wait(
         match exited(pid) {
             Ok(true) => {
                 if final_target {
-                    STATE.fetch_or(RETIRED, SeqCst);
                     #[cfg(test)]
                     test_hooks::before_reap();
                 }
