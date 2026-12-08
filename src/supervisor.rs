@@ -475,7 +475,7 @@ pub(crate) fn helper_output(mut child: Child, mut input: &[u8]) -> io::Result<Ou
                 }
             }
             let mut fds = [
-                pollfd(stop_fd(), libc::POLLIN),
+                pollfd(-1, libc::POLLIN),
                 pollfd(stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLOUT),
                 pollfd(stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
                 pollfd(stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
