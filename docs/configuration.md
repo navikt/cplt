@@ -73,6 +73,19 @@ cplt sends nothing anywhere. A wrapper such as nav-pilot can ask for a local sum
 
 Fields: `cplt_version`, `agent`, `backend` (`seatbelt`, `landlock` or `bwrap`), `os`, `startup_ms` (process start to agent spawn, absent if the agent never started), `duration_s`, `exit_code`, `agent_exit_reason` (`exit`, `signal` or `sandbox-setup-failed`), `net_blocked` (counts by `blocklist`, `not-allowed`, `private`, `upstream-fail`), `net_blocked_hosts`, `hints_shown` and `warnings_shown` (ids from the table below), `settings_in_effect` (names of boolean settings not at their default, never values), `managed_layer_used`, and `repo_config` (`none`, `untrusted`, `trusted` or `changed`).
 
+With `--supervisor-fd=<fd>`, both agent launches and `cplt exec` support the
+summary. If cplt detects caller loss before or during summary target validation,
+it exits `143` without writing a summary. If it detects caller loss after
+validation succeeds, it writes the requested summary. `stop_cause` records the
+winning stop, if any: `supervisor-lost`,
+`supervisor-error`, `term` or `hup`. `exit_code` is cplt's result.
+`child_exit_code` or `child_signal` records the direct child's actual status,
+and both are absent before spawn or for discarded setup helpers. Caller loss
+can therefore yield `exit_code: 143` and `child_exit_code: 7` together.
+`agent_exit_reason` can also be `supervisor-lost` or `bubblewrap-supervisor`.
+After a bubblewrap ACK, `child_status_source` is `bubblewrap-supervisor`.
+The ACK authorizes launch and does not establish that the agent ran.
+
 There is no session id and no timestamp, and no paths, repository names, arguments or env values. `net_blocked_hosts` lists blocked hostnames only when they match a suffix in `CPLT_SESSION_SUMMARY_HOSTS`, a comma-separated list such as `nav.no,nais.io`. A suffix matches the host itself or any subdomain on a label boundary: `nav.no` matches `api.nav.no` but not `evilnav.no`. Malformed entries are dropped with a warning.
 
 `agent_version`, `fs_denied` and `exec_denied` are not written yet.

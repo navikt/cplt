@@ -106,6 +106,10 @@ struct State {
     exit_code: Option<u8>,
     exit_reason: Option<&'static str>,
     signal: Option<i32>,
+    stop_cause: Option<&'static str>,
+    child_exit_code: Option<i32>,
+    child_signal: Option<i32>,
+    child_is_bwrap: bool,
     /// The agent process was spawned (not only the sandbox prepared).
     spawned: bool,
     /// The audit's "Session ended (exit N)" line already said the code.
@@ -159,7 +163,7 @@ pub fn path_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Drop the path (it was refused). Nothing is written afterwards.
+/// Whether the launch path was entered.
 pub fn launched() -> bool {
     with(|s| s.launched)
 }
@@ -212,6 +216,50 @@ pub fn finish(code: u8) {
         // error is already printed, so `exit_line` stays quiet.
         s.exit_reason = Some(exit_reason(s.spawned, s.signal));
     });
+}
+
+pub fn supervised_child_started(bubblewrap: bool) {
+    if bubblewrap {
+        with(|s| s.child_is_bwrap = true);
+    } else {
+        agent_spawned();
+    }
+}
+
+pub fn supervised_child_exited(code: Option<i32>, signal: Option<i32>) {
+    with(|s| {
+        s.child_exit_code = code;
+        s.child_signal = signal;
+        if !s.child_is_bwrap {
+            s.signal = signal;
+        }
+    });
+}
+
+/// Store the result from the launch owner; publish it after teardown in main.
+pub fn supervised_launch_result(code: u8) {
+    with(|s| s.exit_code = Some(code));
+}
+
+pub fn finish_supervised(stop: Option<u8>, reason: Option<&'static str>) -> u8 {
+    with(|s| {
+        let child_result = s.child_exit_code.is_some() || s.child_signal.is_some();
+        let code = if reason == Some("supervisor-lost") || !child_result {
+            stop.or(s.exit_code).unwrap_or(1)
+        } else {
+            s.exit_code.unwrap_or(1)
+        };
+        s.exit_code = Some(code);
+        s.stop_cause = reason;
+        s.exit_reason = if reason == Some("supervisor-lost") {
+            reason
+        } else if s.child_is_bwrap {
+            Some("bubblewrap-supervisor")
+        } else {
+            Some(exit_reason(s.spawned, s.signal))
+        };
+        code
+    })
 }
 
 fn exit_reason(spawned: bool, signal: Option<i32>) -> &'static str {
@@ -439,6 +487,18 @@ fn render(s: &State, suffixes: &[String]) -> serde_json::Value {
     m.insert("duration_s".into(), json!(since_start().as_secs()));
     m.insert("exit_code".into(), json!(s.exit_code));
     m.insert("agent_exit_reason".into(), json!(s.exit_reason));
+    if let Some(cause) = s.stop_cause {
+        m.insert("stop_cause".into(), json!(cause));
+    }
+    if let Some(code) = s.child_exit_code {
+        m.insert("child_exit_code".into(), json!(code));
+    }
+    if let Some(signal) = s.child_signal {
+        m.insert("child_signal".into(), json!(signal));
+    }
+    if s.child_is_bwrap {
+        m.insert("child_status_source".into(), json!("bubblewrap-supervisor"));
+    }
     let net: Map<String, Value> = ["blocklist", "not-allowed", "private", "upstream-fail"]
         .iter()
         .map(|r| ((*r).to_string(), json!(s.net.get(r).copied().unwrap_or(0))))
@@ -549,6 +609,10 @@ fn exit_line_for(s: &State) -> Option<String> {
         }
         let what = match (s.exit_reason?, s.exit_code?, s.signal) {
             (_, 0, _) | ("sandbox-setup-failed", ..) => return None,
+            ("supervisor-lost", ..) => Some("supervisor pipe closed".into()),
+            ("bubblewrap-supervisor", code, _) => {
+                Some(format!("bubblewrap supervisor exited with code {code}"))
+            }
             ("signal", _, Some(sig)) => Some(format!("agent killed by signal {sig}")),
             // Already said by the audit's "Session ended (exit N)" line.
             _ if s.exit_reported => None,

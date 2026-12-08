@@ -85,7 +85,8 @@ pub fn attach_and_protect(pid: i32) -> Result<(), String> {
             .map_err(|e| format!("cannot open the session's {kind} namespace: {e}"))
     };
     let _ = NS.set(open("mnt")?);
-    apply(&launch_set(root, common)?)
+    crate::supervisor::checkpoint().map_err(|e| e.to_string())?;
+    apply(&launch_set(root, common)?, crate::supervisor::active())
 }
 
 /// After a broker publish: protect the new worktree, or fail.
@@ -95,7 +96,7 @@ pub fn protect_new(worktree: &Path, admin: &Path) -> Result<(), String> {
             "the session namespace is not attached; worktree protections unavailable".into(),
         );
     }
-    apply(&worktree_set(worktree, admin))
+    apply(&worktree_set(worktree, admin), false)
 }
 
 fn exists(p: &Path) -> bool {
@@ -211,7 +212,7 @@ fn launch_set(root: &Path, common: &Path) -> Result<Vec<(PathBuf, Mode)>, String
 /// Run the helper with the mount namespace descriptor on fd 3 and the set
 /// on stdin, one `<mode>\t<path>` per line.
 #[allow(clippy::disallowed_methods)] // current_exe: this binary, by absolute path
-fn apply(set: &[(PathBuf, Mode)]) -> Result<(), String> {
+fn apply(set: &[(PathBuf, Mode)], supervised_startup: bool) -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
     let mnt = NS
         .get()
@@ -245,15 +246,21 @@ fn apply(set: &[(PathBuf, Mode)]) -> Result<(), String> {
             Ok(())
         });
     }
+    if supervised_startup {
+        crate::supervisor::checkpoint().map_err(|e| e.to_string())?;
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start the namespace helper: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
+    let out = if supervised_startup {
+        crate::supervisor::helper_output(child, input.as_bytes())
+    } else {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        child.wait_with_output()
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("namespace helper failed: {e}"))?;
+    .map_err(|e| format!("namespace helper failed: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {

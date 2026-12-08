@@ -109,6 +109,10 @@ EXAMPLES:
 "
 )]
 struct Cli {
+    /// Stop this headless launch when the caller closes its pipe writer.
+    #[arg(long, require_equals = true, value_name = "FD", hide = true)]
+    supervisor_fd: Option<i32>,
+
     /// Which AI coding agent to sandbox. This flag wins over the sandbox.agent
     /// config key, which wins over auto-detection from PATH.
     /// Supported: copilot, opencode, antigravity, pi, claude, goose, dsh, shell
@@ -5887,20 +5891,12 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         repo_trusted,
         configured_quiet: _,
     } = resolve_context(&cli, false)?;
+    cplt::supervisor::checkpoint()?;
 
     // #1157: only a real launch writes a summary, never an inspection.
     if !cli.print_profile && mcp_status.is_none() {
         let summary_path = cplt::session_summary::path_from_env();
         cplt::session_summary::begin(active_agent.binary_name());
-        cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
-        cplt::session_summary::set_settings(
-            config::BOOL_KEYS
-                .iter()
-                .zip(&resolved.bool_layers)
-                .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
-                .map(|(row, _)| format!("{}.{}", row.section, row.key))
-                .collect(),
-        );
         if summary_path.is_some() {
             let raw = std::env::var(cplt::session_summary::HOSTS_ENV).unwrap_or_default();
             let (_, bad) = cplt::session_summary::parse_suffixes(&raw);
@@ -5940,6 +5936,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     }
     // Probe the host for everything the sandbox profile depends on.
     let probe = HostProbe::probe(&mut resolved, &home_dir, &project_dir, &repo_paths);
+    cplt::supervisor::checkpoint()?;
     // After the probe, which adds env-relocated tool grants (GOCACHE, ...) to
     // `resolved`, and before the first state read below.
     pin_state_out_of_grants(
@@ -6058,6 +6055,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             mcp_probe: mcp_status.is_some(),
         },
     )?;
+    cplt::supervisor::checkpoint()?;
     // Inspect-only runs skip the state-dir check: they print every notice
     // and touch no state (#1314).
     flush_notices(
@@ -6388,47 +6386,8 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
 
     warn_shim_target_without_exec(&policy, &agent_bin);
 
-    // #1157: the parent writes the summary after the session, so a path the
-    // sandbox can write would let the agent plant a link or a file there first.
-    if let Some(path) = cplt::session_summary::path_from_env()
-        && cplt::session_summary::launched()
-    {
-        // The profile's own write grants too: on macOS it grants trees the
-        // policy model does not carry (a relocated pnpm store).
-        let mut writable = policy.clone();
-        writable
-            .fs_rules
-            .extend(
-                prepared
-                    .emitted_write_roots()
-                    .into_iter()
-                    .map(|path| cplt::sandbox::FsRule {
-                        nofollow: false,
-                        path,
-                        access: cplt::sandbox::FsAccess {
-                            read: false,
-                            write: true,
-                            execute: false,
-                            ioctl: false,
-                            create_dirs: false,
-                        },
-                    }),
-            );
-        match cplt::session_summary::path_refusal(&path, |p| {
-            cplt::check::writable_tree_on_path(&writable, &home_dir, p)
-        }) {
-            Ok(checked) => cplt::session_summary::set_path(checked),
-            Err(why) => ui::warn_id(
-                "warn.session-summary-path-refused",
-                &format!(
-                    "not writing the session summary to {}: {why}. Point {} outside the \
-                     project and every write grant.",
-                    path.display(),
-                    cplt::session_summary::ENV
-                ),
-            ),
-        }
-    }
+    cplt::supervisor::checkpoint()?;
+    validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
 
     // Preflight: verify the sandbox mechanism works on this system
     if !resolved.no_validate {
@@ -6441,6 +6400,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             Err(e) => bail!("Sandbox validation failed: {e}"),
         }
     }
+    cplt::supervisor::checkpoint()?;
 
     // Print comprehensive summary and confirm before launching Copilot
     let confirm = if resolved.quiet {
@@ -6567,6 +6527,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     let trusted_before = (active_agent == agent::Agent::Copilot
         && !resolved.allow_copilot_host_persistence)
         .then(|| agent::copilot_trusted_folders(&home_dir));
+    cplt::supervisor::checkpoint()?;
     let exit_code = run_audited_session(
         &AuditedSession {
             cli: &cli,
@@ -6613,29 +6574,178 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         },
     );
 
-    cplt::session_summary::finish(exit_code);
+    if cplt::supervisor::active() {
+        cplt::session_summary::supervised_launch_result(exit_code);
+    } else {
+        cplt::session_summary::finish(exit_code);
+    }
     Ok(ExitCode::from(exit_code))
 }
 
+fn validate_session_summary(
+    resolved: &config::Resolved,
+    policy: &sandbox::LandlockPolicy,
+    prepared: &sandbox::PreparedSandbox,
+    home_dir: &Path,
+) -> std::io::Result<()> {
+    // Assembly has now loaded the managed layer against the launch's write grants.
+    cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
+    cplt::session_summary::set_settings(
+        config::BOOL_KEYS
+            .iter()
+            .zip(&resolved.bool_layers)
+            .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
+            .map(|(row, _)| format!("{}.{}", row.section, row.key))
+            .collect(),
+    );
+    if let Some(path) = cplt::session_summary::path_from_env()
+        && cplt::session_summary::launched()
+    {
+        // Include emitted write grants the policy model omits on macOS.
+        let mut writable = policy.clone();
+        writable
+            .fs_rules
+            .extend(
+                prepared
+                    .emitted_write_roots()
+                    .into_iter()
+                    .map(|path| sandbox::FsRule {
+                        nofollow: false,
+                        path,
+                        access: sandbox::FsAccess {
+                            read: false,
+                            write: true,
+                            execute: false,
+                            ioctl: false,
+                            create_dirs: false,
+                        },
+                    }),
+            );
+        match cplt::session_summary::path_refusal(&path, |p| {
+            cplt::check::writable_tree_on_path(&writable, home_dir, p)
+        }) {
+            Ok(checked) => {
+                // A stop observed during validation must leave no target to write.
+                cplt::supervisor::checkpoint()?;
+                cplt::session_summary::set_path(checked);
+            }
+            Err(why) => ui::warn_id(
+                "warn.session-summary-path-refused",
+                &format!(
+                    "not writing the session summary to {}: {why}. Point {} outside the \
+                     project and every write grant.",
+                    path.display(),
+                    cplt::session_summary::ENV
+                ),
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Parse with the same grammar as the launch, before clean_env can reuse a
+/// descriptor number the caller supplied. Leave flagless startup on its old path.
+fn claim_supervisor(args: &[std::ffi::OsString]) -> Option<(Cli, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let marker = args.get(1).is_some_and(|a| a == cplt::clean_env::MARKER);
+    let rest = args.get(if marker { 3 } else { 1 }..).unwrap_or_default();
+    if !rest.iter().take_while(|a| *a != "--").any(|a| {
+        let arg = a.as_encoded_bytes();
+        arg == b"--supervisor-fd" || arg.starts_with(b"--supervisor-fd=")
+    }) {
+        return None;
+    }
+    let refuse = |why: &str| -> ! {
+        eprintln!("cplt: {why}");
+        std::process::exit(2);
+    };
+    let cli = match Cli::try_parse_from(args.iter().take(1).chain(rest)) {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() => e.exit(),
+        Err(_) => refuse("--supervisor-fd is only supported on launches"),
+    };
+    let fd = cli.supervisor_fd?;
+    if !matches!(cli.command, None | Some(Command::Exec { .. }))
+        || cli.print_profile
+        || cli.doctor
+        || cli.init_config
+        || cli.shell_setup
+        || cli.shell_install
+        || cli.shell_uninstall
+        || cli.shims
+    {
+        refuse("--supervisor-fd is only supported on launches");
+    }
+    if let Some(Command::Exec {
+        shell_cmd: None,
+        cmd,
+    }) = &cli.command
+        && cmd.is_empty()
+    {
+        refuse("cplt exec: no command given");
+    }
+    let env_fd = marker
+        .then(|| args.get(2)?.to_str()?.parse().ok())
+        .flatten();
+    cplt::supervisor::validate_reader(fd, env_fd).unwrap_or_else(|e| refuse(&e.to_string()));
+    // The caller transferred ownership; the validated fd is distinct from
+    // stdio and the environment pipe. No other Rust owner exists.
+    let reader = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    cplt::supervisor::check_startup().unwrap_or_else(|e| refuse(&e.to_string()));
+    Some((cli, reader))
+}
+
+fn run_supervised(cli: Cli, reader: std::os::fd::OwnedFd) -> anyhow::Result<ExitCode> {
+    use cplt::supervisor::{Watcher, checkpoint};
+    let agent = if matches!(cli.command, Some(Command::Exec { .. })) {
+        "shell"
+    } else {
+        "unknown" // Replaced by the resolved agent before summary validation.
+    };
+    Watcher::install()?;
+    cplt::session_summary::begin(agent);
+    let _watcher = Watcher::start(reader)?;
+    checkpoint()?;
+    run(cli)
+}
+
 fn main() -> ExitCode {
+    use std::os::fd::AsRawFd;
+    let args: Vec<_> = std::env::args_os().collect();
+    let supervisor = claim_supervisor(&args);
     // Before anything can start a thread: setns(CLONE_NEWUSER) needs one.
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(cplt::worktree_ns::HELPER_ARG.as_ref()) {
+    if args
+        .get(1)
+        .is_some_and(|a| a == cplt::worktree_ns::HELPER_ARG)
+    {
         return cplt::worktree_ns::helper_main();
     }
     // SAFETY: no thread exists yet.
-    let args = unsafe { cplt::clean_env::launch() };
+    let args =
+        unsafe { cplt::clean_env::launch(args, supervisor.as_ref().map(|(_, fd)| fd.as_raw_fd())) };
     cplt::session_summary::mark_process_start();
-    let cli = Cli::parse_from(args);
-    let result = run(cli);
+    let (supervised, quiet, mut result) = match supervisor {
+        Some((cli, reader)) => {
+            let quiet = matches!(cli.command, Some(Command::Exec { .. })) && !cli.no_quiet;
+            (true, quiet, run_supervised(cli, reader))
+        }
+        None => (false, false, run(Cli::parse_from(args))),
+    };
     // A path that never reached a validated state dir (doctor, an early
     // error) still prints its queued notices, without touching state.
     flush_notices(Path::new(""), Path::new(""), false);
-    if result.is_err() {
+    if supervised {
+        let (stop, reason) = cplt::supervisor::finish();
+        let code = cplt::session_summary::finish_supervised(stop, reason);
+        if result.is_ok() || stop.is_some() {
+            result = Ok(ExitCode::from(code));
+        }
+    } else if result.is_err() {
         cplt::session_summary::setup_failed();
     }
     cplt::session_summary::write_if_requested();
-    if let Some(line) = cplt::session_summary::exit_line() {
+    if !quiet && let Some(line) = cplt::session_summary::exit_line() {
         ui::info(&line);
     }
     match result {
@@ -8766,6 +8876,7 @@ fn assemble_sandbox(
 
     // Start proxy (handle returned for RAII ownership). Before the profile is
     // built, so the actual ephemeral port can be embedded in it.
+    cplt::supervisor::checkpoint()?;
     let proxy_handle = start_proxy_if_enabled(
         resolved,
         cli,
@@ -9616,6 +9727,7 @@ fn run_exec_command(
         active_agent: _,
         launch_dir: _,
     } = resolve_context(cli, false)?;
+    cplt::supervisor::checkpoint()?;
 
     let repo_paths: Vec<PathBuf> = repo_roots.iter().map(|r| r.dir.clone()).collect();
     let repo_git_dirs = sandbox::named_root_git_dirs(&repo_paths).map_err(anyhow::Error::msg)?;
@@ -9800,6 +9912,10 @@ fn run_exec_command(
         return Ok(ExitCode::SUCCESS);
     }
 
+    cplt::supervisor::checkpoint()?;
+    if cplt::supervisor::active() {
+        validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
+    }
     // Preflight: verify the sandbox mechanism works on this system.
     // Respects --no-validate (same as the main agent flow).
     arm_worktree_broker(&mut worktree_broker, &mut prepared)?;
@@ -9809,6 +9925,7 @@ fn run_exec_command(
             Err(e) => bail!("Sandbox validation failed: {e}"),
         }
     }
+    cplt::supervisor::checkpoint()?;
 
     if !resolved.quiet {
         note_forced_proxy(&home_dir, &project_dir, resolved.proxy_forced);
@@ -9840,6 +9957,7 @@ fn run_exec_command(
     // Same audited session as the agent launch (#1199). In exec mode quiet
     // defaults on (scripting UX), so the audit is off unless the user passes
     // --no-quiet.
+    cplt::supervisor::checkpoint()?;
     let exit_code = run_audited_session(
         &AuditedSession {
             cli,
@@ -9860,6 +9978,9 @@ fn run_exec_command(
         |_, _| {},
     );
 
+    if cplt::supervisor::active() {
+        cplt::session_summary::supervised_launch_result(exit_code);
+    }
     Ok(ExitCode::from(exit_code))
 }
 

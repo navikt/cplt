@@ -32,6 +32,7 @@ pub mod session_summary;
 pub mod settings;
 pub mod shim;
 pub mod subscriptions;
+pub mod supervisor;
 pub mod token_inject;
 pub mod trust;
 pub mod ui;

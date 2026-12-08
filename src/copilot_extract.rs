@@ -5,6 +5,8 @@
 //! so `cplt` has to force the extraction before entering it (#166).
 
 use cplt::sandbox::{CacheEnv, copilot_pkg_dir, cplt_state_file, process_env};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use cplt::supervisor;
 use cplt::ui;
 use std::path::Path;
 use std::path::PathBuf;
@@ -74,6 +76,7 @@ pub fn ensure_copilot_extracted(
     home: &Path,
     project_dir: &Path,
 ) -> Result<(), String> {
+    supervisor::checkpoint().map_err(|e| e.to_string())?;
     // Security guard: this preflight executes `copilot --version` outside the
     // sandbox. If PATH resolves to a project-local wrapper script, that script
     // would run unsandboxed with full user privileges before trust lock applies.
@@ -156,6 +159,9 @@ pub fn ensure_copilot_extracted(
         let dirs_before = extraction_dirs(&pkg_base);
         let attempt = run_extraction_attempt(copilot_bin, &pkg_base, &project, &dirs_before)
             .map_err(|e| {
+                if let Err(stopped) = supervisor::checkpoint() {
+                    return stopped.to_string();
+                }
                 format!(
                     "Failed to spawn copilot for extraction: {e}\n  \
                      Try running '{} --version' manually to trigger extraction",
@@ -163,6 +169,7 @@ pub fn ensure_copilot_extracted(
                 )
             })?;
         let outcome = resolve_extraction(copilot_bin, &pkg_base, &project, &dirs_before, &attempt);
+        supervisor::checkpoint().map_err(|e| e.to_string())?;
         if attempt.version.is_some() {
             reported_version = attempt.version;
         }
@@ -267,8 +274,8 @@ const EXTRACTION_ENV_ALLOWLIST: &[&str] = &[
 
 /// Build a `copilot` command for the extraction preflight.
 ///
-/// Both preflight spawns run OUTSIDE the sandbox, as the user, before
-/// `sandbox::preflight` and before the launch confirmation. The `-p exit`
+/// Both extraction spawns run outside the sandbox, as the user, after launch
+/// confirmation. The `-p exit`
 /// fallback is not a probe but a full agent session: it loads user config, MCP
 /// servers, and any instruction file it finds under its working directory. An
 /// inherited cwd is the untrusted project, and an inherited environment carries
@@ -362,17 +369,18 @@ fn run_extraction_attempt(
     project: &Path,
     dirs_before: &std::collections::HashSet<String>,
 ) -> Result<ExtractionAttempt, std::io::Error> {
-    let mut child = extraction_command(
-        copilot_bin,
-        &["--no-auto-update", "--version"],
-        pkg_base,
-        project,
-    )
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null())
-    .spawn()?;
-    let mut child_stdout = child.stdout.take();
+    let mut child = supervisor::spawn_setup_child(
+        extraction_command(
+            copilot_bin,
+            &["--no-auto-update", "--version"],
+            pkg_base,
+            project,
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null()),
+    )?;
+    let child_stdout = child.stdout.take();
 
     // Poll for extraction completion. We check for both:
     // 1. A new directory with `.extraction-complete` marker (normal success)
@@ -390,6 +398,7 @@ fn run_extraction_attempt(
     let mut saw_extracting = false;
     let mut child_exit_ok = false;
     loop {
+        check_extraction_stop(&mut child)?;
         if let Some(name) = find_new_extracted_dir(pkg_base, dirs_before) {
             extracted_dir_name = Some(name);
             break;
@@ -432,6 +441,7 @@ fn run_extraction_attempt(
     // re-extract — and that write is denied inside the sandbox (EPERM).
     if extracted_dir_name.is_none() && has_extracting_dir(pkg_base) {
         for _ in 0..240 {
+            check_extraction_stop(&mut child)?;
             if let Some(name) = find_new_extracted_dir(pkg_base, dirs_before) {
                 extracted_dir_name = Some(name);
                 break;
@@ -445,11 +455,24 @@ fn run_extraction_attempt(
 
     let _ = child.kill();
     let _ = child.wait();
+    supervisor::checkpoint()?;
 
     // Read the version copilot reported (printed during the same startup that
     // performs extraction).
-    let version = child_stdout.take().and_then(|mut out| {
+    let version = child_stdout.and_then(|mut out| {
         use std::io::Read;
+        if supervisor::active() {
+            use std::os::fd::AsRawFd;
+            // A descendant can outlive the reaped child with stdout still open.
+            supervisor::nonblocking(out.as_raw_fd()).ok()?;
+            let mut bytes = Vec::new();
+            if let Err(e) = out.take(64 * 1024).read_to_end(&mut bytes)
+                && e.kind() != std::io::ErrorKind::WouldBlock
+            {
+                return None;
+            }
+            return parse_copilot_version(std::str::from_utf8(&bytes).ok()?);
+        }
         let mut s = String::new();
         out.read_to_string(&mut s).ok()?;
         parse_copilot_version(&s)
@@ -465,6 +488,16 @@ fn run_extraction_attempt(
         version,
         exit_ok: child_exit_ok,
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_extraction_stop(child: &mut std::process::Child) -> std::io::Result<()> {
+    if let Err(stopped) = supervisor::checkpoint() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(stopped);
+    }
+    Ok(())
 }
 
 /// The verdict on one extraction attempt.
@@ -616,16 +649,17 @@ fn try_extraction_fallback(
     project: &Path,
     dirs_before: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    let child = extraction_command(
-        copilot_bin,
-        &["--no-auto-update", "-p", "exit"],
-        pkg_base,
-        project,
-    )
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .spawn();
+    let child = supervisor::spawn_setup_child(
+        extraction_command(
+            copilot_bin,
+            &["--no-auto-update", "-p", "exit"],
+            pkg_base,
+            project,
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()),
+    );
 
     let Ok(mut child) = child else {
         return None;
@@ -635,6 +669,7 @@ fn try_extraction_fallback(
     ui::info("Checking the Copilot runtime (first run after update)...");
 
     for _ in 0..60 {
+        check_extraction_stop(&mut child).ok()?;
         if let Some(name) = find_new_extracted_dir(pkg_base, dirs_before) {
             let _ = child.kill();
             let _ = child.wait();
@@ -824,6 +859,68 @@ fn find_complete_dir_for_version(pkg_base: &Path, version: &str) -> Option<Strin
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod copilot_extraction_tests {
     use super::*;
+    use std::collections::HashSet;
+
+    fn supervised_test(name: &str, test: impl FnOnce(std::io::PipeWriter)) {
+        const CASE: &str = "CPLT_EXTRACTION_TEST";
+        let name = format!("copilot_extract::copilot_extraction_tests::{name}");
+        if std::env::var(CASE).as_deref() == Ok(&name) {
+            let (reader, writer) = std::io::pipe().unwrap();
+            supervisor::Watcher::install().unwrap();
+            let _watcher = supervisor::Watcher::start(reader.into()).unwrap().unwrap();
+            test(writer);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CASE, &name)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{name}: {}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn supervised_extraction_does_not_wait_for_descendant_stdout() {
+        supervised_test(
+            "supervised_extraction_does_not_wait_for_descendant_stdout",
+            |_writer| {
+                let f = fixture("held-stdout", "/bin/sleep 5 &\nprintf '0.0.123\\n'");
+                let start = std::time::Instant::now();
+                let attempt =
+                    run_extraction_attempt(&f.bin, &f.pkg, &f.project, &HashSet::new()).unwrap();
+                assert_eq!(attempt.version.as_deref(), Some("0.0.123"));
+                assert!(start.elapsed() < std::time::Duration::from_secs(4));
+            },
+        );
+    }
+
+    #[test]
+    fn supervised_extraction_cancels_running_probe() {
+        supervised_test("supervised_extraction_cancels_running_probe", |writer| {
+            use std::time::{Duration, Instant};
+            let f = fixture("cancelled-probe", ": > ready\nexec /bin/sleep 6");
+            let ready = f.pkg.join("ready");
+            let start = Instant::now();
+            let stop = std::thread::spawn(move || {
+                while !ready.exists() {
+                    assert!(start.elapsed() < Duration::from_secs(4), "probe never ran");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(writer);
+            });
+            let attempt = run_extraction_attempt(&f.bin, &f.pkg, &f.project, &HashSet::new());
+            stop.join().unwrap();
+            assert!(attempt.is_err());
+            assert_eq!(supervisor::stop_exit_code(), Some(143));
+            assert!(start.elapsed() < Duration::from_secs(5));
+        });
+    }
 
     /// #374: the directory the preflight polls follows Copilot's cache
     /// variables; cplt's own marker directory does not move with them.
