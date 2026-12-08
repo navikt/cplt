@@ -2,6 +2,14 @@
 
 The sandbox is kernel-enforced, so **all restrictions apply to every process spawned inside it**: dev servers, test runners, build tools, package managers. That is deliberate, since a sandboxed agent could otherwise escape by spawning a child process. It does affect some workflows.
 
+## Supervised launch stops only the direct child
+
+`--supervisor-fd=<fd>` signals the direct sandbox child only. Descendants can
+keep running on macOS Seatbelt and plain Linux Landlock after cplt exits
+([#1339](https://github.com/navikt/cplt/issues/1339)). They remain sandboxed.
+The two-second grace period applies to the direct child. cplt still finalizes
+the audit and releases its session resources.
+
 ## Copilot's VS Code launcher and Keychain substitution
 
 On macOS, an editor-provided Copilot launcher can exit with

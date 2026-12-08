@@ -198,6 +198,14 @@ Startup locks are the exception: `trust.json.lock/`, `auth.json.lock/` and `sett
 
 ## Threat model
 
+Supervised launch is a caller-liveness contract, not process-tree containment.
+cplt seals the read end across helper and agent execs, and keeps it out of the
+fork-only environment writer. A wrapper must keep the sole writer out of its
+own children. On EOF, only cplt's synchronous child owner can signal the direct
+sandbox child; it retires the target before releasing a waitable PID. See
+[known impacts](docs/known-impacts.md#supervised-launch-stops-only-the-direct-child)
+for descendants that can survive.
+
 cplt assumes the sandboxed agent is **untrusted**, because it executes arbitrary code suggestions on your machine. The threat model covers:
 
 | Threat | Example | Defense layer |

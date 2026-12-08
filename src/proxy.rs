@@ -706,6 +706,15 @@ pub struct ProxyHandle {
     classification_wake_rx: mpsc::Receiver<()>,
 }
 
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        // Supervised setup can cancel before the audited session takes ownership.
+        if crate::supervisor::active() {
+            self.shutdown();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcceptLoopOutcome {
     Closed(Instant),
