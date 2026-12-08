@@ -263,7 +263,14 @@ fn extension_hostname(host: &str) -> String {
 /// A selector names a repository, not a transport endpoint. Check the raw
 /// authority before dropping userinfo and a valid transport port from the pin.
 fn repo_selector_url_parts(value: &str) -> Option<(&str, &str)> {
-    if value.bytes().any(|b| b.is_ascii_control()) {
+    // Validate escapes before dropping the query, fragment, or userinfo.
+    if value.bytes().any(|b| b.is_ascii_control())
+        || !value.split('%').skip(1).all(|s| {
+            s.as_bytes()
+                .get(..2)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
         return None;
     }
     let remote = value.split(['?', '#']).next()?;
@@ -282,11 +289,6 @@ fn repo_selector_url_parts(value: &str) -> Option<(&str, &str)> {
         if !user
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b))
-            || !user.split('%').skip(1).all(|s| {
-                s.as_bytes()
-                    .get(..2)
-                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            })
         {
             return None;
         }
@@ -8867,6 +8869,8 @@ mod tests {
             "github.com/navikt/cplt.git",
             "navikt/cplt.git",
             "/navikt/cplt",
+            "https://github.com/navikt/cplt#%zz",
+            "https://github.com/navikt/cplt?ref=%zz",
         ] {
             let refusal = gate_with_scope_resolver_for(
                 &["pr", "view", "1", "--repo", value],
