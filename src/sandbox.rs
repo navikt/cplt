@@ -6206,6 +6206,28 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn supervised_preflight_requires_spawn_authorization() {
+        use crate::supervisor::{authorize, test_hooks::isolated};
+
+        isolated(
+            "sandbox::tests::supervised_preflight_requires_spawn_authorization",
+            || {
+                let home = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let mut config = test_config(home.path(), &[]);
+                config.project_dir = project.path();
+                let sandbox = prepare(&config).unwrap();
+                let result = authorize(|| preflight(&sandbox)).unwrap();
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Failed to run sandbox-exec: supervised launch cancelled"
+                );
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn keychain_probe_gets_only_the_helper_env() {
         let before = crate::clean_env::helper_env_calls();
         // A stub, never the real keychain.

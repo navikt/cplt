@@ -639,34 +639,59 @@ mod tests {
     }
 
     #[test]
-    fn claim_rejects_writers_files_sockets_and_env_aliases() {
-        let (read, write) = io::pipe().unwrap();
-        let alias = read.try_clone().unwrap();
-        let file = tempfile::tempfile().unwrap();
-        let (socket, _peer) = UnixStream::pair().unwrap();
+    fn claim_rejects_the_pipe_write_end() {
+        let (_read, write) = io::pipe().unwrap();
         assert!(validate_reader(write.as_raw_fd(), None).is_err());
-        assert!(validate_reader(file.as_raw_fd(), None).is_err());
-        assert!(validate_reader(socket.as_raw_fd(), None).is_err());
-        assert!(validate_reader(read.as_raw_fd(), Some(read.as_raw_fd())).is_err());
-        assert!(validate_reader(read.as_raw_fd(), Some(alias.as_raw_fd())).is_err());
     }
 
     #[test]
-    fn claim_rejects_read_write_and_path_only_fifos() {
+    fn claim_rejects_a_read_only_regular_file() {
+        let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        assert!(validate_reader(file.as_raw_fd(), None).is_err());
+    }
+
+    #[test]
+    fn claim_rejects_a_socket() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        assert!(validate_reader(socket.as_raw_fd(), None).is_err());
+    }
+
+    #[test]
+    fn claim_rejects_the_environment_pipe_itself() {
+        let (read, _write) = io::pipe().unwrap();
+        assert!(validate_reader(read.as_raw_fd(), Some(read.as_raw_fd())).is_err());
+    }
+
+    #[test]
+    fn claim_rejects_an_environment_pipe_alias() {
+        let (read, _write) = io::pipe().unwrap();
+        let alias = read.try_clone().unwrap();
+        assert_ne!(read.as_raw_fd(), alias.as_raw_fd());
+        validate_reader(read.as_raw_fd(), None).unwrap();
+        assert!(validate_reader(read.as_raw_fd(), Some(alias.as_raw_fd())).is_err());
+    }
+
+    fn open_fifo(flags: libc::c_int) -> OwnedFd {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let name = std::ffi::CString::new(dir.path().join("fifo").as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let reject = |flags| {
-            let fd =
-                unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NONBLOCK) };
-            assert!(fd >= 0, "{}", io::Error::last_os_error());
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            assert!(validate_reader(fd.as_raw_fd(), None).is_err());
-        };
-        reject(libc::O_RDWR);
-        #[cfg(target_os = "linux")]
-        reject(libc::O_PATH);
+        let fd = unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    #[test]
+    fn claim_rejects_a_read_write_fifo() {
+        let fd = open_fifo(libc::O_RDWR);
+        assert!(validate_reader(fd.as_raw_fd(), None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claim_rejects_a_path_only_fifo() {
+        let fd = open_fifo(libc::O_PATH);
+        assert!(validate_reader(fd.as_raw_fd(), None).is_err());
     }
 
     #[test]
