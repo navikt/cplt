@@ -309,10 +309,7 @@ fn poll(fds: &mut [libc::pollfd], ms: i32) -> io::Result<i32> {
 #[cfg(target_os = "linux")]
 pub(crate) fn poll_setup(fd: RawFd, events: i16, ms: i32) -> io::Result<i32> {
     checkpoint()?;
-    let result = poll(
-        &mut [pollfd(stop_fd(), libc::POLLIN), pollfd(fd, events)],
-        ms,
-    );
+    let result = poll(&mut [pollfd(fd, events)], ms);
     checkpoint()?;
     result
 }
