@@ -248,7 +248,10 @@ pub(crate) fn caller_lost() -> bool {
 }
 
 pub(crate) fn authorize<T>(attempt: impl FnOnce() -> T) -> Option<T> {
-    STATE.compare_exchange(0, ATTEMPT, SeqCst, SeqCst).ok()?;
+    let state = STATE.load(SeqCst);
+    STATE
+        .compare_exchange(state, state | ATTEMPT, SeqCst, SeqCst)
+        .ok()?;
     let result = attempt();
     STATE.fetch_and(!ATTEMPT, SeqCst);
     Some(result)
