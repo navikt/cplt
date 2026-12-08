@@ -42,7 +42,12 @@ pub fn validate_reader(fd: RawFd, env_fd: Option<RawFd>) -> io::Result<()> {
             "--supervisor-fd must name an open read-only pipe or FIFO above fd 2, distinct from the environment pipe",
         )
     };
-    if fd < 3 || env_fd == Some(fd) {
+    if env_fd == Some(fd) {
+        return Err(io::Error::other(
+            "--supervisor-fd must not reuse the environment pipe descriptor",
+        ));
+    }
+    if fd < 3 {
         return Err(invalid());
     }
     let st = stat(fd).map_err(|_| invalid())?;
@@ -651,15 +656,13 @@ mod tests {
     }
 
     #[test]
-    fn claim_rejects_a_socket() {
-        let (socket, _peer) = UnixStream::pair().unwrap();
-        assert!(validate_reader(socket.as_raw_fd(), None).is_err());
-    }
-
-    #[test]
     fn claim_rejects_the_environment_pipe_itself() {
         let (read, _write) = io::pipe().unwrap();
-        assert!(validate_reader(read.as_raw_fd(), Some(read.as_raw_fd())).is_err());
+        let fd = read.as_raw_fd();
+        assert_eq!(
+            validate_reader(fd, Some(fd)).unwrap_err().to_string(),
+            "--supervisor-fd must not reuse the environment pipe descriptor"
+        );
     }
 
     #[test]

@@ -916,6 +916,27 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_error_preserves_recorded_agent_exit() {
+        crate::supervisor::test_hooks::isolated(
+            "session_summary::tests::supervisor_error_preserves_recorded_agent_exit",
+            || {
+                with(|s| *s = state());
+                supervised_child_started(false);
+                supervised_child_exited(Some(7), None);
+                supervised_launch_result(7);
+                assert_eq!(finish_supervised(Some(1), Some("supervisor-error")), 7);
+                with(|s| {
+                    assert_eq!(render(s, &[])["agent_exit_reason"], "exit");
+                    assert_eq!(
+                        exit_line_for(s).as_deref(),
+                        Some("agent exited with code 7")
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
     fn bubblewrap_supervisor_exit_line_reports_the_child_signal() {
         let mut s = state();
         s.exit_reason = Some("bubblewrap-supervisor");
