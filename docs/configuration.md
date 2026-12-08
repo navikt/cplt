@@ -82,7 +82,9 @@ winning stop, if any: `supervisor-lost`,
 `child_exit_code` or `child_signal` records the direct child's actual status,
 and both are absent before spawn or for discarded setup helpers. Caller loss
 can therefore yield `exit_code: 143` and `child_exit_code: 7` together.
-`agent_exit_reason` can also be `supervisor-lost` or `bubblewrap-supervisor`.
+`agent_exit_reason` can also be `supervisor-lost`, `bubblewrap-supervisor`, or
+`supervisor-error`. A supervisor error is the exit reason when no child status
+was recorded.
 After a bubblewrap ACK, `child_status_source` is `bubblewrap-supervisor`.
 The ACK authorizes launch and does not establish that the agent ran.
 

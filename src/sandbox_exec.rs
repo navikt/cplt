@@ -2068,14 +2068,11 @@ pub fn preflight(sandbox: &super::PreparedSandbox) -> Result<(), String> {
         .arg("/usr/bin/true");
     let output = if crate::supervisor::active() {
         use std::process::Stdio;
-        crate::supervisor::checkpoint().and_then(|()| {
-            let child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            crate::supervisor::helper_output(child, &[])
-        })
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::supervisor::spawn_setup_child(&mut cmd)
+            .and_then(|child| crate::supervisor::helper_output(child, &[]))
     } else {
         cmd.output()
     }

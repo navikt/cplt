@@ -246,12 +246,12 @@ fn apply(set: &[(PathBuf, Mode)], supervised_startup: bool) -> Result<(), String
             Ok(())
         });
     }
-    if supervised_startup {
-        crate::supervisor::checkpoint().map_err(|e| e.to_string())?;
+    let mut child = if supervised_startup {
+        crate::supervisor::spawn_setup_child(&mut cmd)
+    } else {
+        cmd.spawn()
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot start the namespace helper: {e}"))?;
+    .map_err(|e| format!("cannot start the namespace helper: {e}"))?;
     let out = if supervised_startup {
         crate::supervisor::helper_output(child, input.as_bytes())
     } else {
@@ -388,4 +388,26 @@ fn bind(path: &Path, mode: Mode) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::{authorize, test_hooks::isolated};
+
+    #[test]
+    fn supervised_namespace_apply_requires_spawn_authorization() {
+        isolated(
+            "worktree_ns::tests::supervised_namespace_apply_requires_spawn_authorization",
+            || {
+                let (read, _write) = std::io::pipe().unwrap();
+                NS.set(read.into()).unwrap();
+                let result = authorize(|| apply(&[], true)).unwrap();
+                assert_eq!(
+                    result.unwrap_err(),
+                    "cannot start the namespace helper: supervised launch cancelled"
+                );
+            },
+        );
+    }
 }

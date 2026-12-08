@@ -331,6 +331,18 @@ fn invalid_and_nonlaunch_supervisor_arguments() {
 }
 
 #[test]
+fn supervised_exec_requires_a_command_before_claiming_the_fd() {
+    let dir = common::home_temp_dir("supervisor");
+    let out = command(dir.path())
+        .args(["--supervisor-fd=3", "exec"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("cplt exec: no command given"), "{err}");
+}
+
+#[test]
 fn named_fifo_with_sole_writer() {
     use std::os::unix::ffi::OsStrExt;
     let dir = common::home_temp_dir("supervisor");
@@ -526,6 +538,39 @@ fn argument_after_dash_dash_is_not_claimed() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn agent_receives_supervisor_flag_after_dash_dash() {
+    let dir = common::home_temp_dir("flagless");
+    let mut cmd = command(dir.path());
+    launch_options(&mut cmd, false);
+    let out = cmd
+        .env("SHELL", "/bin/echo")
+        .args(["--", "--supervisor-fd=3"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"--supervisor-fd=3\n");
+}
+
+#[test]
+fn help_ignores_supervisor_spelling_after_dash_dash() {
+    let dir = common::home_temp_dir("flagless");
+    let out = command(dir.path())
+        .args(["--help", "--", "--supervisor-fd=3"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
 }
 
 #[test]

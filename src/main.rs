@@ -6643,16 +6643,29 @@ fn validate_session_summary(
     Ok(())
 }
 
+fn has_supervisor_flag(args: &[std::ffi::OsString]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        let arg = a.as_encoded_bytes();
+        arg == b"--supervisor-fd" || arg.starts_with(b"--supervisor-fd=")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn supervisor_flag_scan_stops_at_dash_dash() {
+    for flag in ["--supervisor-fd", "--supervisor-fd=3"] {
+        assert!(has_supervisor_flag(&[flag.into(), "--".into()]));
+        assert!(!has_supervisor_flag(&["--".into(), flag.into()]));
+    }
+}
+
 /// Parse with the same grammar as the launch, before clean_env can reuse a
 /// descriptor number the caller supplied. Leave flagless startup on its old path.
 fn claim_supervisor(args: &[std::ffi::OsString]) -> Option<(Cli, std::os::fd::OwnedFd)> {
     use std::os::fd::FromRawFd;
     let marker = args.get(1).is_some_and(|a| a == cplt::clean_env::MARKER);
     let rest = args.get(if marker { 3 } else { 1 }..).unwrap_or_default();
-    if !rest.iter().take_while(|a| *a != "--").any(|a| {
-        let arg = a.as_encoded_bytes();
-        arg == b"--supervisor-fd" || arg.starts_with(b"--supervisor-fd=")
-    }) {
+    if !has_supervisor_flag(rest) {
         return None;
     }
     let refuse = |why: &str| -> ! {
