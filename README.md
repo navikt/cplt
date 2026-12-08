@@ -490,6 +490,24 @@ Same pattern mise, direnv, and starship use.
 
 > **Note:** cplt refuses to nest. If it detects that it is already running inside a sandbox (via the `__CPLT_WRAPPED` environment variable), it will not launch again. Read-only subcommands such as `--print-profile` and `cplt doctor` still work inside an existing sandbox.
 
+### Supervised launches
+
+Pass `--supervisor-fd=<fd>` before `--`, or use
+`cplt --supervisor-fd=<fd> exec -- <cmd>`. This requires a session without a
+controlling terminal. The existing launch confirmation rules still apply.
+Inspection and other non-launch commands reject the flag.
+
+Transfer the read end of an anonymous pipe on fd 3 or higher. Keep the sole
+writer in the caller, close-on-exec, and close all other copies. cplt discards
+bytes and stops on EOF. For a named FIFO, open the sole writer before handoff,
+prevent anyone from reopening it, and unlink the FIFO once both ends are open
+if possible.
+
+When caller loss wins, cplt exits `143`. It sends `SIGTERM` to its direct
+sandbox child if still live, then `SIGKILL` if that child is still live after
+two seconds. If the child retires first, cplt keeps its result. Descendants
+can survive on Seatbelt and plain Landlock ([#1339](https://github.com/navikt/cplt/issues/1339)).
+
 ### PATH shims (opt-in)
 
 An alias only reaches an interactive shell that read your rc file. It does nothing for `zsh -c`, a script, `command copilot`, or an agent your IDE starts. PATH shims cover those:
@@ -646,6 +664,7 @@ The default output is written to be pasted into an issue. `--verbose` prints abs
 | --- | --- |
 | `--doctor` | **Deprecated.** Use the `cplt doctor` subcommand instead |
 | `--print-profile` | Print the generated sandbox profile (SBPL) and exit |
+| `--supervisor-fd=<fd>` | Stop a headless launch when the caller closes its pipe writer. Also works before `exec`; see [supervised launches](#supervised-launches) |
 | `--show-denials` | Stream macOS sandbox denial logs in real time |
 | `--no-validate` | Skip the startup check that verifies sandbox restrictions are active |
 | `-y, --yes` | Skip the interactive confirmation prompt. On a TTY cplt asks only on the first launch in a project and when the profile changed since the last confirmed launch; with `--quiet` it asks every time, since the table is hidden. Required when stdin is not a TTY, so CI and scripts need it. Also `sandbox.yes = true` in config (`cplt config set sandbox.yes true`), which skips the prompt on every launch; `--no-yes` brings it back for one run |

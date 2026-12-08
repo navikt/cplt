@@ -3821,7 +3821,9 @@ pub fn exec_sandboxed(
     quiet: bool,
     on_launch: &dyn Fn(),
 ) -> u8 {
-    exec::install_signal_forwarding();
+    if !crate::supervisor::active() {
+        exec::install_signal_forwarding();
+    }
     if let Some(code) = exec::stop_exit_code() {
         return code;
     }
@@ -3840,6 +3842,10 @@ pub fn exec_sandboxed(
         quiet,
         on_launch,
     )
+}
+
+pub(crate) fn install_supervised_signal_forwarding() -> std::io::Result<()> {
+    exec::install_supervised_signal_forwarding()
 }
 
 // ── Platform-specific prepare implementations ─────────────────

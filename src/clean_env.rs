@@ -31,8 +31,7 @@ const LIMIT: u64 = 4 << 20;
 ///
 /// # Safety
 /// Call before any thread is spawned: it calls `set_var`.
-pub unsafe fn launch() -> Vec<OsString> {
-    let mut args: Vec<OsString> = std::env::args_os().collect();
+pub unsafe fn launch(mut args: Vec<OsString>, supervisor: Option<i32>) -> Vec<OsString> {
     if args.get(1).is_some_and(|a| a == MARKER) {
         let fd = args.get(2).and_then(|s| s.to_str()?.parse::<i32>().ok());
         args.drain(1..3.min(args.len()));
@@ -48,7 +47,19 @@ pub unsafe fn launch() -> Vec<OsString> {
     }
     // Returns only on failure (no temp dir, exe gone). Availability over
     // hardening: say so, then run on as before.
-    let Err(e) = reexec(&args);
+    let forced = cfg!(debug_assertions) && std::env::var_os("CPLT_TEST_FAIL_REEXEC").is_some();
+    let Err(mut e) = reexec(
+        &args,
+        supervisor,
+        forced,
+        #[cfg(test)]
+        None,
+    );
+    if forced && supervisor.is_some() {
+        e = std::io::Error::other(format!(
+            "forced by CPLT_TEST_FAIL_REEXEC (debug build): {e}"
+        ));
+    }
     crate::ui::warn(&format!(
         "the launcher kept the full environment, so other processes of your user \
          (including the sandboxed agent) can read it: re-exec with a clean \
@@ -127,9 +138,14 @@ pub fn helper_env_calls() -> usize {
     HELPER_ENV_CALLS.with(std::cell::Cell::get)
 }
 
-fn reexec(args: &[OsString]) -> std::io::Result<std::convert::Infallible> {
+fn reexec(
+    args: &[OsString],
+    supervisor: Option<i32>,
+    forced: bool,
+    #[cfg(test)] before_exec: Option<&dyn Fn()>,
+) -> std::io::Result<std::convert::Infallible> {
     use std::os::unix::process::CommandExt;
-    if cfg!(debug_assertions) && std::env::var_os("CPLT_TEST_FAIL_REEXEC").is_some() {
+    if forced && supervisor.is_none() {
         return Err(std::io::Error::other(
             "forced by CPLT_TEST_FAIL_REEXEC (debug build)",
         ));
@@ -140,15 +156,40 @@ fn reexec(args: &[OsString]) -> std::io::Result<std::convert::Infallible> {
     if block.len() as u64 > LIMIT {
         return Err(std::io::Error::other("environment larger than 4 MiB"));
     }
-    let fd = send(&block)?;
+    let fd = send(
+        &block,
+        supervisor,
+        #[cfg(test)]
+        None,
+    )?;
     #[allow(clippy::disallowed_methods)] // exe is the resolved running binary
-    let mut cmd = std::process::Command::new(&exe);
+    let mut cmd = std::process::Command::new(if forced {
+        "/dev/null/cplt".as_ref()
+    } else {
+        exe.as_path()
+    });
     cmd.arg0(args.first().map_or(exe.as_os_str(), |a| a.as_os_str()))
         .arg(MARKER)
         .arg(fd.to_string())
         .args(args.iter().skip(1))
         .env_clear();
+    if let Some(reader) = supervisor
+        && let Err(err) = crate::supervisor::set_inheritable(reader, true)
+    {
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    #[cfg(test)]
+    if let Some(inspect) = before_exec {
+        inspect();
+    }
     let err = cmd.exec();
+    if let Some(reader) = supervisor
+        && let Err(err) = crate::supervisor::set_inheritable(reader, false)
+    {
+        eprintln!("cplt: cannot reseal --supervisor-fd after failed self-exec: {err}");
+        std::process::exit(1);
+    }
     // SAFETY: our read end; the exec did not happen.
     unsafe { libc::close(fd) };
     Err(err)
@@ -159,7 +200,11 @@ fn reexec(args: &[OsString]) -> std::io::Result<std::convert::Infallible> {
 /// pipe buffer holds only 16-64 KiB and no thread may exist yet, so a
 /// double-forked writer feeds it; the reader sees EOF when the writer exits.
 /// Returns the read end, inheritable across exec.
-fn send(block: &[u8]) -> std::io::Result<i32> {
+fn send(
+    block: &[u8],
+    supervisor: Option<i32>,
+    #[cfg(test)] inspect_writer: Option<&dyn Fn()>,
+) -> std::io::Result<i32> {
     let mut fds = [0; 2];
     // SAFETY: plain syscalls on descriptors this function owns.
     unsafe {
@@ -178,6 +223,13 @@ fn send(block: &[u8]) -> std::io::Result<i32> {
         if middle == 0 {
             // Single-threaded child: only async-signal-safe calls from here.
             libc::close(r);
+            if let Some(reader) = supervisor {
+                libc::close(reader);
+            }
+            #[cfg(test)]
+            if let Some(inspect) = inspect_writer {
+                inspect();
+            }
             if libc::fork() == 0 {
                 let mut rest = block;
                 while !rest.is_empty() {
@@ -343,7 +395,39 @@ mod tests {
     #[test]
     fn a_block_larger_than_a_pipe_buffer_arrives_whole() {
         let vars = vec![(OsString::from("BIG"), OsString::from("x".repeat(300_000)))];
-        let fd = send(&encode(vars.clone().into_iter())).unwrap();
+        let fd = send(&encode(vars.clone().into_iter()), None, None).unwrap();
         assert_eq!(read_env(fd).unwrap(), vars);
+    }
+
+    #[test]
+    fn failed_exec_attempt_reseals_the_supervisor_reader() {
+        use std::os::fd::AsRawFd;
+        let (read, _write) = std::io::pipe().unwrap();
+        let fd = read.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        let inspect = || assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, 0);
+        let err = reexec(&[], Some(fd), true, Some(&inspect)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+    }
+
+    #[test]
+    fn fork_only_environment_writer_does_not_inherit_the_reader() {
+        use std::os::fd::AsRawFd;
+        let (read, _write) = std::io::pipe().unwrap();
+        let fd = read.as_raw_fd();
+        let mut expected: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd, &raw mut expected) }, 0);
+        let inspect = || unsafe {
+            let mut found: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &raw mut found) == 0
+                && (found.st_dev, found.st_ino) == (expected.st_dev, expected.st_ino)
+                && libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE == libc::O_RDONLY
+            {
+                libc::_exit(99);
+            }
+        };
+        let env = send(&encode(std::iter::empty()), Some(fd), Some(&inspect)).unwrap();
+        assert!(read_env(env).unwrap().is_empty());
     }
 }
