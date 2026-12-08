@@ -185,7 +185,7 @@ fn reexec(
     }
     let err = cmd.exec();
     if let Some(reader) = supervisor
-        && let Err(err) = crate::supervisor::set_inheritable(reader, false)
+        && let Err(err) = crate::supervisor::set_inheritable(reader, true)
     {
         eprintln!("cplt: cannot reseal --supervisor-fd after failed self-exec: {err}");
         std::process::exit(1);
