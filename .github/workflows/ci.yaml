@@ -83,6 +83,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt -- --check
 
+      - name: Test release ABI guards
+        run: python3 -B hack/test-check-release-abi.py
+
       - name: Run offline probe checks
         run: python3 --version && python3 -B hack/test-probe-copilot-no-auth.py && python3 -B hack/test-probe-copilot-auth-contract.py && python3 -B hack/test-probe-linux-secret-service.py && python3 -B hack/test-check-pr-body.py
 
@@ -821,20 +824,12 @@ jobs:
   build-test-binaries:
     if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null)
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ endsWith(matrix.target, '-apple-darwin') && 'macos-latest' || (startsWith(matrix.target, 'aarch64-') && 'ubuntu-22.04-arm' || 'ubuntu-22.04') }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
+        target: [x86_64-apple-darwin, aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
 
@@ -844,22 +839,67 @@ jobs:
           toolchain: "1.94"
           targets: ${{ matrix.target }}
 
-      - name: Cache cargo registry and build
+      - name: Cache cargo downloads for cold builds
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: pr-build-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: pr-build-${{ matrix.target }}-
+          key: pr-cargo-downloads-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: pr-cargo-downloads-${{ matrix.target }}-
 
       - name: Build release binary
         run: |
           SHORT_SHA="${{ github.event.pull_request.head.sha }}"
           SHORT_SHA="${SHORT_SHA:0:7}"
           VERSION="pr${{ github.event.pull_request.number }}-${SHORT_SHA}"
-          CPLT_LONG_VERSION="$VERSION" cargo build --release --target ${{ matrix.target }}
+          CPLT_LONG_VERSION="$VERSION" cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Check release ABI
+        if: runner.os == 'Linux' || matrix.target == 'x86_64-apple-darwin'
+        run: python3 -B hack/check-release-abi.py '${{ matrix.target }}' 'target/${{ matrix.target }}/release/cplt'
+
+      - name: Smoke test native macOS release binary startup
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/cplt-artifact.XXXXXX")
+          trap 'rmdir "$scratch"' EXIT
+          export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache"
+          export XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/run"
+          export XDG_CONFIG_DIRS="$scratch/config-dirs" XDG_DATA_DIRS="$scratch/data-dirs"
+          'target/${{ matrix.target }}/release/cplt' --version
+
+      - name: Smoke test Intel startup and intercepted TLS under Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          test "$(uname -m)" = arm64
+          hosts=$(mktemp "$RUNNER_TEMP/cplt-hosts.XXXXXX")
+          cp /etc/hosts "$hosts"
+          trap 'sudo cp "$hosts" /etc/hosts && rm -f "$hosts"' EXIT
+          # The synthetic interception name must resolve locally. Keep the
+          # fixture outside the checkout and the sandbox's writable temp trees.
+          printf '\n127.0.0.1 cplt-smoke.githubcopilot.com\n' | sudo tee -a /etc/hosts >/dev/null
+          python3 -B hack/smoke-release-tls.py "${GITHUB_WORKSPACE%/*}" 'target/${{ matrix.target }}/release/cplt'
+
+      - name: Smoke test Linux startup and intercepted TLS on glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          docker build --tag cplt-artifact-smoke:rocky9 - <<'EOF'
+          FROM rockylinux:9
+          RUN dnf -y install python3 openssl git && dnf clean all
+          RUN install -d -m 0700 /opt/cplt-smoke
+          EOF
+          docker run --rm --network none --add-host cplt-smoke.githubcopilot.com:127.0.0.1 \
+            --mount "type=bind,source=$PWD/target/${{ matrix.target }}/release/cplt,target=/cplt,readonly" \
+            --mount "type=bind,source=$PWD/hack/smoke-release-tls.py,target=/smoke.py,readonly" \
+            cplt-artifact-smoke:rocky9 /bin/bash -euc '
+              glibc=$(getconf GNU_LIBC_VERSION)
+              machine=$(uname -m)
+              printf "%s (%s)\n" "$glibc" "$machine"
+              test "$glibc" = "glibc 2.34"
+              test "$machine" = "$1"
+              python3 -B /smoke.py /opt/cplt-smoke /cplt
+            ' bash '${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}'
 
       - name: Package
         run: |
@@ -881,7 +921,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: ${{ always() }}
-    needs: [pr-body-check, unit-tests, integration-tests, opencode-v2-e2e, opencode-v2-e2e-linux, linux-integration-tests, mcp-broker-e2e, doctor-fix-e2e]
+    needs: [pr-body-check, unit-tests, integration-tests, opencode-v2-e2e, opencode-v2-e2e-linux, linux-integration-tests, mcp-broker-e2e, doctor-fix-e2e, build-test-binaries]
     runs-on: ubuntu-latest
     # Body-edit runs wait for the code run's tests (CI_OK_WAIT_SECONDS below).
     timeout-minutes: 30
@@ -905,6 +945,7 @@ jobs:
           CI_OK_WAIT_SECONDS: "1500"
           BODY_RESULT: ${{ needs.pr-body-check.result }}
           CODE_RESULTS: ${{ format('{0},{1},{2},{3},{4},{5},{6}', needs.unit-tests.result, needs.integration-tests.result, needs.opencode-v2-e2e.result, needs.opencode-v2-e2e-linux.result, needs.linux-integration-tests.result, needs.mcp-broker-e2e.result, needs.doctor-fix-e2e.result) }}
+          ARTIFACT_RESULT: ${{ needs.build-test-binaries.result }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_ACTION" = "edited" ] && [ "$BASE_CHANGED" = "false" ]; then
@@ -923,5 +964,9 @@ jobs:
               exit 1
             fi
           done
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$ARTIFACT_RESULT" != "success" ]; then
+            echo "::error::ci-ok: the PR artifact matrix did not succeed (result: $ARTIFACT_RESULT)"
+            exit 1
+          fi
           python3 -B hack/check-pr-body.py --fetch-live
           echo "ci-ok: all required jobs succeeded"

@@ -107,7 +107,7 @@ pub(crate) mod bubblewrap_probe {
 }
 #[path = "sandbox_exec.rs"]
 mod exec;
-pub use exec::{GH_TOKEN_DIR_ENV, SCRATCH_DIR_ENV, opencode_handover_planned};
+pub use exec::{GH_TOKEN_DIR_ENV, SCRATCH_DIR_ENV, opencode_handover_planned, stop_exit_code};
 #[path = "sandbox_landlock.rs"]
 pub(crate) mod landlock_mod;
 
@@ -1889,7 +1889,7 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
     // an explicit grant on one would be accepted and do nothing.
     if key == "allow.write" && policy::is_zsh_sibling_of_home(home_dir, p) {
         return Err(format!(
-            "allow.write names {}: these are zsh caches, which cplt keeps read-only. \
+            "allow.write names {}: cplt does not allow explicit write grants for zsh caches. \
              Grant the rc file or ~/.cache instead.",
             p.display()
         ));
@@ -3821,6 +3821,12 @@ pub fn exec_sandboxed(
     quiet: bool,
     on_launch: &dyn Fn(),
 ) -> u8 {
+    if !crate::supervisor::active() {
+        exec::install_signal_forwarding();
+    }
+    if let Some(code) = exec::stop_exit_code() {
+        return code;
+    }
     exec::exec(
         sandbox,
         copilot_bin,
@@ -3836,6 +3842,10 @@ pub fn exec_sandboxed(
         quiet,
         on_launch,
     )
+}
+
+pub(crate) fn install_supervised_signal_forwarding() -> std::io::Result<()> {
+    exec::install_supervised_signal_forwarding()
 }
 
 // ── Platform-specific prepare implementations ─────────────────
@@ -6196,6 +6206,28 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn supervised_preflight_requires_spawn_authorization() {
+        use crate::supervisor::{authorize, test_hooks::isolated};
+
+        isolated(
+            "sandbox::tests::supervised_preflight_requires_spawn_authorization",
+            || {
+                let home = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let mut config = test_config(home.path(), &[]);
+                config.project_dir = project.path();
+                let sandbox = prepare(&config).unwrap();
+                let result = authorize(|| preflight(&sandbox)).unwrap();
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Failed to run sandbox-exec: supervised launch cancelled"
+                );
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn keychain_probe_gets_only_the_helper_env() {
         let before = crate::clean_env::helper_env_calls();
         // A stub, never the real keychain.
@@ -6989,6 +7021,75 @@ mod tests {
             .unwrap();
         let text = describe(&sandbox);
         assert!(text.rfind(";; Broker staging is private").unwrap() > text.rfind(&grant).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn caller_loss_between_bwrap_and_landlock_prevents_fallback_spawn() {
+        use crate::{session_summary, supervisor};
+        supervisor::test_hooks::isolated(
+            "sandbox::tests::caller_loss_between_bwrap_and_landlock_prevents_fallback_spawn",
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path();
+                let project = home.join("project");
+                std::fs::create_dir(&project).unwrap();
+                let mut sandbox = prepare(&SandboxConfig {
+                    project_dir: &project,
+                    use_bubblewrap: Some(false),
+                    agent: Agent::Shell,
+                    ..test_config(home, &[])
+                })
+                .unwrap();
+                sandbox.bwrap_wrapper = Some(bubblewrap::BubblewrapWrapper {
+                    bwrap_path: home.join("absent-bwrap"),
+                    bwrap_args: Vec::new(),
+                    fs_rules: Vec::new(),
+                    net_rules: Vec::new(),
+                    bind_rules: Vec::new(),
+                    restrict_net_connect: false,
+                    restrict_net_bind: false,
+                    strict: false,
+                    deny_mask_count: 0,
+                    socket_mask_count: 0,
+                    proc_limited_on_fallback: false,
+                    ro_overlays_on_fallback: Vec::new(),
+                    proxy_forced: false,
+                    plain_file: None,
+                });
+                let path = home.join("summary.json");
+                session_summary::begin("shell");
+                session_summary::set_path(session_summary::Target::open(&path).unwrap());
+                let fallback = std::cell::Cell::new(false);
+                let code = super::exec::exec(
+                    &sandbox,
+                    Path::new("/bin/sh"),
+                    &["-c".into(), "exit 7".into()],
+                    &project,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    &crate::config::GhGuardPolicy::default(),
+                    &crate::config::GitGuardPolicy::default(),
+                    true,
+                    &|| {
+                        assert!(!fallback.replace(true));
+                        supervisor::test_hooks::lose_caller();
+                    },
+                );
+                assert!(fallback.get(), "the dispatcher must try the Landlock path");
+                assert_eq!(code, 143);
+                session_summary::write_if_requested();
+                let value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(
+                    value.get("startup_ms").is_none(),
+                    "Landlock spawned: {value}"
+                );
+            },
+        );
     }
 
     /// #1017: with the OAuth guard on, v2's explicit service port is bindable.
@@ -8455,6 +8556,40 @@ mod tests {
         );
     }
 
+    /// #1252: `ro_overlays_on_fallback` reaches the bwrap wrapper after
+    /// `prepare` when `readonly_host_tool_paths` is on, so a spawn-time
+    /// fallback to plain Landlock still warns about every overlay path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ro_overlays_on_fallback_reaches_the_wrapper() {
+        if bubblewrap::check_availability().is_none() {
+            assert!(
+                std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+                "sandbox required by CPLT_TEST_REQUIRE_SANDBOX but bwrap is unavailable"
+            );
+            eprintln!("skipped: bwrap not installed");
+            return;
+        }
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+        let home = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+
+        let off = test_config(&home, &[]);
+        let prepared_off = prepare(&off).expect("prepare");
+        let w_off = prepared_off.bwrap_wrapper.as_ref().expect("bwrap active");
+        assert!(
+            w_off.ro_overlays_on_fallback.is_empty(),
+            "key off must not populate ro_overlays_on_fallback"
+        );
+
+        let mut on = test_config(&home, &[]);
+        on.readonly_host_tool_paths = true;
+        let prepared_on = prepare(&on).expect("prepare");
+        let w_on = prepared_on.bwrap_wrapper.as_ref().expect("bwrap active");
+        let expected = crate::env_read_lock(|| host_tool_ro_overlays(&home, true));
+        assert!(!expected.is_empty());
+        assert_eq!(w_on.ro_overlays_on_fallback, expected);
+    }
+
     /// What a launch under Bubblewrap does with the plan: create each entry,
     /// and return what was made alongside what was refused.
     fn create_missing(config: &SandboxConfig) -> (Vec<PathBuf>, Vec<String>) {
@@ -9112,7 +9247,10 @@ mod tests {
         let h = Path::new("/h");
         for f in [".zshrc.zwc", ".zcompdump", ".zcompdump-host-5.9"] {
             let err = validate_grant_path("allow.write", &h.join(f), h).unwrap_err();
-            assert!(err.contains("zsh caches"), "{err}");
+            assert!(
+                err.contains("cplt does not allow explicit write grants for zsh caches"),
+                "{err}"
+            );
         }
         assert!(validate_grant_path("allow.read", &h.join(".zshrc.zwc"), h).is_ok());
         assert!(validate_grant_path("allow.write", &h.join("x/.zshrc.zwc"), h).is_ok());

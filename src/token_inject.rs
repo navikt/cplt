@@ -185,8 +185,9 @@ fn build(system: &str, user: &str, scratch: &Path) -> Result<Injector, String> {
     })
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// Keep both TLS legs independent of the process-wide provider.
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Validity for session certs: an hour back for clock skew, a week ahead.
@@ -1194,5 +1195,257 @@ pub(crate) mod tests {
         assert!(head.contains(&format!("Authorization: Bearer {real}")));
         assert!(!head.contains(&p));
         proxy.join().unwrap();
+    }
+
+    #[test]
+    fn tls_provider_and_certificate_verification() {
+        if std::env::var_os("__CPLT_WRAPPED").is_some() {
+            eprintln!("SKIPPED: chained CONNECT fixture requires localhost TCP");
+            return;
+        }
+        // The process default and injector are both write-once.
+        #[allow(clippy::disallowed_methods)] // Already resolved to the test executable.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "token_inject::tests::tls_provider_child",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a fresh process by tls_provider_and_certificate_verification"]
+    fn tls_provider_child() {
+        use rustls::{NamedGroup, crypto::aws_lc_rs};
+
+        let mut classical = aws_lc_rs::default_provider();
+        classical.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+        classical.clone().install_default().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (trusted, _, trusted_pem) = new_ca().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Untrusted test issuer");
+        let unknown = rcgen::Issuer::new(params, rcgen::KeyPair::generate().unwrap());
+        // Model a configured corporate CA separately from the system roots.
+        let (_, _, system_pem) = new_ca().unwrap();
+        assert!(
+            INJECTOR
+                .set(build(&system_pem, &trusted_pem, dir.path()).unwrap())
+                .is_ok()
+        );
+        let inj = INJECTOR.get().unwrap();
+        let leaf = inj.leaf("api.github.com").unwrap();
+        let hybrid = NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            inj.client.crypto_provider().kx_groups[0].name(),
+            hybrid,
+            "origin client"
+        );
+        assert_eq!(
+            leaf.crypto_provider().kx_groups[0].name(),
+            hybrid,
+            "session server"
+        );
+
+        let pq = aws_lc_rs::default_provider();
+        let tls13 = &rustls::version::TLS13;
+        let tls12 = &rustls::version::TLS12;
+        for (issuer, hostname, trust_session, peer, version, group, alert) in [
+            (&trusted, "api.github.com", true, &pq, tls13, hybrid, None),
+            (
+                &trusted,
+                "api.github.com",
+                true,
+                &classical,
+                tls13,
+                NamedGroup::X25519,
+                None,
+            ),
+            (
+                &trusted,
+                "api.github.com",
+                true,
+                &classical,
+                tls12,
+                NamedGroup::X25519,
+                None,
+            ),
+            (
+                &unknown,
+                "api.github.com",
+                true,
+                &pq,
+                tls13,
+                hybrid,
+                Some(rustls::AlertDescription::UnknownCA),
+            ),
+            (
+                &trusted,
+                "github.com",
+                true,
+                &pq,
+                tls13,
+                hybrid,
+                Some(rustls::AlertDescription::BadCertificate),
+            ),
+            (&trusted, "api.github.com", false, &pq, tls13, hybrid, None),
+        ] {
+            chained_tls_case(issuer, hostname, trust_session, peer, version, group, alert);
+        }
+    }
+
+    fn chained_tls_case(
+        issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+        hostname: &str,
+        trust_session: bool,
+        peer: &rustls::crypto::CryptoProvider,
+        version: &'static rustls::SupportedProtocolVersion,
+        group: rustls::NamedGroup,
+        alert: Option<rustls::AlertDescription>,
+    ) {
+        use std::io::{BufRead as _, BufReader};
+        use std::net::TcpListener;
+
+        const HOST: &str = "api.github.com";
+        const TOKEN: &str = "gho_SyntheticChainedTlsFixture1234567890";
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const CONNECTED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![hostname.into()]).unwrap();
+        validity(&mut params);
+        let cert = params.signed_by(&key, issuer).unwrap();
+        let origin = ServerConfig::builder_with_provider(Arc::new(peer.clone()))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let proxy = crate::proxy::tests::make_proxy_with_upstream(
+            crate::proxy::UpstreamProxy::parse(&format!("http://{addr}")).unwrap(),
+            "/dev/null".into(),
+        );
+        let connect = format!("CONNECT {HOST}:443 HTTP/1.1");
+        let listener = upstream.try_clone().unwrap();
+        let expected_connect = connect.clone();
+        // If CONNECT never reaches the origin, the client times out and the
+        // test process exits without waiting on the blocked accept.
+        let origin = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(TIMEOUT)).unwrap();
+            sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected_connect);
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            assert!(reader.buffer().is_empty());
+            sock.write_all(CONNECTED).unwrap();
+            if !trust_session {
+                assert_eq!(
+                    sock.read(&mut [0]).unwrap(),
+                    0,
+                    "origin got bytes after downstream rejection"
+                );
+                return;
+            }
+            let mut stream =
+                rustls::StreamOwned::new(ServerConnection::new(Arc::new(origin)).unwrap(), sock);
+            if let Some(expected) = alert {
+                let err = stream
+                    .read(&mut [0])
+                    .expect_err("rejected origin received HTTP data");
+                assert_eq!(
+                    err.get_ref().and_then(|err| err.downcast_ref()),
+                    Some(&rustls::Error::AlertReceived(expected))
+                );
+                return;
+            }
+            let (head, _) = read_head(&mut stream, TIMEOUT).unwrap();
+            assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+            assert_eq!(stream.conn.protocol_version(), Some(version.version));
+            assert_eq!(
+                stream.conn.negotiated_key_exchange_group().unwrap().name(),
+                group
+            );
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+
+        let mut sock = TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
+        sock.set_read_timeout(Some(TIMEOUT)).unwrap();
+        sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+        write!(sock, "{connect}\r\nHost: {HOST}:443\r\n\r\n").unwrap();
+        let mut response = [0; CONNECTED.len()];
+        sock.read_exact(&mut response).unwrap();
+        assert_eq!(&response, CONNECTED);
+        let mut roots = RootCertStore::empty();
+        if trust_session {
+            roots.add(INJECTOR.get().unwrap().ca_der.clone()).unwrap();
+        }
+        let client = ClientConfig::builder_with_provider(Arc::new(peer.clone()))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let conn = ClientConnection::new(Arc::new(client), HOST.try_into().unwrap()).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, sock);
+        let placeholder = register(TOKEN);
+        let sent = write!(
+            stream,
+            "GET /user HTTP/1.1\r\nAuthorization: Bearer {placeholder}\r\nHost: {HOST}\r\n\r\n"
+        );
+        if trust_session {
+            sent.unwrap();
+            if alert.is_some() {
+                assert_eq!(
+                    stream.read(&mut [0]).unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+            } else {
+                let (head, _) = read_head(&mut stream, TIMEOUT).unwrap();
+                assert_eq!(head, "HTTP/1.1 204 No Content");
+            }
+            assert_eq!(stream.conn.protocol_version(), Some(version.version));
+            assert_eq!(
+                stream.conn.negotiated_key_exchange_group().unwrap().name(),
+                group
+            );
+        } else {
+            let err = sent.expect_err("agent accepted an untrusted session CA");
+            assert_eq!(
+                err.get_ref().and_then(|err| err.downcast_ref()),
+                Some(&rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            );
+        }
+        proxy.shutdown();
+        origin.join().unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        assert_eq!(
+            upstream.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "unexpected upstream retry"
+        );
     }
 }

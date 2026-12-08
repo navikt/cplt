@@ -4737,6 +4737,20 @@ mod tests {
         });
     }
 
+    fn profile_tempdir(prefix: &str) -> tempfile::TempDir {
+        // Cargo only supplies CARGO_TARGET_TMPDIR to integration tests and benchmarks.
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target")),
+            std::path::PathBuf::from,
+        );
+        let base = target.join("tmp");
+        std::fs::create_dir_all(&base).expect("create fixture base");
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(base)
+            .expect("tempdir")
+    }
+
     /// `sandbox.protect_pnpm_config` under a write grant that covers pnpm's
     /// config dir (here `XDG_CONFIG_HOME` inside an `allow.write` tree): the
     /// dir is write-denied after that allow, and its ancestors inside the
@@ -4744,10 +4758,7 @@ mod tests {
     #[test]
     fn protect_pnpm_config_holds_under_a_covering_write_grant() {
         // Not under the system temp dir, which is a writable tree of its own.
-        let tmp = tempfile::Builder::new()
-            .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
+        let tmp = profile_tempdir(".cplt-pnpm-home-");
         let home = std::fs::canonicalize(tmp.path()).expect("canonical home");
         let tree = home.join("work");
         let xdg = tree.join("sub/.xdg");
@@ -4784,10 +4795,7 @@ mod tests {
     /// project grant would let the agent create `config/pnpm/config.yaml`.
     #[test]
     fn protect_pnpm_config_follows_a_linked_config_dir_that_has_no_pnpm_yet() {
-        let tmp = tempfile::Builder::new()
-            .prefix(".cplt-pnpm-link-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
+        let tmp = profile_tempdir(".cplt-pnpm-link-");
         let root = std::fs::canonicalize(tmp.path()).expect("canonical root");
         let home = root.join("home");
         let project = root.join("dotfiles");
@@ -4824,10 +4832,7 @@ mod tests {
         crate::with_env_lock_no_xdg(|| {
             // Not under the system temp dir: that is a writable tree of its own,
             // and would make `~/.local` a pinned ancestor rather than the root.
-            let tmp = tempfile::Builder::new()
-                .prefix(".cplt-shim-home-")
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-                .expect("tempdir");
+            let tmp = profile_tempdir(".cplt-shim-home-");
             let home = std::fs::canonicalize(tmp.path()).expect("canonical home");
             let project = std::path::Path::new("/projects/app");
             let local = home.join(".local");

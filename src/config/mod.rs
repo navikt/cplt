@@ -67,6 +67,7 @@ pub use types::{
     Preset, ProxyConfig, RepoGrant, RepoSummaryRow, Resolved, ResolvedPushRule, SandboxConfig,
     SubscriptionsConfig, UnknownCommandPolicy,
 };
+pub(crate) use validation::validate_gh_host;
 pub use validation::{
     ConfigDiagnostic, DiagnosticLevel, strict_cache_grant_refusals, validate_config,
 };

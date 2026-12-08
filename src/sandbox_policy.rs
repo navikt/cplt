@@ -3132,8 +3132,8 @@ pub const HOME_TOOL_DIRS: &[HomeToolDir] = &[
 /// (`~/.gradle`, `~/.m2`, `~/.npm`, ...) and those children.
 ///
 /// Runs in the parent before launch. A sandboxed build cannot create them
-/// itself any more, and the backends skip grants for missing paths. Only
-/// one level is created, and `create_dir` does not follow a final symlink.
+/// itself any more, and the backends skip grants for missing paths. A symlink
+/// at any component stops creation.
 ///
 /// With `sandbox.readonly_host_tool_paths` on, the [`HOST_TOOL_RO_OVERLAYS`]
 /// are created the same way, because Bubblewrap can only bind a path that
@@ -3141,10 +3141,7 @@ pub const HOME_TOOL_DIRS: &[HomeToolDir] = &[
 /// gets no pin, so a staged directory renamed into its place would bring the
 /// read-only children with it.
 pub fn ensure_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) {
-    split_tool_dirs(home, readonly_host_tool_paths, &mut |p| {
-        let _ = std::fs::create_dir(p);
-        p.is_dir()
-    });
+    split_tool_dirs(home, readonly_host_tool_paths, None);
 }
 
 /// The dirs [`ensure_split_tool_dirs`] would create, without creating any.
@@ -3152,42 +3149,31 @@ pub fn ensure_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) {
 /// grants them only once they exist (#1227).
 pub fn missing_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) -> Vec<PathBuf> {
     let mut missing = Vec::new();
-    split_tool_dirs(home, readonly_host_tool_paths, &mut |p| {
-        if p.is_dir() {
-            return true;
-        }
-        // Something that is not a dir blocks the real create too.
-        if p.symlink_metadata().is_ok() {
-            return false;
-        }
-        // `create_dir` makes one level: the parent must exist, or be planned.
-        let parent_ok = p
-            .parent()
-            .is_some_and(|d| d.is_dir() || missing.iter().any(|m| m == d));
-        if !parent_ok {
-            return false;
-        }
-        if !missing.iter().any(|m| m == p) {
-            missing.push(p.to_path_buf());
-        }
-        true
-    });
+    split_tool_dirs(home, readonly_host_tool_paths, Some(&mut missing));
     missing
 }
 
-/// Walks the dirs to create; `mk` creates one (or plans it) and says whether
-/// it is a dir afterwards.
-fn split_tool_dirs(home: &Path, readonly_host_tool_paths: bool, mk: &mut dyn FnMut(&Path) -> bool) {
-    let overlays = HOST_TOOL_RO_OVERLAYS
-        .iter()
-        .filter(|_| readonly_host_tool_paths);
-    for (child, overlay) in HOME_TOOL_DIRS
-        .iter()
-        .filter(|d| d.write)
-        .map(|d| (d.path, false))
-        .chain(overlays.map(|p| (*p, true)))
-    {
-        let Some((parent, _)) = child.rsplit_once('/') else {
+fn split_tool_dirs(
+    home: &Path,
+    readonly_host_tool_paths: bool,
+    mut missing: Option<&mut Vec<PathBuf>>,
+) {
+    let mut warned = std::collections::HashSet::new();
+    let mut visit = |path: &Path, create_levels| {
+        let dry_run = missing.is_some();
+        let mut at = PathBuf::from("/");
+        if let Err(e) = walk_split_tool_dir(path, create_levels, missing.as_deref_mut(), &mut at)
+            && !dry_run
+            && warned.insert(at.clone())
+        {
+            crate::ui::warn(&format!(
+                "Skipping tool directory setup at {}: {e}",
+                at.to_string_lossy().escape_debug()
+            ));
+        }
+    };
+    for child in HOME_TOOL_DIRS.iter().filter(|d| d.write) {
+        let Some((parent, _)) = child.path.rsplit_once('/') else {
             continue;
         };
         let Some(root) = HOME_TOOL_DIRS.iter().find(|d| d.path == parent) else {
@@ -3195,42 +3181,102 @@ fn split_tool_dirs(home: &Path, readonly_host_tool_paths: bool, mk: &mut dyn FnM
         };
         // A read-only root is created too: the sandbox can no longer create
         // it, and a first `npm install` on a fresh machine would fail.
-        let parent_ok = if !root.write || overlay {
-            mk(&home.join(parent))
-        } else {
-            home.join(parent).is_dir()
-        };
-        if parent_ok {
-            mk(&home.join(child));
-        }
+        visit(&home.join(child.path), if root.write { 1 } else { 2 });
     }
     // Bubblewrap skips a missing path, so every keyed overlay must exist.
-    // One component at a time; a symlinked component stops the walk.
     if readonly_host_tool_paths {
         for path in host_tool_ro_overlay_paths(home) {
-            let Ok(rel) = path.strip_prefix(home) else {
-                // Under an external `XDG_*` dir: only the last level.
-                if path
-                    .parent()
-                    .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-                {
-                    mk(&path);
-                }
-                continue;
-            };
-            let mut cur = home.to_path_buf();
-            for c in rel.components() {
-                cur.push(c);
-                let ok = match cur.symlink_metadata() {
-                    Ok(m) => m.is_dir(),
-                    Err(_) => mk(&cur),
-                };
-                if !ok {
-                    break;
-                }
-            }
+            // For an external XDG path, only create the last level.
+            let create_levels = path.strip_prefix(home).map_or(1, |rel| {
+                rel.components()
+                    .rev()
+                    .take_while(|c| matches!(c, Component::Normal(_)))
+                    .count()
+            });
+            visit(&path, create_levels);
         }
     }
+}
+
+/// Walk from `/` without following symlinks. Create relative to the open parent
+/// so replacing a checked path with a symlink cannot redirect the write.
+fn walk_split_tool_dir(
+    path: &Path,
+    create_levels: usize,
+    missing: Option<&mut Vec<PathBuf>>,
+    at: &mut PathBuf,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let create_from = parts.clone().count().saturating_sub(create_levels);
+    let mut dir = open_split_tool_dir(libc::AT_FDCWD, c"/")?;
+    let mut parts = parts.enumerate();
+    while let Some((i, part)) = parts.next() {
+        at.push(part);
+        let name = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        dir = match open_split_tool_dir(dir.as_raw_fd(), &name) {
+            Ok(next) => next,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if i < create_from {
+                    return Ok(());
+                }
+                if let Some(missing) = missing {
+                    for path in std::iter::once(at.clone()).chain(parts.map(|(_, part)| {
+                        at.push(part);
+                        at.clone()
+                    })) {
+                        if !missing.contains(&path) {
+                            missing.push(path);
+                        }
+                    }
+                    return Ok(());
+                }
+                // SAFETY: `dir` is live and `name` is a single C string component.
+                if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+                // Another launch may have created it; only a plain directory counts.
+                open_split_tool_dir(dir.as_raw_fd(), &name)?
+            }
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(())
+}
+
+fn open_split_tool_dir(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // Traversing a directory needs search permission, not read permission.
+    #[cfg(target_os = "linux")]
+    let search = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    let search = libc::O_SEARCH;
+    // SAFETY: `name` is NUL-terminated and the caller holds `dirfd` (or uses AT_FDCWD).
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            search | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh descriptor owned by this function.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 /// Read-only twins of the writable [`HOME_TOOL_DIRS`] entries that
@@ -6688,19 +6734,47 @@ mod tests {
                 );
             }
         }
+        let home = tempfile::tempdir().unwrap();
+        let overlays = host_tool_ro_overlays(home.path(), true);
         for r in HOST_EXEC_APP_DIRS {
             let a = APP_DIRS
                 .iter()
                 .find(|a| a.application == r.application)
                 .unwrap();
-            if matches!(r.handling, HostExec::ReadOnly) {
-                for k in r.kinds {
-                    assert!(
-                        !a.write.contains(k),
-                        "{} {k:?} is host-executed but writable",
-                        r.application
-                    );
+            match r.handling {
+                HostExec::ReadOnly => {
+                    for k in r.kinds {
+                        assert!(
+                            !a.write.contains(k),
+                            "{} {k:?} is host-executed but writable",
+                            r.application
+                        );
+                    }
                 }
+                HostExec::Keyed(_) => {
+                    let paths: Vec<PathBuf> = r
+                        .kinds
+                        .iter()
+                        .filter_map(|k| {
+                            k.resolve(a.qualifier, a.organization, a.application, home.path())
+                        })
+                        .collect();
+                    assert!(
+                        !paths.is_empty(),
+                        "{} {:?} is keyed but resolves to no overlay path",
+                        r.application,
+                        r.kinds
+                    );
+                    for p in &paths {
+                        assert!(
+                            overlays.contains(p),
+                            "{} overlay {} missing from host_tool_ro_overlays",
+                            r.application,
+                            p.display()
+                        );
+                    }
+                }
+                HostExec::Gap(_) => {}
             }
         }
         for o in HOST_TOOL_RO_OVERLAYS {
@@ -6927,7 +7001,8 @@ mod tests {
         crate::with_env_lock_no_xdg(|| {
             for ro in [false, true] {
                 let tmp = tempfile::tempdir().unwrap();
-                let h = tmp.path();
+                let home = tmp.path().canonicalize().unwrap();
+                let h = home.as_path();
                 std::fs::create_dir(h.join(".gradle")).unwrap();
                 let missing = missing_split_tool_dirs(h, ro);
                 assert!(missing.iter().any(|p| p == &h.join(".m2/repository")));
@@ -6955,9 +7030,52 @@ mod tests {
     }
 
     #[test]
+    fn ensure_split_tool_dirs_does_not_follow_symlinked_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let target = root.join("target");
+        let xdg = root.join("linked-xdg");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(target.join("share")).unwrap();
+        for link in [home.join(".nuget"), home.join(".gradle"), xdg.clone()] {
+            std::os::unix::fs::symlink(&target, link).unwrap();
+        }
+        let data = xdg.join("share");
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CACHE_HOME", Some(home.join(".cache").as_os_str())),
+                ("XDG_DATA_HOME", Some(data.as_os_str())),
+            ],
+            || {
+                let missing = missing_split_tool_dirs(&home, true);
+                ensure_split_tool_dirs(&home, true);
+                let mut entries = std::fs::read_dir(&target).unwrap();
+                assert_eq!(entries.next().unwrap().unwrap().file_name(), "share");
+                assert!(entries.next().is_none());
+                assert!(
+                    std::fs::read_dir(target.join("share"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+                );
+                for dir in [home.join(".gradle"), home.join(".nuget"), data.clone()] {
+                    assert!(
+                        !missing.iter().any(|p| p.starts_with(&dir)),
+                        "{}",
+                        dir.display()
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
     fn ensure_split_tool_dirs_creates_children_of_existing_roots_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let h = tmp.path();
+        let home = tmp.path().canonicalize().unwrap();
+        let h = home.as_path();
         std::fs::create_dir(h.join(".gradle")).unwrap();
         // A symlink planted where a child goes is left alone, not followed.
         std::fs::create_dir(h.join("elsewhere")).unwrap();

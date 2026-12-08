@@ -22,6 +22,7 @@ mod common;
 
 #[cfg(target_os = "macos")]
 mod project_tests {
+    use crate::require_sandbox;
     use std::fmt::Write as _;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -130,14 +131,7 @@ mod project_tests {
         assert!(stdout.contains("~/standalone/copilot"), "{stdout}");
         assert!(stdout.contains("keychain:    denied"), "{stdout}");
 
-        if !sandbox_exec_available() {
-            assert!(
-                !require_sandbox_enforced(),
-                "sandbox-exec required but unavailable"
-            );
-            eprintln!("SKIPPED: recovered launch requires sandbox-exec");
-            return;
-        }
+        require_sandbox!();
         let keychains = home.path().join("Library/Keychains");
         fs::create_dir_all(&keychains).unwrap();
         fs::write(keychains.join("probe"), "must remain unreadable").unwrap();
@@ -165,36 +159,8 @@ mod project_tests {
         );
     }
 
-    // ── Guards ─────────────────────────────────────────────────────
-
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip (mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`). Default (unset)
-    /// behaviour is unchanged for local dev / nested-sandbox runs.
     fn require_sandbox_enforced() -> bool {
         std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
-                return;
-            }
-        };
     }
 
     // ── TempProject ────────────────────────────────────────────────
@@ -856,16 +822,11 @@ esac
 
     impl TempProject {
         /// Create a temp project dir inside the cplt repo (not /tmp).
-        /// Process-exec is denied in /private/tmp and /private/var/folders,
-        /// so temp projects must live in a path that allows exec. The cplt
-        /// repo dir (CARGO_MANIFEST_DIR) is in a normal filesystem location.
-        ///
-        /// The `.cplt-e2e-` prefix keeps the single defensive `.gitignore`
-        /// pattern effective if a run is SIGKILLed before Drop can fire.
+        /// Use Cargo’s target directory because the sandbox denies execution in system temp directories.
         fn new(name: &str) -> Self {
             let dir = tempfile::Builder::new()
                 .prefix(&format!(".cplt-e2e-{name}-"))
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .expect("create project dir");
             TempProject { dir }
         }
@@ -1216,7 +1177,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let global = home.path().join("Library/pnpm/global/v11");
         let links = home
@@ -1295,7 +1256,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-custom-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         // A custom PNPM_HOME is granted only under a safe root (#1067); the
         // project is one, an arbitrary dir under HOME is not.
@@ -1361,7 +1322,7 @@ fun main() {
         .expect("pin pnpm");
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-pinned-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let pnpm_home = home.path().join("Library/pnpm");
         let exe = pnpm_home.join("store/v11/links/@pnpm/exe/11.25.0/abc/node_modules/@pnpm/exe");
@@ -1404,7 +1365,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-exec-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let pnpm_home = home.path().join("Library/pnpm");
         fs::create_dir_all(&pnpm_home).expect("create pnpm home");
@@ -4644,7 +4605,7 @@ fi
         };
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-gradlehome-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.keep()).unwrap();
         // Host precheck in its own project and Gradle home: a JDK/Gradle
@@ -5862,7 +5823,7 @@ fi
     // Managed worktree root (sandbox.allow_git_worktrees, #531)
     // ============================================================
 
-    /// Keep HOME under the real home directory. A home under /private/tmp would
+    /// Keep HOME outside system temp. A home under /private/tmp would
     /// change which writes the profile allows, unlike a user's normal session.
     fn short_home(label: &str) -> tempfile::TempDir {
         home_temp_dir(label)

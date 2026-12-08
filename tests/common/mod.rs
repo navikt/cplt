@@ -23,7 +23,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A `CPLT_CONFIG` value that can never name a real file: `/dev/null` is a
 /// character device, so nothing can exist beneath it. Config resolution falls
@@ -163,8 +162,7 @@ pub fn with_scratch_home(cmd: &mut Command) {
     cmd.env_remove("JAVA_HOME").env_remove("DOTNET_ROOT");
 }
 
-/// The checkout, canonicalized: the tree the suites build fixtures in when
-/// the sandbox must execute them (exec is denied under `/tmp`).
+/// The checkout, canonicalized.
 ///
 /// It is also why a test that launches *in* the checkout can see warnings a
 /// fresh project would not: when the checkout is a linked worktree whose
@@ -208,10 +206,18 @@ pub fn sandbox_usable() -> bool {
     ok
 }
 
-/// A dir under the checkout (exec is denied under `/tmp`) holding an
-/// executable `name` that runs `body` under `/bin/sh`. Removed on drop,
-/// panics included; the `.cplt-e2e-` prefix keeps the defensive
-/// `.gitignore` pattern effective if a run is killed.
+/// Skip a test when the sandbox cannot launch, unless CI requires it.
+#[macro_export]
+macro_rules! require_sandbox {
+    () => {
+        if !$crate::common::sandbox_usable() {
+            return;
+        }
+    };
+}
+
+/// An executable `name` that runs `body` under `/bin/sh`, placed in Cargo’s
+/// target directory because execution is denied under `/tmp`.
 ///
 /// # Panics
 /// If the directory or script cannot be created.
@@ -220,7 +226,7 @@ pub fn fake_agent(name: &str, body: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix(".cplt-e2e-fake-copilot-")
-        .tempdir_in(project_dir())
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("create fake agent dir");
     let script = dir.path().join(name);
     std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
@@ -520,32 +526,22 @@ pub fn assert_refused(stderr: &str, ok: bool, reason: &str) {
 // cost 40–60 lines of boilerplate per test. These helpers make a golden-path
 // test a few lines: a scratch HOME, a launch, and the two strings it produced.
 
-static SCRATCH_HOME_COUNTER: AtomicU32 = AtomicU32::new(0);
-
 /// A scratch `HOME` with no cplt config in it.
 ///
 /// Every operator-surface assertion needs one: `config set` writes under
 /// `$HOME/.config/cplt`, and the launch reads it back from there, so the two
 /// only agree about the same file if both see the same HOME.
 ///
-/// The caller owns the directory; `std::fs::remove_dir_all` it when done.
+/// The directory is removed on drop, including during panic unwinding.
 ///
 /// # Panics
 /// If the directory cannot be created.
 #[must_use]
-pub fn make_config_home(label: &str) -> PathBuf {
-    // The pid is in the name because the counter is not: it is per process, so
-    // two concurrent runs of the same test binary — one in a terminal, one in
-    // an editor — would otherwise pick the same directory, and the
-    // `remove_dir_all` below would delete the other run's HOME mid-launch.
-    let home = std::env::temp_dir().join(format!(
-        ".cplt-e2e-{label}-{}-{}",
-        std::process::id(),
-        SCRATCH_HOME_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).expect("scratch HOME should be creatable");
-    home
+pub fn make_config_home(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!(".cplt-e2e-{label}-"))
+        .tempdir()
+        .expect("scratch HOME should be creatable")
 }
 
 /// A `cplt` `Command` that reads `home`'s config from inside `repo`.
@@ -588,27 +584,18 @@ pub fn launch(
     )
 }
 
-/// A directory under `$HOME`, backed by a `tempfile::TempDir` so it
-/// auto-deletes on drop — including when a test panics (Drop runs during
-/// unwind).
-///
-/// Several e2e tests need a list/lock file in a tree the sandboxed session
-/// cannot write, to prove the *parent* can still read it while the sandbox
-/// denies the child. `$TMPDIR`/`tempfile::tempdir()` doesn't prove that: the
-/// sandbox profile makes it wholesale-writable, so the test would pass
-/// vacuously. `$HOME`, deny-by-default with nothing granted, is the tree that
-/// makes the assertion mean something — see call sites for the full argument
+/// A temporary fixture under the suite's scratch home. Tests for denied
+/// writes need a location outside the project and system temp grants
 /// (#426, #499).
 ///
 /// # Panics
-/// If `$HOME` is unset or the directory cannot be created.
+/// If the fixture directory cannot be created.
 #[must_use]
 pub fn home_temp_dir(prefix: &str) -> tempfile::TempDir {
-    let home = std::env::var("HOME").expect("HOME");
     tempfile::Builder::new()
         .prefix(&format!(".cplt-e2e-{prefix}-"))
-        .tempdir_in(&home)
-        .expect("create temp dir under HOME")
+        .tempdir_in(scratch_home())
+        .expect("create fixture under scratch HOME")
 }
 
 /// A work tree with one commit and an `origin` pointing at a bare repository
@@ -618,9 +605,8 @@ pub fn home_temp_dir(prefix: &str) -> tempfile::TempDir {
 /// leaves a ref behind, so "the guard refused it" can be told apart from "the
 /// push failed on the way to the guard".
 ///
-/// Built inside `dir_in` rather than `/tmp` when the caller passes the
-/// checkout: the macOS sandbox denies process-exec under `/private/tmp`, so a
-/// git that must run inside the sandbox cannot live there.
+/// Callers that need to execute from the fixture in the sandbox pass Cargo's
+/// target directory because macOS denies execution under `/private/tmp`.
 ///
 /// # Panics
 /// If any git command fails.
@@ -669,20 +655,26 @@ pub fn signal_group(pgid: u32, signal: &str) {
     assert!(ok, "kill -{signal} -{pgid} failed");
 }
 
-/// Every process with its environment (`ps -Eww`), one line each, for
-/// finding a session's processes by a unique `HOME=`.
+/// Find processes by their session-unique executable path. macOS `ps`
+/// cannot reliably show another process's environment.
 ///
 /// # Panics
 /// If `ps` cannot be run or fails: an empty list must mean no processes.
 #[must_use]
-pub fn processes_with_env() -> Vec<String> {
+pub fn processes_with_binary(binary: &Path) -> Vec<String> {
+    let binary = binary.to_str().expect("test binary path must be UTF-8");
     let o = Command::new("/bin/ps")
-        .args(["-Eww", "-axo", "pid=,command="])
+        .args(["-ww", "-axo", "command="])
         .output()
         .expect("ps should run");
     assert!(o.status.success(), "ps failed: {o:?}");
     String::from_utf8_lossy(&o.stdout)
         .lines()
+        .filter(|line| {
+            line.trim_start()
+                .strip_prefix(binary)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
         .map(str::to_owned)
         .collect()
 }

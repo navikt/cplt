@@ -126,7 +126,7 @@ jobs:
 
       - name: Build release binary
         run: |
-          CPLT_LONG_VERSION="${{ needs.version.outputs.version }}" cargo build --release --target ${{ matrix.target }}
+          CPLT_LONG_VERSION="${{ needs.version.outputs.version }}" cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package
         run: |

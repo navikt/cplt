@@ -142,13 +142,26 @@ To let an extension run, name it in your global config:
 cplt config set --force gh_guard.allow_extensions dash   # for gh dash (gh-dash)
 ```
 
-Only the exact names in the list run, and they run unchecked with the gh
-token. Built-in command names are refused at `config set`. The guard runs a
+Only the exact names in the list run. An extension can receive the cached
+github.com token, so list only extensions you trust. Built-in command names
+are refused at `config set`. The guard runs a
 listed name as `gh extension exec <name>`, so a user alias with the same name
 never runs in its place; with no such extension installed, gh fails with
-`extension "<name>" not found`. A `-R`/`--repo` before the name is passed on
-as `GH_REPO` and may name any repository, since the guard does not check what
-a listed extension does; any other flag before the name is refused.
+`extension "<name>" not found`. To set `GH_REPO`, put `-R OWNER/REPO` or
+`--repo=HOST/OWNER/REPO` before the extension name. A full repository URL also
+works. The guard decodes URL paths and removes one trailing `.git` from the
+URL repository name. Shorthand with a `.git` suffix is refused. Malformed
+values, including invalid URL ports, and other flags before the name are
+refused. If `gh_guard.hosts` is explicitly set,
+even to `["github.com"]`, the repository's host must be listed. `OWNER/REPO`
+uses `github.com` in that case. The guard ignores host case and one leading
+`www.`. It refuses repeated `www.` prefixes because gh would change the host
+when it reads the pin. The guard withholds the cached github.com token when
+the pin names a configured non-github.com host, including a host configured
+with `www.`. Use bare hostnames in the list; selectors may
+include `:443`, and URLs may include a valid port. The pin uses the hostname
+without the port. The guard does not check what the extension does with the
+repository.
 
 gh finds extensions under `$XDG_DATA_HOME/gh/extensions` (default
 `~/.local/share/gh/extensions`). At launch cplt records gh's config directory and this data directory, refuses to start if either is relative or writable inside the sandbox, and pins `GH_CONFIG_DIR` and `XDG_DATA_HOME` on every `gh` the guard runs. The agent cannot redirect them or plant a `gh-<name>` for a listed name.
@@ -232,7 +245,12 @@ targets a repository in the scope captured at sandbox startup:
 1. At sandbox startup, reads `remote.origin.url` with the trusted Git binary, from the project root and from every repository named with `--repo-dir` / `sandbox.repo_dirs`. A named root whose origin is not a GitHub URL is warned about and left out of the set
 2. Ignores global/system config, config includes, and inherited `GIT_*` variables
 3. Bakes the verified `owner/repo` set and trusted Git path into the wrapper; unavailable scope remains fail-closed
-4. If the command has `-R`/`--repo`, checks it for membership in that set
+4. If the command has `-R`/`--repo`, checks it for membership in that set.
+   `-R OWNER/REPO`, `-R github.com/OWNER/REPO`, and `--repo=github.com/OWNER/REPO`
+   all name the same repository for the scope check. The host is matched
+   case-insensitively. Other hosts keep their own scope identity. Shorthand
+   requires a bare hostname when one is given and rejects trailing slashes and
+   `.git` suffixes. Use `-R OWNER/REPO` without `.git`.
 5. Otherwise, resolves the invocation cwd with the trusted Git binary and requires that repo to be a member
 6. Preserves explicit `/repos/owner/repo/...` API endpoint checks without requiring cwd matching
 7. Rejects a conflicting `--hostname` or fully qualified non-GitHub API endpoint
@@ -247,6 +265,7 @@ Repo-scoped `Allow` commands get the same cwd check (step 5) when their target
 is implicit, so a read invoked from a repository outside the set is blocked
 instead of silently answered from a member. Allow-tier commands that resolve no
 repository from the cwd are unaffected and stay usable from any directory.
+An out-of-scope read with `-R HOST/OWNER/REPO` keeps the explicit host.
 
 Unlike `ScopeCheck`, an *unverifiable* cwd is not fatal for a read. What happens
 then depends on the size of the set: with a single repository in scope the
@@ -481,12 +500,13 @@ cplt config set --force gh_guard.allow_api_write true
 REST `GET` requests (including `-X GET` with `-f`/`-F` query parameters, without `--input`) are allowed cross-repo on:
 
 - `/repos/{owner}/{repo}` (repo root) and these code/project sub-paths only:
-  - `commits`, `commits/{sha}` and its `check-runs`, `status`, `statuses`
+  - `commits`, `commits/{sha}` and its `check-runs`, `status`, `statuses`, `comments`, `pulls`
   - `compare/*`, `contents/*`, `readme`
   - `git/{blobs,trees,commits,refs,tags}/*`
   - `branches`, `branches/{b}`, `tags`, `releases`, `releases/*`
   - `pulls`, `pulls/{n}` and its `files`, `commits`, `reviews`, `comments`
-  - `issues`, `issues/{n}` and its `comments`, `events`, `timeline`
+  - `pulls/comments/{id}`, `pulls/{n}/reviews/{id}` and its `comments`
+  - `issues`, `issues/{n}` and its `comments`, `events`, `timeline`, `labels`, plus `issues/comments/{id}`
   - `labels`, `milestones`, `languages`, `topics`, `contributors`
   - `actions/runs`, `actions/runs/{id}` and its `jobs`, `logs`
   - `actions/workflows`, `actions/workflows/{id}/runs`
@@ -638,9 +658,14 @@ dependencies or upstream issues.
 
 Raw `gh api` can reach any REST endpoint — including repository secrets,
 webhooks, security advisories, org audit logs, and user events — so cross-repo
-reads are restricted to an explicit allowlist of code and project endpoints
-(`is_allowed_cross_repo_subpath` in `src/gh_proxy.rs`), while all other
-repository paths and all writes stay scoped to the startup repository.
+reads are restricted to the code and project endpoints listed under
+[API scope enforcement](#api-scope-enforcement). For example:
+
+```sh
+gh api repos/navikt/cplt/issues/comments/7438342482
+```
+
+All other repository paths and all writes stay limited to repositories in the configured scope.
 
 ## Error messages
 

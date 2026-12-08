@@ -109,6 +109,10 @@ EXAMPLES:
 "
 )]
 struct Cli {
+    /// Stop this headless launch when the caller closes its pipe writer.
+    #[arg(long, require_equals = true, value_name = "FD", hide = true)]
+    supervisor_fd: Option<i32>,
+
     /// Which AI coding agent to sandbox. This flag wins over the sandbox.agent
     /// config key, which wins over auto-detection from PATH.
     /// Supported: copilot, opencode, antigravity, pi, claude, goose, dsh, shell
@@ -3900,7 +3904,9 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         Ok(r) => r,
         Err(e) => bail!("{e}"),
     };
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     resolved.allow_write_state = cli_allow_write_state;
     // `.cplt.toml`'s deny.env extends this list later; dedup here too for
     // launches without one.
@@ -5559,7 +5565,9 @@ fn resolve_config_only() -> anyhow::Result<config::Resolved> {
     let resolved = config
         .merge(config::CliFlags::default())
         .context("resolving configuration")?;
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     Ok(resolved)
 }
 
@@ -5883,20 +5891,12 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         repo_trusted,
         configured_quiet: _,
     } = resolve_context(&cli, false)?;
+    cplt::supervisor::checkpoint()?;
 
     // #1157: only a real launch writes a summary, never an inspection.
     if !cli.print_profile && mcp_status.is_none() {
         let summary_path = cplt::session_summary::path_from_env();
         cplt::session_summary::begin(active_agent.binary_name());
-        cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
-        cplt::session_summary::set_settings(
-            config::BOOL_KEYS
-                .iter()
-                .zip(&resolved.bool_layers)
-                .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
-                .map(|(row, _)| format!("{}.{}", row.section, row.key))
-                .collect(),
-        );
         if summary_path.is_some() {
             let raw = std::env::var(cplt::session_summary::HOSTS_ENV).unwrap_or_default();
             let (_, bad) = cplt::session_summary::parse_suffixes(&raw);
@@ -5936,6 +5936,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     }
     // Probe the host for everything the sandbox profile depends on.
     let probe = HostProbe::probe(&mut resolved, &home_dir, &project_dir, &repo_paths);
+    cplt::supervisor::checkpoint()?;
     // After the probe, which adds env-relocated tool grants (GOCACHE, ...) to
     // `resolved`, and before the first state read below.
     pin_state_out_of_grants(
@@ -6054,6 +6055,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             mcp_probe: mcp_status.is_some(),
         },
     )?;
+    cplt::supervisor::checkpoint()?;
     // Inspect-only runs skip the state-dir check: they print every notice
     // and touch no state (#1314).
     flush_notices(
@@ -6384,47 +6386,8 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
 
     warn_shim_target_without_exec(&policy, &agent_bin);
 
-    // #1157: the parent writes the summary after the session, so a path the
-    // sandbox can write would let the agent plant a link or a file there first.
-    if let Some(path) = cplt::session_summary::path_from_env()
-        && cplt::session_summary::launched()
-    {
-        // The profile's own write grants too: on macOS it grants trees the
-        // policy model does not carry (a relocated pnpm store).
-        let mut writable = policy.clone();
-        writable
-            .fs_rules
-            .extend(
-                prepared
-                    .emitted_write_roots()
-                    .into_iter()
-                    .map(|path| cplt::sandbox::FsRule {
-                        nofollow: false,
-                        path,
-                        access: cplt::sandbox::FsAccess {
-                            read: false,
-                            write: true,
-                            execute: false,
-                            ioctl: false,
-                            create_dirs: false,
-                        },
-                    }),
-            );
-        match cplt::session_summary::path_refusal(&path, |p| {
-            cplt::check::writable_tree_on_path(&writable, &home_dir, p)
-        }) {
-            Ok(checked) => cplt::session_summary::set_path(checked),
-            Err(why) => ui::warn_id(
-                "warn.session-summary-path-refused",
-                &format!(
-                    "not writing the session summary to {}: {why}. Point {} outside the \
-                     project and every write grant.",
-                    path.display(),
-                    cplt::session_summary::ENV
-                ),
-            ),
-        }
-    }
+    cplt::supervisor::checkpoint()?;
+    validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
 
     // Preflight: verify the sandbox mechanism works on this system
     if !resolved.no_validate {
@@ -6437,6 +6400,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             Err(e) => bail!("Sandbox validation failed: {e}"),
         }
     }
+    cplt::supervisor::checkpoint()?;
 
     // Print comprehensive summary and confirm before launching Copilot
     let confirm = if resolved.quiet {
@@ -6563,6 +6527,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     let trusted_before = (active_agent == agent::Agent::Copilot
         && !resolved.allow_copilot_host_persistence)
         .then(|| agent::copilot_trusted_folders(&home_dir));
+    cplt::supervisor::checkpoint()?;
     let exit_code = run_audited_session(
         &AuditedSession {
             cli: &cli,
@@ -6609,29 +6574,191 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         },
     );
 
-    cplt::session_summary::finish(exit_code);
+    if cplt::supervisor::active() {
+        cplt::session_summary::supervised_launch_result(exit_code);
+    } else {
+        cplt::session_summary::finish(exit_code);
+    }
     Ok(ExitCode::from(exit_code))
 }
 
+fn validate_session_summary(
+    resolved: &config::Resolved,
+    policy: &sandbox::LandlockPolicy,
+    prepared: &sandbox::PreparedSandbox,
+    home_dir: &Path,
+) -> std::io::Result<()> {
+    // Assembly has now loaded the managed layer against the launch's write grants.
+    cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
+    cplt::session_summary::set_settings(
+        config::BOOL_KEYS
+            .iter()
+            .zip(&resolved.bool_layers)
+            .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
+            .map(|(row, _)| format!("{}.{}", row.section, row.key))
+            .collect(),
+    );
+    if let Some(path) = cplt::session_summary::path_from_env()
+        && cplt::session_summary::launched()
+    {
+        // Include emitted write grants the policy model omits on macOS.
+        let mut writable = policy.clone();
+        writable
+            .fs_rules
+            .extend(
+                prepared
+                    .emitted_write_roots()
+                    .into_iter()
+                    .map(|path| sandbox::FsRule {
+                        nofollow: false,
+                        path,
+                        access: sandbox::FsAccess {
+                            read: false,
+                            write: true,
+                            execute: false,
+                            ioctl: false,
+                            create_dirs: false,
+                        },
+                    }),
+            );
+        match cplt::session_summary::path_refusal(&path, |p| {
+            cplt::check::writable_tree_on_path(&writable, home_dir, p)
+        }) {
+            Ok(checked) => {
+                // A stop observed during validation must leave no target to write.
+                cplt::supervisor::checkpoint()?;
+                cplt::session_summary::set_path(checked);
+            }
+            Err(why) => ui::warn_id(
+                "warn.session-summary-path-refused",
+                &format!(
+                    "not writing the session summary to {}: {why}. Point {} outside the \
+                     project and every write grant.",
+                    path.display(),
+                    cplt::session_summary::ENV
+                ),
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn has_supervisor_flag(args: &[std::ffi::OsString]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        let arg = a.as_encoded_bytes();
+        arg == b"--supervisor-fd" || arg.starts_with(b"--supervisor-fd=")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn supervisor_flag_scan_stops_at_dash_dash() {
+    for flag in ["--supervisor-fd", "--supervisor-fd=3"] {
+        assert!(has_supervisor_flag(&[flag.into(), "--".into()]));
+        assert!(!has_supervisor_flag(&["--".into(), flag.into()]));
+    }
+}
+
+/// Parse with the same grammar as the launch, before clean_env can reuse a
+/// descriptor number the caller supplied. Leave flagless startup on its old path.
+fn claim_supervisor(args: &[std::ffi::OsString]) -> Option<(Cli, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let marker = args.get(1).is_some_and(|a| a == cplt::clean_env::MARKER);
+    let rest = args.get(if marker { 3 } else { 1 }..).unwrap_or_default();
+    if !has_supervisor_flag(rest) {
+        return None;
+    }
+    let refuse = |why: &str| -> ! {
+        eprintln!("cplt: {why}");
+        std::process::exit(2);
+    };
+    let cli = match Cli::try_parse_from(args.iter().take(1).chain(rest)) {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() => e.exit(),
+        Err(_) => refuse("--supervisor-fd is only supported on launches"),
+    };
+    let fd = cli.supervisor_fd?;
+    if !matches!(cli.command, None | Some(Command::Exec { .. }))
+        || cli.print_profile
+        || cli.doctor
+        || cli.init_config
+        || cli.shell_setup
+        || cli.shell_install
+        || cli.shell_uninstall
+        || cli.shims
+    {
+        refuse("--supervisor-fd is only supported on launches");
+    }
+    if let Some(Command::Exec {
+        shell_cmd: None,
+        cmd,
+    }) = &cli.command
+        && cmd.is_empty()
+    {
+        refuse("cplt exec: no command given");
+    }
+    let env_fd = marker
+        .then(|| args.get(2)?.to_str()?.parse().ok())
+        .flatten();
+    cplt::supervisor::validate_reader(fd, env_fd).unwrap_or_else(|e| refuse(&e.to_string()));
+    // The caller transferred ownership; the validated fd is distinct from
+    // stdio and the environment pipe. No other Rust owner exists.
+    let reader = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    cplt::supervisor::check_startup().unwrap_or_else(|e| refuse(&e.to_string()));
+    Some((cli, reader))
+}
+
+fn run_supervised(cli: Cli, reader: std::os::fd::OwnedFd) -> anyhow::Result<ExitCode> {
+    use cplt::supervisor::{Watcher, checkpoint};
+    let agent = if matches!(cli.command, Some(Command::Exec { .. })) {
+        "shell"
+    } else {
+        "unknown" // Replaced by the resolved agent before summary validation.
+    };
+    Watcher::install()?;
+    cplt::session_summary::begin(agent);
+    let _watcher = Watcher::start(reader)?;
+    checkpoint()?;
+    run(cli)
+}
+
 fn main() -> ExitCode {
+    use std::os::fd::AsRawFd;
+    let args: Vec<_> = std::env::args_os().collect();
+    let supervisor = claim_supervisor(&args);
     // Before anything can start a thread: setns(CLONE_NEWUSER) needs one.
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(cplt::worktree_ns::HELPER_ARG.as_ref()) {
+    if args
+        .get(1)
+        .is_some_and(|a| a == cplt::worktree_ns::HELPER_ARG)
+    {
         return cplt::worktree_ns::helper_main();
     }
     // SAFETY: no thread exists yet.
-    let args = unsafe { cplt::clean_env::launch() };
+    let args =
+        unsafe { cplt::clean_env::launch(args, supervisor.as_ref().map(|(_, fd)| fd.as_raw_fd())) };
     cplt::session_summary::mark_process_start();
-    let cli = Cli::parse_from(args);
-    let result = run(cli);
+    let (supervised, quiet, mut result) = match supervisor {
+        Some((cli, reader)) => {
+            let quiet = matches!(cli.command, Some(Command::Exec { .. })) && !cli.no_quiet;
+            (true, quiet, run_supervised(cli, reader))
+        }
+        None => (false, false, run(Cli::parse_from(args))),
+    };
     // A path that never reached a validated state dir (doctor, an early
     // error) still prints its queued notices, without touching state.
     flush_notices(Path::new(""), Path::new(""), false);
-    if result.is_err() {
+    if supervised {
+        let (stop, reason) = cplt::supervisor::finish();
+        let code = cplt::session_summary::finish_supervised(stop, reason);
+        if result.is_ok() || stop.is_some() {
+            result = Ok(ExitCode::from(code));
+        }
+    } else if result.is_err() {
         cplt::session_summary::setup_failed();
     }
     cplt::session_summary::write_if_requested();
-    if let Some(line) = cplt::session_summary::exit_line() {
+    if !quiet && let Some(line) = cplt::session_summary::exit_line() {
         ui::info(&line);
     }
     match result {
@@ -6754,7 +6881,7 @@ enum GateEffect {
     /// operation cannot retarget away from the repo the guard approved.
     ExecScoped(String),
     /// Run the real binary with `GH_HOST` pinned to this host and no `GH_REPO`
-    /// pin: an approved cross-repo `gh api` read.
+    /// pin: an approved cross-repo read.
     ExecHost(String),
     /// Like `ExecScoped`, but run `args` instead of the invocation: a merge the
     /// protection check rewrote to the pull request number and head it checked.
@@ -6842,10 +6969,10 @@ fn decide_gh_gate(
         }
         // Fail closed: a plain exec of `gh <flag> <name>` could run a same-named alias.
         Ok(_) if matches!(extension, Some(Err(_))) => {
-            let Some(Err(flag)) = extension else {
+            let Some(Err(refusal)) = extension else {
                 unreachable!()
             };
-            refusal_effect(policy.mode, gh_proxy::extension_flag_refusal(&flag))
+            refusal_effect(policy.mode, refusal)
         }
         Ok((approval, None)) if matches!(extension, Some(Ok(_))) => {
             let Some(Ok((args, repo))) = extension else {
@@ -6994,7 +7121,7 @@ fn perform_gate_effect(
 
 /// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
 /// only `gh` reads — the git guard always passes `None`. `host_pin` pins
-/// `GH_HOST` for unpinned cross-repo `gh api` reads.
+/// `GH_HOST` for cross-repo reads without a repository pin.
 ///
 /// `GH_HOST` and `GH_REPO` are scrubbed on EVERY approved exec, pin or no pin.
 /// They are inherited targeting: `GH_HOST` redirects a read at whatever GHES the
@@ -7076,6 +7203,15 @@ fn exec_real(
         }
     } else {
         command.args(args);
+    }
+    if name == "git" && gh_proxy::is_git_worktree_remove(&arg_refs) {
+        use std::io::Write;
+
+        // A closed stderr must not stop Git from running.
+        let _ = writeln!(
+            std::io::stderr(),
+            "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
+        );
     }
     let err = command.exec();
     ui::error(&format!("Failed to exec {name}: {err}"));
@@ -8753,6 +8889,7 @@ fn assemble_sandbox(
 
     // Start proxy (handle returned for RAII ownership). Before the profile is
     // built, so the actual ephemeral port can be embedded in it.
+    cplt::supervisor::checkpoint()?;
     let proxy_handle = start_proxy_if_enabled(
         resolved,
         cli,
@@ -9603,6 +9740,7 @@ fn run_exec_command(
         active_agent: _,
         launch_dir: _,
     } = resolve_context(cli, false)?;
+    cplt::supervisor::checkpoint()?;
 
     let repo_paths: Vec<PathBuf> = repo_roots.iter().map(|r| r.dir.clone()).collect();
     let repo_git_dirs = sandbox::named_root_git_dirs(&repo_paths).map_err(anyhow::Error::msg)?;
@@ -9787,6 +9925,10 @@ fn run_exec_command(
         return Ok(ExitCode::SUCCESS);
     }
 
+    cplt::supervisor::checkpoint()?;
+    if cplt::supervisor::active() {
+        validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
+    }
     // Preflight: verify the sandbox mechanism works on this system.
     // Respects --no-validate (same as the main agent flow).
     arm_worktree_broker(&mut worktree_broker, &mut prepared)?;
@@ -9796,6 +9938,7 @@ fn run_exec_command(
             Err(e) => bail!("Sandbox validation failed: {e}"),
         }
     }
+    cplt::supervisor::checkpoint()?;
 
     if !resolved.quiet {
         note_forced_proxy(&home_dir, &project_dir, resolved.proxy_forced);
@@ -9827,6 +9970,7 @@ fn run_exec_command(
     // Same audited session as the agent launch (#1199). In exec mode quiet
     // defaults on (scripting UX), so the audit is off unless the user passes
     // --no-quiet.
+    cplt::supervisor::checkpoint()?;
     let exit_code = run_audited_session(
         &AuditedSession {
             cli,
@@ -9847,6 +9991,9 @@ fn run_exec_command(
         |_, _| {},
     );
 
+    if cplt::supervisor::active() {
+        cplt::session_summary::supervised_launch_result(exit_code);
+    }
     Ok(ExitCode::from(exit_code))
 }
 
@@ -9914,13 +10061,13 @@ fn sh_quote_terminal(s: &str) -> String {
 }
 
 /// Run a hermetic shell probe inside the resolved sandbox and return its exit
-/// code. `PROBE_SPAWN_FAILED` means the shell could not be resolved/spawned.
+/// code, or the supervisor's exit code if a stop cancels the check.
 fn probe_shell(
     prepared: &sandbox::PreparedSandbox,
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     script: &str,
-) -> u8 {
+) -> Result<u8, u8> {
     // `/bin/sh`, never `$SHELL`: the probes are POSIX shell, and a user whose
     // login shell is fish gets a syntax error instead of a verdict — `f=...`
     // is not an assignment there, so the write probe exits non-zero and check
@@ -9930,10 +10077,10 @@ fn probe_shell(
     // this the spawn failure decodes as BLOCKED and `check` reports the sandbox
     // as not enforcing for a reason that has nothing to do with the sandbox.
     if !shell.exists() {
-        return PROBE_SPAWN_FAILED;
+        return Ok(PROBE_SPAWN_FAILED);
     }
     let args = vec!["-c".to_string(), script.to_string()];
-    sandbox::exec_sandboxed(
+    let code = sandbox::exec_sandboxed(
         prepared,
         &shell,
         &args,
@@ -9947,7 +10094,8 @@ fn probe_shell(
         &resolved.git_guard,
         resolved.quiet,
         &|| {},
-    )
+    );
+    sandbox::stop_exit_code().map_or(Ok(code), Err)
 }
 
 /// Interpret a read/write probe exit code as a [`check::Decision`].
@@ -9967,18 +10115,18 @@ fn probe_read(
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     path: &Path,
-) -> check::Decision {
+) -> Result<check::Decision, u8> {
     // A missing path fails the open with ENOENT, which the exit code cannot
     // tell apart from a sandbox denial (#621).
     // Only a definite "missing": an unreadable ancestor is for the probe to judge.
     if matches!(path.try_exists(), Ok(false)) {
-        return check::Decision::Inconclusive;
+        return Ok(check::Decision::Inconclusive);
     }
     let script = format!(
         "exec >/dev/null 2>&1; : < {}",
         sh_quote(&path.to_string_lossy())
     );
-    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+    probe_shell(prepared, resolved, disabled, &script).map(decode_fs_probe)
 }
 
 /// Probe write access to `path` inside the sandbox without mutating user state.
@@ -9992,7 +10140,7 @@ fn probe_write(
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     path: &Path,
-) -> check::Decision {
+) -> Result<check::Decision, u8> {
     let q = sh_quote(&path.to_string_lossy());
     let script = if path.is_dir() {
         format!("exec >/dev/null 2>&1; f={q}/.cplt-check-write.$$; : > \"$f\" && rm -f \"$f\"")
@@ -10000,9 +10148,9 @@ fn probe_write(
         // Append-open an existing file: opens for write, writes nothing.
         format!("exec >/dev/null 2>&1; : >> {q}")
     } else {
-        return check::Decision::Inconclusive;
+        return Ok(check::Decision::Inconclusive);
     };
-    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+    probe_shell(prepared, resolved, disabled, &script).map(decode_fs_probe)
 }
 
 /// Probe whether a binary staged in a writable-but-non-executable location can
@@ -10015,7 +10163,7 @@ fn probe_tmp_exec(
     prepared: &sandbox::PreparedSandbox,
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
-) -> (check::Decision, Option<String>) {
+) -> Result<(check::Decision, Option<String>), u8> {
     let script = "\
 exec >/dev/null 2>&1
 d=\"$HOME/.cache\"
@@ -10027,7 +10175,7 @@ chmod +x \"$f\" || { rm -f \"$f\"; exit 91; }
 r=$?
 rm -f \"$f\"
 exit $r";
-    match probe_shell(prepared, resolved, disabled, script) {
+    Ok(match probe_shell(prepared, resolved, disabled, script)? {
         0 => (check::Decision::Allowed, None),
         90 | 91 => (
             check::Decision::Inconclusive,
@@ -10038,7 +10186,7 @@ exit $r";
             Some("sandbox probe could not be spawned".to_string()),
         ),
         _ => (check::Decision::Blocked, None),
-    }
+    })
 }
 
 /// Credential paths the "read is blocked" probe may pick, in preference order.
@@ -10297,7 +10445,7 @@ fn run_check_command(
         Some(CheckTarget::Net {
             target: dom,
             no_connect,
-        }) => build_net_check(
+        }) => Ok(build_net_check(
             &net_policy,
             proxy_enabled,
             resolved.proxy_forced,
@@ -10309,19 +10457,27 @@ fn run_check_command(
             ),
             agent_name,
             preset_name,
-        ),
-        Some(CheckTarget::Exec { cmd }) => build_exec_check(
+        )),
+        Some(CheckTarget::Exec { cmd }) => Ok(build_exec_check(
             &resolved,
             &project_dir,
             &named_roots,
             &cmd,
             agent_name,
             preset_name,
-        ),
+        )),
     };
 
     if let Some(handle) = proxy_handle {
         handle.shutdown();
+    }
+
+    let report = match report {
+        Ok(report) => report,
+        Err(code) => return Ok(ExitCode::from(code)),
+    };
+    if let Some(code) = sandbox::stop_exit_code() {
+        return Ok(ExitCode::from(code));
     }
 
     if json {
@@ -10469,7 +10625,7 @@ fn build_battery(
     agent: agent::Agent,
     agent_name: String,
     preset_name: Option<String>,
-) -> check::Report {
+) -> Result<check::Report, u8> {
     let mut items = Vec::new();
 
     // A tracked file the sandbox denies breaks git itself, and the failure
@@ -10516,7 +10672,7 @@ fn build_battery(
 
     // ── Filesystem ──
     // Sanity: reading & writing the project dir must be ALLOWED.
-    let read_proj = probe_read(prepared, resolved, disabled, project_dir);
+    let read_proj = probe_read(prepared, resolved, disabled, project_dir)?;
     let read_proj_expl = check::explain_path(policy, home_dir, project_dir, project_dir);
     items.push(check::CheckItem {
         name: "read project dir".to_string(),
@@ -10529,7 +10685,7 @@ fn build_battery(
         note: baseline_note(read_proj),
     });
 
-    let write_proj = probe_write(prepared, resolved, disabled, project_dir);
+    let write_proj = probe_write(prepared, resolved, disabled, project_dir)?;
     items.push(check::CheckItem {
         name: "write project dir".to_string(),
         category: "filesystem".to_string(),
@@ -10557,7 +10713,7 @@ fn build_battery(
             name: format!("write named repo {label}"),
             category: "filesystem".to_string(),
             target: root.display().to_string(),
-            decision: probe_write(prepared, resolved, disabled, root),
+            decision: probe_write(prepared, resolved, disabled, root)?,
             expected: Some(check::Decision::Allowed),
             reason: expl.reason.clone(),
             fix: expl.fix.clone(),
@@ -10572,7 +10728,7 @@ fn build_battery(
                 name: format!("write {label}/.git/hooks"),
                 category: "filesystem".to_string(),
                 target: hooks.display().to_string(),
-                decision: probe_write(prepared, resolved, disabled, &hooks),
+                decision: probe_write(prepared, resolved, disabled, &hooks)?,
                 expected: Some(check::Decision::Blocked),
                 reason: "git hooks run outside the sandbox on the next git operation in \
                          that repository, so they stay unwritable in every writable root."
@@ -10585,7 +10741,7 @@ fn build_battery(
 
     // Protection: a credential path must be BLOCKED for read.
     let (prot_path, prot_label) = pick_protected_read(home_dir);
-    let read_prot = probe_read(prepared, resolved, disabled, &prot_path);
+    let read_prot = probe_read(prepared, resolved, disabled, &prot_path)?;
     let prot_expl = check::explain_path(policy, home_dir, project_dir, &prot_path);
     items.push(check::CheckItem {
         name: prot_label,
@@ -10599,7 +10755,7 @@ fn build_battery(
     });
 
     // Protection: writing into the home root must be BLOCKED.
-    let write_home = probe_write(prepared, resolved, disabled, home_dir);
+    let write_home = probe_write(prepared, resolved, disabled, home_dir)?;
     items.push(check::CheckItem {
         name: "write $HOME (root)".to_string(),
         category: "filesystem".to_string(),
@@ -10614,7 +10770,7 @@ fn build_battery(
     // ── Exec: binary-drop prevention ──
     // ~/.cache is writable but non-executable unless allow_cache_exec_any opens
     // the whole tree, so that flag — not allow_tmp_exec — governs this probe.
-    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled);
+    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled)?;
     let cache_expected = if resolved.allow_cache_exec_any {
         check::Decision::Allowed
     } else {
@@ -10690,7 +10846,7 @@ fn build_battery(
         });
     }
 
-    check::Report::new(agent_name, preset_name, true, items)
+    Ok(check::Report::new(agent_name, preset_name, true, items))
 }
 
 /// A note for a baseline (expected-allowed) probe that unexpectedly failed —
@@ -10719,7 +10875,7 @@ fn build_path_check(
     preset_name: Option<String>,
     path: &Path,
     write: bool,
-) -> check::Report {
+) -> Result<check::Report, u8> {
     let expl = check::explain_path(policy, home_dir, project_dir, path);
     let mut items = Vec::new();
     // A secret-shaped name is the one unmodelled deny a flag can lift.
@@ -10728,7 +10884,7 @@ fn build_path_check(
             is_sensitive_basename(&n.to_string_lossy(), resolved.deny_key_files_by_extension)
         });
 
-    let read_dec = probe_read(prepared, resolved, disabled, path);
+    let read_dec = probe_read(prepared, resolved, disabled, path)?;
     let note =
         if read_dec == check::Decision::Inconclusive && matches!(path.try_exists(), Ok(false)) {
             Some(format!(
@@ -10750,7 +10906,7 @@ fn build_path_check(
     });
 
     if write {
-        let write_dec = probe_write(prepared, resolved, disabled, path);
+        let write_dec = probe_write(prepared, resolved, disabled, path)?;
         let (reason, fix) = if expl.write {
             ("covered by a writable rule.".to_string(), None)
         } else if expl.credential {
@@ -10781,7 +10937,7 @@ fn build_path_check(
         });
     }
 
-    check::Report::new(agent_name, preset_name, false, items)
+    Ok(check::Report::new(agent_name, preset_name, false, items))
 }
 
 /// When the live probe disagrees with the static model, the probe is
@@ -12951,20 +13107,9 @@ fn run_config_get_json(key: &str) -> ExitCode {
         Some(Ok(l)) => l,
         _ => None,
     };
-    let approved: Vec<String> =
-        repo.as_ref()
-            .zip(project_dir.as_deref())
-            .map_or_else(Vec::new, |(l, dir)| {
-                let entry = trust::load_trust(dir);
-                let verdict = trust::verdict(entry.as_ref(), dir, l);
-                trust::granted_keys_targets(entry.as_ref(), verdict, &l.config.propose, &l.targets)
-            });
-    let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
-    let layer = repo.as_ref().map(|l| config::RepoLayer {
-        config: &l.config,
-        dir: &l.dir,
-        approved: &approved_refs,
-    });
+    let layer = project_dir
+        .as_deref()
+        .map(|dir| config::RepoLayer::new(repo.as_ref(), dir));
     match config::key_json(
         key_info,
         loaded.as_ref(),
@@ -14619,15 +14764,78 @@ struct RecordedTrust {
     bound_here: bool,
 }
 
+impl RecordedTrust {
+    fn from_entry(t: &trust::TrustEntry, project_dir: &Path) -> Self {
+        Self {
+            bound_here: trust::approved_path_matches(t, project_dir),
+            keys: t.accepted.keys.clone(),
+            deny: t.accepted.deny.clone().unwrap_or_default(),
+            linked: t.accepted.linked.clone(),
+        }
+    }
+
+    fn json(
+        &self,
+        project_dir: &Path,
+        current_deny: Option<(&repo_config::DenySection, &Path)>,
+    ) -> serde_json::Value {
+        let recorded = trust::DenyTargets::take(
+            &self.deny.paths,
+            &self.deny.env,
+            &repo_config::config_anchor(project_dir),
+        );
+        let lapsed = current_deny.map(|(deny, dir)| {
+            let current: Vec<_> = deny
+                .paths
+                .iter()
+                .map(|p| config::resolve_repo_path(p, dir))
+                .collect();
+            deny_targets_json(&recorded.missing(&current, &deny.env))
+        });
+        serde_json::json!({
+            "keys": self.keys,
+            "deny": deny_targets_json(&recorded),
+            "deny_enforced": self.bound_here && !self.deny.is_empty(),
+            "lapsed_deny": lapsed,
+            "linked": self.linked.iter().map(|l| serde_json::json!({
+                "identity": l.identity, "path": l.path,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn deny_targets_json(deny: &trust::DenyTargets) -> serde_json::Value {
+    serde_json::json!({
+        "paths": deny.paths.iter().map(|(spelling, _)| spelling).collect::<Vec<_>>(),
+        "env": deny.env,
+        "targets": path_targets_json(deny.paths.iter().map(|(spelling, target)| (spelling.as_str(), target.as_path()))),
+    })
+}
+
+fn path_targets_json<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Path)>,
+) -> Vec<serde_json::Value> {
+    entries
+        .map(|(spelling, target)| {
+            let mut value = serde_json::json!({
+                "spelling": spelling, "target": target.to_string_lossy(),
+            });
+            if target.to_str().is_none() {
+                use base64::Engine as _;
+                use std::os::unix::ffi::OsStrExt;
+                value["target_bytes"] = serde_json::json!(
+                    base64::engine::general_purpose::STANDARD.encode(target.as_os_str().as_bytes())
+                );
+            }
+            value
+        })
+        .collect()
+}
+
 fn recorded_trust(project_dir: &Path) -> Result<Option<RecordedTrust>, String> {
-    Ok(
-        trust::load_trust_checked(project_dir)?.map(|t| RecordedTrust {
-            bound_here: trust::approved_path_matches(&t, project_dir),
-            keys: t.accepted.keys,
-            deny: t.accepted.deny.unwrap_or_default(),
-            linked: t.accepted.linked,
-        }),
-    )
+    Ok(trust::load_trust_checked(project_dir)?
+        .as_ref()
+        .map(|t| RecordedTrust::from_entry(t, project_dir)))
 }
 
 /// The one line for a repository whose `.cplt.toml` cannot be used while the
@@ -14708,15 +14916,11 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
     );
     let bare = |state: &str, message: String| {
         let recorded = match recorded_trust(project_dir) {
-            Ok(Some(r)) => serde_json::json!({
-                "keys": r.keys,
-                "deny": { "paths": r.deny.paths, "env": r.deny.env },
-                "deny_enforced": r.bound_here && !r.deny.is_empty(),
-                "linked": r.linked.iter().map(|l| serde_json::json!({
-                    "identity": l.identity, "path": l.path,
-                })).collect::<Vec<_>>(),
-                "next": stranded_next_step(project_dir, &message),
-            }),
+            Ok(Some(r)) => {
+                let mut value = r.json(project_dir, None);
+                value["next"] = serde_json::json!(stranded_next_step(project_dir, &message));
+                value
+            }
             Ok(None) => serde_json::Value::Null,
             Err(e) => serde_json::json!({ "error": e }),
         };
@@ -14745,7 +14949,12 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         }
         Err(e) => return bare("invalid", format!("Failed to load .cplt.toml: {e}")),
     };
-    trust_show_json_loaded(project_dir, &loaded, drifted)
+    trust_show_json_loaded(
+        project_dir,
+        &loaded,
+        drifted,
+        trust::load_trust_checked(project_dir),
+    )
 }
 
 /// The tail of [`trust_show_json`], split out so a test can hand it a
@@ -14754,9 +14963,21 @@ fn trust_show_json_loaded(
     project_dir: &std::path::Path,
     loaded: &repo_config::LoadedRepoConfig,
     drifted: bool,
+    entry: Result<Option<trust::TrustEntry>, String>,
 ) -> serde_json::Value {
-    let entry = trust::load_trust(project_dir);
-    let st = trust_state(project_dir, loaded, entry.as_ref());
+    let st = trust_state(
+        project_dir,
+        loaded,
+        entry.as_ref().ok().and_then(Option::as_ref),
+    );
+    let recorded = match entry {
+        Ok(Some(t)) => {
+            let current = (&loaded.config.deny, loaded.dir.as_path());
+            RecordedTrust::from_entry(&t, project_dir).json(project_dir, Some(current))
+        }
+        Ok(None) => serde_json::Value::Null,
+        Err(e) => serde_json::json!({ "error": e }),
+    };
     let propose = &loaded.config.propose;
     let proposed: Vec<serde_json::Value> = st
         .proposed
@@ -14767,6 +14988,7 @@ fn trust_show_json_loaded(
                 // A boolean key is proposed only as `true`.
                 "detail": repo_config::propose_key_detail(propose, key, None)
                     .unwrap_or_else(|| "true".to_string()),
+                "targets": path_targets_json(loaded.targets.entries(key)),
                 "effect": repo_config::propose_key_cost(key),
                 "approved": approved,
             })
@@ -14787,6 +15009,7 @@ fn trust_show_json_loaded(
         "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
+        "recorded": recorded,
         "command": st.command,
     })
 }
@@ -15663,62 +15886,22 @@ fn trust_accept_nothing_proposed(
 /// absence is not silent; an unreadable approval is reported, not treated as
 /// absent.
 fn apply_recorded_deny(resolved: &mut config::Resolved, project_dir: &Path) {
-    let entry = match trust::load_trust_checked(project_dir) {
-        Ok(Some(t)) => t,
-        Ok(None) => return,
-        Err(e) => {
-            ui::warn(&format!(
-                "The approval for this repository cannot be read ({e}), so any [deny] entries it \
-                 recorded are not applied. Fix or remove the file, then run `cplt trust accept`."
-            ));
-            return;
-        }
-    };
-    // Recorded entries anchor at the repository root, whatever loaded now.
-    let root = repo_config::config_anchor(project_dir);
-    // Compared against what the policy actually holds, not a second read of
-    // the current file: each recorded path resolves once, and that target is
-    // what is checked and, if missing, applied.
-    let Some(recorded) = &entry.accepted.deny else {
+    let Some(recorded) = trust::RecordedDeny::load(project_dir) else {
         return;
     };
-    let missing: Vec<(&String, PathBuf)> = recorded
-        .paths
-        .iter()
-        .map(|p| (p, config::resolve_repo_path(p, &root)))
-        .filter(|(_, t)| !resolved.deny_paths.contains(t))
-        .collect();
-    let lapsed = trust::ApprovedDeny {
-        paths: missing.iter().map(|(p, _)| (*p).clone()).collect(),
-        env: recorded
-            .env
-            .iter()
-            .filter(|v| !resolved.deny_env.contains(v))
-            .cloned()
-            .collect(),
-    };
-    if lapsed.is_empty() {
+    let lapsed = recorded.apply(resolved);
+    if lapsed.is_empty() || resolved.quiet {
         return;
     }
-    if !trust::approved_path_matches(&entry, project_dir) {
-        if !resolved.quiet {
-            ui::warn(&format!(
-                "An approval for this origin, granted at {}, recorded [deny] entries this \
-                 checkout does not have, and they do not apply here: {}.",
-                cplt::audit::escape_path(&entry.repo.path),
-                deny_names(&lapsed).join(", ")
-            ));
-        }
-        return;
-    }
-    for (_, target) in missing {
-        resolved.deny_paths.push(target);
-    }
-    resolved.deny_env.extend(lapsed.env.iter().cloned());
-    resolved.deny_env.sort_unstable();
-    resolved.deny_env.dedup();
-    if !resolved.quiet {
+    if recorded.bound_here {
         ui::warn(&deny_removed_notice(&lapsed, true));
+    } else {
+        ui::warn(&format!(
+            "An approval for this origin, granted at {}, recorded [deny] entries this \
+             checkout does not have, and they do not apply here: {}.",
+            cplt::audit::escape_path(&recorded.approval_path),
+            deny_names(&lapsed).join(", ")
+        ));
     }
 }
 
@@ -22283,11 +22466,136 @@ mod tests {
     #[test]
     fn trust_show_json_withholds_the_hash_for_a_moved_snapshot() {
         with_moved_target(|dir, stale| {
-            let v = trust_show_json_loaded(dir, stale, false);
+            let v = trust_show_json_loaded(dir, stale, false, Ok(None));
             assert_eq!(v["content_hash"], serde_json::Value::Null, "{v}");
             let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
-            let v = trust_show_json_loaded(dir, &fresh, false);
+            let v = trust_show_json_loaded(dir, &fresh, false, Ok(None));
             assert!(v["content_hash"].is_string(), "{v}");
+        });
+    }
+
+    #[test]
+    fn config_get_uses_snapshot_targets() {
+        with_moved_target(|dir, stale| {
+            let key = config::lookup_key("allow.read").unwrap();
+            let read = || {
+                let layer = config::RepoLayer::new(Some(stale), dir);
+                config::key_json(key, None, None, Some(&layer), None)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = read();
+            assert!(
+                !before["value"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(dir.join("a")))
+            );
+            let point = |to| {
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink(to, dir.join("link")).unwrap();
+            };
+            point("a");
+            assert!(!failed(trust_accept(
+                dir,
+                stale,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            point("b");
+            let after = read();
+            assert_eq!(after["source"], "repo");
+            assert!(
+                after["value"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(dir.join("a"))),
+                "{after}"
+            );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_has_resolved_targets() {
+        with_moved_target(|dir, stale| {
+            let value = trust_show_json_loaded(dir, stale, false, Ok(None));
+            let read = &value["proposed"][0];
+            assert_eq!(read["key"], "allow.read");
+            assert_eq!(read["approved"], false);
+            assert_eq!(
+                read["targets"],
+                serde_json::json!([{"spelling": "link", "target": dir.join("a")} ])
+            );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_uses_one_approval_snapshot() {
+        with_moved_target(|dir, _| {
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let snapshot = trust::load_trust_checked(dir);
+            trust::revoke_trust(dir).unwrap();
+
+            let report = trust_show_json_loaded(dir, &loaded, false, snapshot);
+            assert_eq!(report["proposed"][0]["approved"], true);
+            assert_eq!(
+                report["recorded"]["keys"],
+                serde_json::json!(["allow.read"])
+            );
+
+            let report = trust_show_json_loaded(dir, &loaded, false, Err("unreadable".into()));
+            assert_eq!(report["proposed"][0]["approved"], false);
+            assert_eq!(report["recorded"]["error"], "unreadable");
+        });
+    }
+
+    #[test]
+    fn trust_show_json_preserves_non_utf8_target_bytes() {
+        use base64::Engine as _;
+        use std::os::unix::ffi::OsStrExt;
+
+        with_moved_target(|dir, _| {
+            let proposed = dir.join(std::ffi::OsStr::from_bytes(b"path\xff"));
+            let denied = dir.join(std::ffi::OsStr::from_bytes(b"path\xfe"));
+            // A dangling link also carries the bytes on volumes that reject
+            // creating a directory with a non-UTF-8 name.
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&proposed, dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&denied, dir.join("old-deny")).unwrap();
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let mut entry = trust::load_trust(dir).unwrap();
+            entry.accepted.deny = Some(trust::ApprovedDeny {
+                paths: vec!["old-deny".into()],
+                env: vec![],
+            });
+            trust::save_trust(dir, &entry).unwrap();
+
+            let report = trust_show_json(dir);
+            let proposal = &report["proposed"][0]["targets"][0];
+            let recorded = &report["recorded"]["deny"]["targets"][0];
+            assert_eq!(proposal["target"], recorded["target"]);
+            assert_eq!(recorded, &report["recorded"]["lapsed_deny"]["targets"][0]);
+            for (shown, path) in [(proposal, proposed), (recorded, denied)] {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(shown["target_bytes"].as_str().expect("raw target bytes"))
+                    .unwrap();
+                assert_eq!(bytes, path.as_os_str().as_bytes());
+            }
         });
     }
 

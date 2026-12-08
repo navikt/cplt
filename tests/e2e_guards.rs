@@ -419,8 +419,13 @@ fn gh_gate_listed_extension_never_runs_same_named_alias() {
     // `-R` before the name is carried over as the GH_REPO pin.
     let (out, ok) = run(&["-R", "o/r", "dash"]);
     assert!(ok && out.contains("EXT-RAN repo=o/r"), "{out}");
+    let (out, ok) = run(&["-Rfoo/bar", "dash"]);
+    assert!(ok && out.contains("EXT-RAN repo=foo/bar"), "{out}");
     let (out, ok) = run(&["-Rfoo", "dash"]);
-    assert!(ok && out.contains("EXT-RAN repo=foo"), "{out}");
+    assert!(
+        !ok && !out.contains("EXT-RAN") && out.contains("Invalid -R/--repo"),
+        "{out}"
+    );
     let (out, ok) = run(&["--hostname", "x", "dash"]);
     assert!(!ok && !out.contains("RAN"), "{out}");
 }
@@ -1933,7 +1938,7 @@ fn gh_gate_refuses_git_suffix_as_other_repo() {
     );
     assert_refused(&stderr, ok, "outside the startup repo");
     let (_, stderr, ok) = gh_gate(&["pr", "close", "42", "-R", "navikt/cplt.git"]);
-    assert_refused(&stderr, ok, "outside the startup repo");
+    assert_refused(&stderr, ok, "invalid -R/--repo value");
 }
 
 // ============================================================
@@ -1951,6 +1956,87 @@ fn git_gate_refuses_worktree_add_and_warn_mode_passes() {
     assert!(ok, "warn mode should pass git worktree add through");
     let (_, _, ok) = git_gate(&["worktree", "list"], true, true);
     assert!(ok, "git worktree list should be allowed");
+}
+
+#[test]
+fn git_gate_worktree_remove_prints_one_hint_before_git() {
+    let temp = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["worktree", "remove", "wt"][..], 0),
+        (&["-C", ".", "worktree", "remove", "--force", "wt"][..], 42),
+        (
+            &[
+                "-C",
+                ".",
+                "--no-advice",
+                "--no-lazy-fetch",
+                "worktree",
+                "remove",
+                "wt",
+            ][..],
+            0,
+        ),
+    ] {
+        let output = worktree_remove_gate(&temp, &format!("echo 'git stderr' >&2; exit {code}"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert_eq!(
+            output.stderr,
+            b"cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]\ngit stderr\n",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn git_gate_worktree_remove_hint_ignores_other_commands_and_options() {
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        &["worktree", "list"][..],
+        &["status", "worktree", "remove", "wt"],
+        &["--version", "worktree", "remove", "wt"],
+        &["-C", ".", "--list-cmds=x", "worktree", "remove", "wt"],
+        &["--unknown", "worktree", "remove", "wt"],
+    ] {
+        let output = worktree_remove_gate(&temp, "echo 'git stderr' >&2")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"git stderr\n", "{args:?}");
+    }
+}
+
+#[test]
+fn git_gate_worktree_remove_exec_preserves_pid() {
+    let temp = tempfile::tempdir().unwrap();
+    let wrapper = worktree_remove_gate(&temp, "echo $$")
+        .args(["worktree", "remove", "wt"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wrapper_pid = wrapper.id();
+    let output = wrapper.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, format!("{wrapper_pid}\n").as_bytes());
+}
+
+fn worktree_remove_gate(temp: &tempfile::TempDir, script: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let git = temp.path().join("git");
+    std::fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cplt_cmd();
+    cmd.arg("git-gate")
+        .arg("--real-git")
+        .arg(git)
+        .arg("--")
+        .current_dir(temp.path());
+    cmd
 }
 
 #[test]
@@ -3828,51 +3914,17 @@ fn real_push_refused_when_push_url_has_surrounding_whitespace() {
 #[cfg(target_os = "macos")]
 mod sandbox_integration {
     use crate::common::{binary_path, git_cmd};
+    use crate::require_sandbox;
 
     use super::*;
     use std::fs;
 
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip (mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`). Default (unset)
-    /// behaviour is unchanged for local dev / nested-sandbox runs.
-    fn require_sandbox_enforced() -> bool {
-        std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available");
-                return;
-            }
-        };
-    }
-
-    /// Create a temp dir inside the cplt repo (not /tmp): the sandbox denies
-    /// process-exec under /private/tmp and /private/var/folders, so the fake
-    /// wrapper/agent scripts here must live in an exec-allowed location.
-    ///
-    /// Backed by `tempfile::TempDir`, so it auto-deletes on drop — including on
-    /// panic (Drop runs during unwind). The `.cplt-e2e-` prefix keeps the single
-    /// defensive `.gitignore` pattern effective if a run is SIGKILLed.
+    /// Keep wrapper and agent scripts in Cargo's target directory so the
+    /// sandbox can execute them.
     fn temp_project(name: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(&format!(".cplt-e2e-guard-{name}-"))
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create temp dir")
     }
 
