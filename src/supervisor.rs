@@ -61,7 +61,7 @@ pub fn validate_reader(fd: RawFd, env_fd: Option<RawFd>) -> io::Result<()> {
     {
         return Err(invalid());
     }
-    set_inheritable(fd, false)
+    set_inheritable(fd, true)
 }
 
 pub(crate) fn set_inheritable(fd: RawFd, inherit: bool) -> io::Result<()> {
