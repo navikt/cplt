@@ -385,7 +385,7 @@ pub(crate) fn wait(
                 stop
             };
             signal_owned_child(pid, sig);
-        } else if !killed && deadline.is_some_and(|d| now >= d) {
+        } else if !killed && deadline.is_some_and(|d| now >= d + GRACE + Duration::from_secs(30)) {
             // `exited` just checked the waitable PID without reaping it.
             signal_owned_child(pid, libc::SIGKILL);
             killed = true;
