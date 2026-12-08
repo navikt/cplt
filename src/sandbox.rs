@@ -3821,7 +3821,7 @@ pub fn exec_sandboxed(
     quiet: bool,
     on_launch: &dyn Fn(),
 ) -> u8 {
-    if crate::supervisor::active() {
+    if !crate::supervisor::active() {
         exec::install_signal_forwarding();
     }
     if let Some(code) = exec::stop_exit_code() {
