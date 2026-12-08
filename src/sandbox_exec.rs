@@ -1987,7 +1987,7 @@ fn install_stop_handlers(handler: extern "C" fn(i32), supervised: bool) -> std::
                 continue;
             }
             // An ignored disposition survives exec; a caught handler becomes SIG_DFL.
-            if old.sa_sigaction == libc::SIG_IGN && !supervised {
+            if old.sa_sigaction == libc::SIG_IGN {
                 continue;
             }
             if libc::signal(sig, handler as *const () as libc::sighandler_t) == libc::SIG_ERR {
