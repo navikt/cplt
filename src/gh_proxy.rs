@@ -4053,9 +4053,11 @@ fn gate_decision(
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
-    if let Some(Err(refusal)) = listed_extension_argv_for(args, extensions, configured_hosts) {
-        return Err(refusal);
-    }
+    let extension_pin = match listed_extension_argv_for(args, extensions, configured_hosts) {
+        Some(Ok((_, pin))) => pin,
+        Some(Err(refusal)) => return Err(refusal),
+        None => None,
+    };
     let hosts = configured_hosts.unwrap_or(default_gh_hosts());
     if let Some(flag) = misplaced_flag(args) {
         return Err(Refusal {
@@ -4189,9 +4191,12 @@ fn gate_decision(
         });
     }
 
-    // Validate full URLs without using their parsed identities for scope checks.
+    // Search uses a CSV filter, and extension pins were already validated.
+    // Validate full selector URLs without using their parsed identities for scope checks.
     let shorthand = raw_repo.as_deref().and_then(shorthand_repo_flag);
-    if shorthand.is_none()
+    if cmd.command != "search"
+        && extension_pin.is_none()
+        && shorthand.is_none()
         && raw_repo
             .as_deref()
             .is_some_and(|value| repo_selector_url(value).is_none())
@@ -8853,6 +8858,39 @@ mod tests {
             None,
             &hosts
         ));
+    }
+
+    #[test]
+    fn repo_selector_review_allows_search_repo_csv_filter() {
+        gate_with_scope_resolver_for(
+            &["search", "code", "needle", "--repo=navikt/cplt,cli/cli"],
+            &GatePolicy::default(),
+            None,
+            &[],
+            || Ok(vec!["navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn repo_selector_review_allows_validated_extension_repo_pin() {
+        let args = ["-R", "ghe.example:443/Owner/Repo", "dash"];
+        let hosts = ["ghe.example".to_string()];
+        let extensions = ["dash".to_string()];
+        gate_with_scope_resolver_for(
+            &args,
+            &GatePolicy::default(),
+            Some(&hosts),
+            &extensions,
+            || Ok(vec!["navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap();
+        let (_, pin) = listed_extension_argv_for(&args, &extensions, Some(&hosts))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.as_deref(), Some("ghe.example/Owner/Repo"));
     }
 
     #[test]
