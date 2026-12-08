@@ -6719,7 +6719,10 @@ fn main() -> ExitCode {
     let supervisor = claim_supervisor(&args);
     // Before anything can start a thread: setns(CLONE_NEWUSER) needs one.
     #[cfg(target_os = "linux")]
-    if args.get(1).map(|a| a.as_os_str()) == Some(cplt::worktree_ns::HELPER_ARG.as_ref()) {
+    if args
+        .get(1)
+        .is_some_and(|a| a == cplt::worktree_ns::HELPER_ARG)
+    {
         return cplt::worktree_ns::helper_main();
     }
     // SAFETY: no thread exists yet.
