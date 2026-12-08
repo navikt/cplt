@@ -224,7 +224,7 @@ fn send(
             // Single-threaded child: only async-signal-safe calls from here.
             libc::close(r);
             if let Some(reader) = supervisor {
-                let _ = reader;
+                libc::close(reader);
             }
             #[cfg(test)]
             if let Some(inspect) = inspect_writer {
