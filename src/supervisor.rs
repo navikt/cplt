@@ -188,7 +188,7 @@ fn drain(fd: RawFd) -> bool {
 
 fn drain_with(fd: RawFd, eof: impl FnOnce()) -> bool {
     let mut buf = [0u8; 4096];
-    for _ in 0..16 {
+    for _ in 0..usize::MAX {
         match unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } {
             0 => {
                 eof();
