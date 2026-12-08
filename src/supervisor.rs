@@ -85,7 +85,7 @@ pub fn check_startup() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // Autoreap would allow PID reuse before the child owner can disarm signals.
-    if action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+    if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
         return Err(io::Error::other(
             "--supervisor-fd requires a waitable child (SIGCHLD must not be ignored or use SA_NOCLDWAIT)",
         ));
