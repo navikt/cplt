@@ -566,6 +566,8 @@ fn emit_process_rules(sb: &mut String) {
     sbpl!(sb, ";; Process execution");
     sbpl!(sb, "(allow process-exec)");
     sbpl!(sb, "(allow process-fork)");
+    // Let background jobs lower their own scheduling priority (zsh BG_NICE).
+    sbpl!(sb, "(allow system-sched (target self))");
     // Allow sending signals to processes in the same sandbox (e.g. Turbopack killing workers)
     sbpl!(sb, "(allow signal (target same-sandbox))");
     sbpl!(sb);
