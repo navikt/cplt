@@ -1283,6 +1283,11 @@ fn emit_system_access(
     sbpl!(sb, "(allow ipc-posix-shm-read-data)");
     sbpl!(sb, "(allow ipc-posix-shm-write-data)");
     sbpl!(sb, "(allow ipc-posix-shm-write-create)");
+    // GraalVM's signal semaphore: https://github.com/oracle/graal/issues/12974
+    sbpl!(
+        sb,
+        r#"(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))"#
+    );
     sbpl!(sb);
 
     // Launch Services — a full sandbox escape, granted on purpose (#251).
