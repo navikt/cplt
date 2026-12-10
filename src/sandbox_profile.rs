@@ -4605,6 +4605,26 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn self_scheduling_is_shared_by_agent_and_mcp_child_profiles() {
+        let agent = generate_profile(
+            &test_options(Path::new("/project"), Path::new("/home/u")),
+            &[],
+        );
+        let child = mcp_child_profile(Path::new("/home/u"), &[], false, None).unwrap();
+        for (name, profile) in [("agent", agent), ("MCP child", child)] {
+            let scheduling: Vec<_> = profile
+                .lines()
+                .filter(|line| line.contains("system-sched"))
+                .collect();
+            assert_eq!(
+                scheduling,
+                ["(allow system-sched (target self))"],
+                "{name} must grant scheduling exactly once and only for self"
+            );
+        }
+    }
+
     /// #1198: `--print-profile` creates nothing, so a root a launch would
     /// create (an agent dir, the scratch base) still gets its pin.
     #[test]

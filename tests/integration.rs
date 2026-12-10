@@ -471,6 +471,59 @@ mod macos_tests {
         }
     }
 
+    #[test]
+    fn real_profile_allows_zsh_background_job_self_scheduling() {
+        require_sandbox!();
+        let project = tempfile::tempdir().unwrap();
+        let home = home_dir();
+        let profile = generate_profile(&default_opts(project.path(), &home), &[]);
+        let grant = "(allow system-sched (target self))";
+        assert_eq!(profile.matches(grant).count(), 1);
+
+        // BG_NICE calls nice(5) in the background child. A short-lived command
+        // can miss the failure; nohup sleep stays alive without binding a port.
+        // Waiting also reaps the child before sandbox-exec closes its pipes.
+        let script = r#"
+            setopt BG_NICE
+            /usr/bin/nohup /bin/sleep 1 &
+            job=$!
+            wait "$job" || exit $?
+            print -r -- background-job-completed
+        "#;
+        for allow_scheduling in [true, false] {
+            let policy = if allow_scheduling {
+                profile.clone()
+            } else {
+                profile.replace(grant, "")
+            };
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), policy).unwrap();
+            let output = common::native_cmd(Path::new("/usr/bin/sandbox-exec"))
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(project.path())
+                .arg("-f")
+                .arg(file.path())
+                .args(["/bin/zsh", "-f", "-c", script])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("background-job-completed"),
+                "the background job must complete: {output:?}"
+            );
+            // zsh still exits successfully when nice fails, so exit status
+            // alone would leave this regression permanently green.
+            assert_eq!(
+                stderr.contains("nice(5) failed"),
+                !allow_scheduling,
+                "allow_scheduling={allow_scheduling}: {stderr}"
+            );
+        }
+    }
+
     /// A private, explicitly addressed database avoids the login keychain and
     /// default/search-list changes. UI is disabled in every helper invocation.
     #[test]
