@@ -1963,6 +1963,13 @@ mod tests {
         // re-open what CONFIG_OVERRIDES closes.
         for name in GIT_ENV_CLEARED {
             let entry = envs.iter().find(|(k, _)| k == name);
+            // Set by `neutralise_global_filters` when the runner's global
+            // config defines a filter (git-lfs on CI images).
+            if *name == "GIT_CONFIG_COUNT" && !global_filter_names().is_empty() {
+                let want = (global_filter_names().len() * 4).to_string();
+                assert_eq!(entry, Some(&(name.to_string(), Some(want))));
+                continue;
+            }
             assert!(
                 !matches!(entry, Some((_, Some(_)))),
                 "{name} must be cleared, got {entry:?}"
