@@ -1047,7 +1047,10 @@ fn build(project_dir: &Path, args: &[&str]) -> Result<Command, GitOutputError> {
     let args = insert_diff_flags(args);
     let (globals, rest) = args.split_at(leading_globals(&args).len());
     cmd.args(globals).current_dir(project_dir);
-    neutralise_filters(&mut cmd).map_err(GitOutputError::Io)?;
+    // Without a subcommand (`--version`) git reads no content.
+    if !rest.is_empty() {
+        neutralise_filters(&mut cmd).map_err(GitOutputError::Io)?;
+    }
     cmd.args(rest);
     Ok(cmd)
 }

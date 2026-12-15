@@ -1260,27 +1260,30 @@ fn refuse_filters(ctx: &Context, budget: &Budget<'_>) -> Result<(), String> {
         &[
             "config",
             "--includes",
+            "--show-scope",
             "--name-only",
             "--get-regexp",
             r"^filter\.",
         ],
     )?;
     let out = run_bounded(cmd, budget)?;
+    // `command` scope is cplt's own neutralising overrides
+    // (`git::neutralise_filters`), not a filter the user configured.
+    let keys: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(scope, _)| *scope != "command")
+        .map(|(_, key)| key)
+        .collect();
     match out.status.code() {
-        Some(1) => Ok(()),
-        Some(0) => {
-            let keys: Vec<&str> = std::str::from_utf8(&out.stdout)
-                .unwrap_or("")
-                .lines()
-                .filter_map(|l| l.split_whitespace().next())
-                .collect();
-            Err(format!(
-                "refusing: a git content filter is configured ({}). Private checkout cannot \
+        Some(0 | 1) if keys.is_empty() => Ok(()),
+        Some(0) => Err(format!(
+            "refusing: a git content filter is configured ({}). Private checkout cannot \
                  reproduce its transformations. Remove those filter.* entries from the repository or your global git \
                  config, or use `git worktree add` inside the sandbox instead.",
-                truncate(&keys.join(", "), 200)
-            ))
-        }
+            truncate(&keys.join(", "), 200)
+        )),
         _ => Err("cannot check the repository for content filters".into()),
     }
 }
