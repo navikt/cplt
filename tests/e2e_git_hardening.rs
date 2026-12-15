@@ -1057,6 +1057,10 @@ fn global_filter_fixture(name: &str, layout: &str) -> Option<(Fixture, PathBuf)>
             std::fs::write(home.join(".config/git/config"), &filter).unwrap();
             "[user]\n\tname = t\n".to_owned()
         }
+        "onbranch" => format!(
+            "[includeIf \"onbranch:evil\"]\n\tpath = {}\n",
+            extra.display()
+        ),
         // A config git cannot parse: the filter list cannot be read.
         "broken" => "[filter \"lfs\"\n".to_owned(),
         _ => filter.clone(),
@@ -1095,6 +1099,20 @@ fn global_filter_child() {
             cplt::git::command(&repo, &["status", "--porcelain"]).is_none(),
             "a git query ran although its filters could not be listed"
         );
+        return;
+    }
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("onbranch") {
+        // First query on `main`, where the filter is not defined; then the
+        // agent moves HEAD to the branch that switches it on.
+        let status = || {
+            let cmd = cplt::git::command(&repo, &["status", "--porcelain"]).unwrap();
+            cplt::git::output_bounded(cmd, cplt::git::GIT_TIMEOUT).unwrap();
+        };
+        std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+        status();
+        assert!(git(&repo, &["symbolic-ref", "HEAD", "refs/heads/evil"]));
+        std::fs::write(repo.join("data.txt"), "before\nafter\nmore\n").unwrap();
+        status();
         return;
     }
     if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("audit") {
@@ -1215,4 +1233,14 @@ fn an_unreadable_filter_list_refuses_the_query() {
         return;
     };
     assert!(!f.marker.exists());
+}
+
+/// `includeIf "onbranch:"` turns a filter on when the agent moves `HEAD`: a
+/// listing taken before the switch must not be reused after it.
+#[test]
+fn a_filter_switched_on_by_a_branch_change_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "onbranch", "onbranch") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "onbranch filter ran after HEAD moved");
 }

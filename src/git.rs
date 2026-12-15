@@ -752,18 +752,22 @@ pub fn refuse_transport(cmd: &mut Command) {
 ///
 /// The names come from `git config --includes --name-only --get-regexp`
 /// run as `cmd` itself would be: same program, environment, working
-/// directory and leading arguments. So global, XDG, `include.path` and
-/// `includeIf` files are all seen exactly as the real command sees them.
-/// Repository-defined names are neutralised too; [`content_filter_probe`]
-/// still refuses those. Call it after the leading global flags and the
-/// working directory, before the subcommand. Cached per distinct listing.
+/// directory and the first `leading` arguments (everything before the
+/// subcommand). So global, XDG, `include.path` and `includeIf` files are all
+/// seen exactly as the real command sees them. Repository-defined names are
+/// neutralised too; [`content_filter_probe`] still refuses those.
+///
+/// Call it on the fully built command, right before it runs: a change to its
+/// environment or working directory afterwards would make the listing stale.
+/// Never cached for the same reason: `includeIf "onbranch:"` depends on
+/// `HEAD`, which the agent moves.
 ///
 /// Set through `GIT_CONFIG_COUNT`, appended to any entries already on `cmd`,
 /// not `-c`: `-c` splits at the first `=`, and a subsection name may hold one.
 ///
 /// Fails closed: if the listing cannot be read, the caller must not run `cmd`.
-pub fn neutralise_filters(cmd: &mut Command) -> std::io::Result<()> {
-    let names = filter_names_for(cmd)?;
+pub fn neutralise_filters(cmd: &mut Command, leading: usize) -> std::io::Result<()> {
+    let names = filter_names_for(cmd, leading)?;
     append_config(cmd, &filter_overrides(&names));
     Ok(())
 }
@@ -800,11 +804,9 @@ pub fn append_config(cmd: &mut Command, pairs: &[(String, String)]) {
     cmd.env("GIT_CONFIG_COUNT", (start + pairs.len()).to_string());
 }
 
-/// The filter names git would see for `cmd`, listed once per distinct
-/// program, arguments, environment and working directory.
+/// The filter names git would see for `cmd`.
 #[allow(clippy::disallowed_methods)] // `cmd`'s own program, already resolved
-fn filter_names_for(cmd: &Command) -> std::io::Result<Vec<String>> {
-    static CACHE: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+fn filter_names_for(cmd: &Command, leading: usize) -> std::io::Result<Vec<String>> {
     let mut list = Command::new(cmd.get_program());
     list.env_clear();
     for (k, v) in cmd.get_envs() {
@@ -815,7 +817,7 @@ fn filter_names_for(cmd: &Command) -> std::io::Result<Vec<String>> {
     if let Some(dir) = cmd.get_current_dir() {
         list.current_dir(dir);
     }
-    list.args(cmd.get_args())
+    list.args(cmd.get_args().take(leading))
         .args([
             "config",
             "--includes",
@@ -825,10 +827,6 @@ fn filter_names_for(cmd: &Command) -> std::io::Result<Vec<String>> {
             r"^filter\.",
         ])
         .stdin(Stdio::null());
-    let key = format!("{list:?}");
-    if let Some((_, names)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
-        return Ok(names.clone());
-    }
     let out = output_bounded(list, GIT_TIMEOUT).map_err(|e| {
         std::io::Error::new(e.kind(), format!("could not list git content filters: {e}"))
     })?;
@@ -843,7 +841,6 @@ fn filter_names_for(cmd: &Command) -> std::io::Result<Vec<String>> {
             )));
         }
     };
-    CACHE.lock().unwrap().push((key, names.clone()));
     Ok(names)
 }
 
@@ -880,24 +877,21 @@ pub const HELPER_LOOKUP_OVERRIDES: &[(&str, &str)] =
 /// `alias.remote-/`.
 pub const NO_PROTOCOL: &str = "/";
 
-/// Broker checkout reads only private administration. Do not route this through
-/// command(): its content-filter probe would discover an ambient repository.
-/// No common config, global config, hooks or transport may enter this command.
+/// Broker checkout and raw blob verification: reads only private
+/// administration. Do not route this through command(): its content-filter
+/// probe would discover an ambient repository. No common config, global
+/// config, hooks or transport may enter this command.
+///
+/// `finish` sets the working directory and adds the subcommand; the filter
+/// listing runs after it, on the finished command (`read-tree -u` runs smudge
+/// filters, a blob check clean filters).
 #[allow(clippy::disallowed_methods)] // trusted_git resolves outside agent-writable paths
-pub(crate) fn private_checkout_command(
+pub(crate) fn private_data_command(
     private: &Path,
     worktree: &Path,
-    sha: &str,
-) -> Option<Command> {
-    let mut cmd = private_data_command(private, worktree)?;
-    cmd.args(["read-tree", "--reset", "-u", sha]);
-    Some(cmd)
-}
-
-/// Private checkout and raw blob verification share the same config isolation.
-#[allow(clippy::disallowed_methods)] // trusted_git resolves outside agent-writable paths
-pub(crate) fn private_data_command(private: &Path, worktree: &Path) -> Option<Command> {
-    let mut cmd = Command::new(trusted_git()?);
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, String> {
+    let mut cmd = Command::new(trusted_git().ok_or("no trusted git binary")?);
     harden(&mut cmd);
     // `harden` already refuses lazy fetches and every transport.
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -906,12 +900,10 @@ pub(crate) fn private_data_command(private: &Path, worktree: &Path) -> Option<Co
         .arg(private)
         .arg("--work-tree")
         .arg(worktree);
-    // `read-tree -u` runs smudge filters, a blob check clean filters.
-    if let Err(e) = neutralise_filters(&mut cmd) {
-        crate::ui::warn(&format!("skipping a git query: {e}"));
-        return None;
-    }
-    Some(cmd)
+    let leading = cmd.get_args().count();
+    finish(&mut cmd);
+    neutralise_filters(&mut cmd, leading).map_err(|e| e.to_string())?;
+    Ok(cmd)
 }
 
 /// The tokens **before** the subcommand — the only position a git global flag
@@ -1002,7 +994,7 @@ fn insert_diff_flags<'a>(args: &[&'a str]) -> Vec<&'a str> {
 #[must_use]
 #[allow(clippy::disallowed_methods)] // the sanctioned path itself: trusted_git() is what every other site routes through
 pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
-    match build(project_dir, args) {
+    match build(project_dir, args, |_| {}) {
         Ok(cmd) => Some(cmd),
         Err(GitOutputError::Io(e)) => {
             crate::ui::warn(&format!("skipping a git query: {e}"));
@@ -1012,10 +1004,30 @@ pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
     }
 }
 
+/// [`command`], with `finish` applied to the built command before the
+/// content-filter listing, for a caller that must change its environment.
+/// The error says why no command was built.
+pub fn command_with(
+    project_dir: &Path,
+    args: &[&str],
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, String> {
+    build(project_dir, args, finish).map_err(|e| match e {
+        GitOutputError::Io(e) => e.to_string(),
+        GitOutputError::Refused => {
+            "git query refused (see the warning above), or no trusted git binary".into()
+        }
+    })
+}
+
 /// [`command`], telling a refusal from a failed filter listing, which
 /// [`try_output`] reports as an I/O error like a timed-out git.
 #[allow(clippy::disallowed_methods)] // the sanctioned path itself
-fn build(project_dir: &Path, args: &[&str]) -> Result<Command, GitOutputError> {
+fn build(
+    project_dir: &Path,
+    args: &[&str],
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, GitOutputError> {
     if leading_globals(args)
         .iter()
         .any(|a| is_refused_leading_global(a))
@@ -1047,11 +1059,14 @@ fn build(project_dir: &Path, args: &[&str]) -> Result<Command, GitOutputError> {
     let args = insert_diff_flags(args);
     let (globals, rest) = args.split_at(leading_globals(&args).len());
     cmd.args(globals).current_dir(project_dir);
-    // Without a subcommand (`--version`) git reads no content.
-    if !rest.is_empty() {
-        neutralise_filters(&mut cmd).map_err(GitOutputError::Io)?;
-    }
+    let leading = cmd.get_args().count();
     cmd.args(rest);
+    finish(&mut cmd);
+    // Listed on the finished command, and only when it can reach content:
+    // one spawn per such query, none for the launch's config reads.
+    if !rest.is_empty() && reads_worktree_content(&args) {
+        neutralise_filters(&mut cmd, leading).map_err(GitOutputError::Io)?;
+    }
     Ok(cmd)
 }
 
@@ -1174,7 +1189,7 @@ pub fn try_output(
     project_dir: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, GitOutputError> {
-    let cmd = build(project_dir, args)?;
+    let cmd = build(project_dir, args, |_| {})?;
     output_bounded(cmd, GIT_TIMEOUT).map_err(GitOutputError::Io)
 }
 
@@ -1197,7 +1212,7 @@ pub fn output(project_dir: &Path, args: &[&str]) -> Option<std::process::Output>
 ///
 /// Hardened like every other call: `dir` may be inside a hostile repo.
 pub fn project_root(dir: &Path) -> Result<PathBuf, Option<String>> {
-    let cmd = build(dir, &["rev-parse", "--show-toplevel"]).map_err(|e| match e {
+    let cmd = build(dir, &["rev-parse", "--show-toplevel"], |_| {}).map_err(|e| match e {
         GitOutputError::Io(e) => Some(e.to_string()),
         GitOutputError::Refused => None,
     })?;

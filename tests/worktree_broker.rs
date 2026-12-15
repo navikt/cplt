@@ -567,6 +567,8 @@ fn refuses_a_filter_driver_in_the_global_config() {
     .unwrap();
     let err = fx.add("wt1", "HEAD").expect_err("global filter refused");
     assert!(err.contains("content filter"), "{err}");
+    // Only cplt's own command-scope overrides are ignored, never this key.
+    assert!(err.contains("filter.evil.smudge"), "{err}");
     assert!(!fx.root.join("wt1").exists());
 }
 

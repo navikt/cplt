@@ -178,9 +178,9 @@ impl Context {
         let budget = Budget::new(&stop);
         // The launch checkout may be linked and have a different HEAD from the
         // main checkout. Pin its commit before any agent can move either ref.
-        let mut head = git::command(project, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .ok_or("no trusted git binary to snapshot launch HEAD")?;
-        harden_data_query(&ctx, &mut head);
+        let head = git::command_with(project, &["rev-parse", "--verify", "HEAD^{commit}"], |c| {
+            harden_data_query(&ctx, c);
+        })?;
         let out = run_bounded(head, &budget)?;
         let sha =
             commit_id(&out).map_err(|_| "cannot snapshot launch HEAD: it must name a commit")?;
@@ -959,7 +959,7 @@ fn remove_with_budget(
         refuse_filters(ctx, budget)?;
         let git_dir = format!("--git-dir={}", admin.display());
         let work_tree = format!("--work-tree={}", target.display());
-        let mut cmd = git::command(
+        let cmd = git::command_with(
             &ctx.common,
             &[
                 &git_dir,
@@ -969,9 +969,8 @@ fn remove_with_budget(
                 "-z",
                 "--ignore-submodules=none",
             ],
-        )
-        .ok_or("no trusted git binary")?;
-        harden_data_query(ctx, &mut cmd);
+            |cmd| harden_data_query(ctx, cmd),
+        )?;
         let out = run_bounded(sandbox_git(ctx, cmd, None)?, budget)?;
         if !out.status.success() {
             return Err("cannot check the worktree for local changes".into());
@@ -1327,9 +1326,7 @@ fn pinned_common_command(ctx: &Context, args: &[&str]) -> Result<Command, String
     let dir = format!("--git-dir={}", ctx.common.display());
     let mut all = vec![dir.as_str()];
     all.extend_from_slice(args);
-    let mut cmd = git::command(&ctx.common, &all).ok_or("no trusted git binary")?;
-    harden_data_query(ctx, &mut cmd);
-    Ok(cmd)
+    git::command_with(&ctx.common, &all, |cmd| harden_data_query(ctx, cmd))
 }
 
 fn harden_data_query(ctx: &Context, cmd: &mut Command) {
@@ -1634,13 +1631,13 @@ fn verify_protected_checkout(
     let entries: Vec<_> = ctx.protected.iter().collect();
     for batch in entries.chunks(128) {
         budget.check()?;
-        let mut cmd =
-            git::private_data_command(private, worktree).ok_or("no trusted git binary")?;
-        cmd.current_dir(worktree)
-            .args(["hash-object", "--no-filters", "--"]);
-        for (path, _) in batch {
-            cmd.arg(std::ffi::OsStr::from_bytes(path));
-        }
+        let cmd = git::private_data_command(private, worktree, |cmd| {
+            cmd.current_dir(worktree)
+                .args(["hash-object", "--no-filters", "--"]);
+            for (path, _) in batch {
+                cmd.arg(std::ffi::OsStr::from_bytes(path));
+            }
+        })?;
         let out = run_bounded(sandbox_git(ctx, cmd, private.parent())?, budget)?;
         if !out.status.success() {
             return Err("cannot verify protected checkout content".into());
@@ -1795,9 +1792,10 @@ fn checkout(
         .map_err(|e| format!("cannot write private config: {e}"))?;
     std::fs::write(private.join("HEAD"), format!("{sha}\n"))
         .map_err(|e| format!("cannot write private HEAD: {e}"))?;
-    let mut cmd = git::private_checkout_command(private, worktree, sha)
-        .ok_or("no trusted git binary to create the worktree")?;
-    cmd.current_dir(worktree);
+    let cmd = git::private_data_command(private, worktree, |cmd| {
+        cmd.current_dir(worktree)
+            .args(["read-tree", "--reset", "-u", sha]);
+    })?;
     let out = run_bounded(sandbox_git(ctx, cmd, private.parent())?, budget)?;
     if out.status.success() {
         Ok(())
