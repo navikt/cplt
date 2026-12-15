@@ -1343,10 +1343,9 @@ fn harden_data_query(ctx: &Context, cmd: &mut Command) {
     cmd.env("GIT_COMMON_DIR", &ctx.common)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", crate::git::NO_PROTOCOL)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "protocol.allow")
-        .env("GIT_CONFIG_VALUE_0", "never");
+        .env("GIT_ALLOW_PROTOCOL", crate::git::NO_PROTOCOL);
+    // Appended: `git::command` already put the filter overrides there.
+    crate::git::append_config(cmd, &[("protocol.allow".into(), "never".into())]);
 }
 
 type ProtectedTree = BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)>;
@@ -2459,6 +2458,40 @@ fn request(body: serde_json::Value, name: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A data query must keep the filter overrides `git::command` set.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // never spawned
+    fn a_data_query_keeps_the_filter_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = || Arc::new(File::open(dir.path()).unwrap());
+        let ctx = Context {
+            base: dir.path().into(),
+            common_fd: fd(),
+            objects_fd: fd(),
+            common: dir.path().into(),
+            objects: dir.path().into(),
+            home: None,
+            xdg_config_home: None,
+            read_policy: Arc::new(OnceLock::new()),
+            #[cfg(target_os = "linux")]
+            landlock: Arc::new(OnceLock::new()),
+            protected: BTreeMap::new(),
+            root: dir.path().into(),
+        };
+        let mut cmd = Command::new("/usr/bin/true");
+        crate::git::append_config(&mut cmd, &[("filter.lfs.clean".into(), String::new())]);
+        harden_data_query(&ctx, &mut cmd);
+        let get = |k: &str| {
+            cmd.get_envs()
+                .find(|(n, _)| *n == k)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("2"));
+        assert_eq!(get("GIT_CONFIG_KEY_0").as_deref(), Some("filter.lfs.clean"));
+        assert_eq!(get("GIT_CONFIG_KEY_1").as_deref(), Some("protocol.allow"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

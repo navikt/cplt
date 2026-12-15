@@ -706,8 +706,7 @@ pub fn distrust_repo_config(cmd: &mut Command) {
 /// For a parent-side query that must read the repository's config exactly as
 /// the sandboxed git will see it, such as the git guard's launch facts, and so
 /// cannot take the [`CONFIG_OVERRIDES`]. Such a query must not run anything
-/// that could reach the program-naming keys those override. It also turns
-/// off the user's global content filters ([`neutralise_global_filters`]).
+/// that could reach the program-naming keys those override.
 pub fn refuse_transport(cmd: &mut Command) {
     cmd
         // A partial clone fetches a missing object from its promisor remote,
@@ -734,79 +733,118 @@ pub fn refuse_transport(cmd: &mut Command) {
     for (key, value) in HELPER_LOOKUP_OVERRIDES {
         cmd.arg("-c").arg(format!("{key}={value}"));
     }
-    neutralise_global_filters(cmd);
     // `PATH` is deliberately the caller's; the content filters git would
-    // look up on it are turned off above. With no transport allowed, git
+    // look up on it are turned off by [`neutralise_filters`]. With no transport allowed, git
     // starts no `git-remote-<helper>` from it. The
     // calls that allow a transport (`gh_proxy::ls_remote_default_branch`,
     // the clone fallback in main.rs) pin `PATH` themselves.
 }
 
-/// Turn off every content filter the user's global config defines, for `cmd`.
+/// Turn off every content filter `cmd` would see, whatever config defines it.
 ///
-/// A global filter's command (`filter.lfs.process = git-lfs filter-process`)
-/// is resolved through `PATH`, and `PATH` may hold a directory the agent can
-/// write ahead of the real one, so a working-tree query could run a planted
-/// program outside the sandbox. An empty `process`/`clean`/`smudge` with
-/// `required=false` makes git pass content through unchanged (checked on git
-/// 2.54 and 2.56). Cost: the audit sees LFS-tracked files as pointer changes.
-/// Repository-defined filters are refused separately ([`content_filter_probe`]).
+/// A filter's command (`filter.lfs.process = git-lfs filter-process`) is
+/// resolved through `PATH`, and `PATH` may hold a directory the agent can
+/// write ahead of the real one, so a parent-side git that reads or writes
+/// working-tree content could run a planted program outside the sandbox. An
+/// empty `process`/`clean`/`smudge` with `required=false` makes git pass
+/// content through unchanged (checked on git 2.54 and 2.56). Cost: the audit
+/// sees LFS-tracked files as pointer changes.
 ///
-/// Set through `GIT_CONFIG_COUNT`, not `-c`: `-c` splits at the first `=`,
-/// and a subsection name may contain one. Overwrites any `GIT_CONFIG_*`
-/// already on `cmd`; every caller starts from the helper environment.
-fn neutralise_global_filters(cmd: &mut Command) {
-    neutralise_filters(cmd, global_filter_names());
+/// The names come from `git config --includes --name-only --get-regexp`
+/// run as `cmd` itself would be: same program, environment, working
+/// directory and leading arguments. So global, XDG, `include.path` and
+/// `includeIf` files are all seen exactly as the real command sees them.
+/// Repository-defined names are neutralised too; [`content_filter_probe`]
+/// still refuses those. Call it after the leading global flags and the
+/// working directory, before the subcommand. Cached per distinct listing.
+///
+/// Set through `GIT_CONFIG_COUNT`, appended to any entries already on `cmd`,
+/// not `-c`: `-c` splits at the first `=`, and a subsection name may hold one.
+///
+/// Fails closed: if the listing cannot be read, the caller must not run `cmd`.
+pub fn neutralise_filters(cmd: &mut Command) -> std::io::Result<()> {
+    let names = filter_names_for(cmd)?;
+    append_config(cmd, &filter_overrides(&names));
+    Ok(())
 }
 
-fn neutralise_filters(cmd: &mut Command, names: &[String]) {
-    if names.is_empty() {
+fn filter_overrides(names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .flat_map(|name| {
+            [
+                ("process", ""),
+                ("clean", ""),
+                ("smudge", ""),
+                ("required", "false"),
+            ]
+            .map(|(key, value)| (format!("filter.{name}.{key}"), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Append `pairs` to the `GIT_CONFIG_COUNT` entries already set on `cmd`.
+pub fn append_config(cmd: &mut Command, pairs: &[(String, String)]) {
+    if pairs.is_empty() {
         return;
     }
-    let mut n = 0;
-    for name in names {
-        for (key, value) in [
-            ("process", ""),
-            ("clean", ""),
-            ("smudge", ""),
-            ("required", "false"),
-        ] {
-            cmd.env(
-                format!("GIT_CONFIG_KEY_{n}"),
-                format!("filter.{name}.{key}"),
-            )
-            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
-            n += 1;
-        }
+    let start: usize = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "GIT_CONFIG_COUNT")
+        .and_then(|(_, v)| v?.to_str()?.parse().ok())
+        .unwrap_or(0);
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", start + i), key)
+            .env(format!("GIT_CONFIG_VALUE_{}", start + i), value);
     }
-    cmd.env("GIT_CONFIG_COUNT", n.to_string());
+    cmd.env("GIT_CONFIG_COUNT", (start + pairs.len()).to_string());
 }
 
-/// Subsection names of every `filter.<name>.*` in the user's global config,
-/// read once per process with no repository in reach.
-fn global_filter_names() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let Some(git) = trusted_git() else {
-            return Vec::new();
-        };
-        let mut cmd = crate::clean_env::helper_command(git);
-        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null())
-            .current_dir("/")
-            .args([
-                "config",
-                "--global",
-                "--name-only",
-                "-z",
-                "--get-regexp",
-                r"^filter\.",
-            ]);
-        let Ok(out) = output_bounded(cmd, GIT_TIMEOUT) else {
-            return Vec::new();
-        };
-        parse_filter_names(&String::from_utf8_lossy(&out.stdout))
-    })
+/// The filter names git would see for `cmd`, listed once per distinct
+/// program, arguments, environment and working directory.
+#[allow(clippy::disallowed_methods)] // `cmd`'s own program, already resolved
+fn filter_names_for(cmd: &Command) -> std::io::Result<Vec<String>> {
+    static CACHE: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+    let mut list = Command::new(cmd.get_program());
+    list.env_clear();
+    for (k, v) in cmd.get_envs() {
+        if let Some(v) = v {
+            list.env(k, v);
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        list.current_dir(dir);
+    }
+    list.args(cmd.get_args())
+        .args([
+            "config",
+            "--includes",
+            "--name-only",
+            "-z",
+            "--get-regexp",
+            r"^filter\.",
+        ])
+        .stdin(Stdio::null());
+    let key = format!("{list:?}");
+    if let Some((_, names)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return Ok(names.clone());
+    }
+    let out = output_bounded(list, GIT_TIMEOUT).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("could not list git content filters: {e}"))
+    })?;
+    // `--get-regexp` exits 1 when nothing matches.
+    let names = match out.status.code() {
+        Some(0) => parse_filter_names(&String::from_utf8_lossy(&out.stdout)),
+        Some(1) if out.stdout.is_empty() => Vec::new(),
+        _ => {
+            return Err(std::io::Error::other(format!(
+                "could not list git content filters: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    };
+    CACHE.lock().unwrap().push((key, names.clone()));
+    Ok(names)
 }
 
 /// `filter.<name>.<key>` NUL-separated keys to the distinct `<name>`s. The
@@ -868,6 +906,11 @@ pub(crate) fn private_data_command(private: &Path, worktree: &Path) -> Option<Co
         .arg(private)
         .arg("--work-tree")
         .arg(worktree);
+    // `read-tree -u` runs smudge filters, a blob check clean filters.
+    if let Err(e) = neutralise_filters(&mut cmd) {
+        crate::ui::warn(&format!("skipping a git query: {e}"));
+        return None;
+    }
     Some(cmd)
 }
 
@@ -959,6 +1002,20 @@ fn insert_diff_flags<'a>(args: &[&'a str]) -> Vec<&'a str> {
 #[must_use]
 #[allow(clippy::disallowed_methods)] // the sanctioned path itself: trusted_git() is what every other site routes through
 pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
+    match build(project_dir, args) {
+        Ok(cmd) => Some(cmd),
+        Err(GitOutputError::Io(e)) => {
+            crate::ui::warn(&format!("skipping a git query: {e}"));
+            None
+        }
+        Err(GitOutputError::Refused) => None,
+    }
+}
+
+/// [`command`], telling a refusal from a failed filter listing, which
+/// [`try_output`] reports as an I/O error like a timed-out git.
+#[allow(clippy::disallowed_methods)] // the sanctioned path itself
+fn build(project_dir: &Path, args: &[&str]) -> Result<Command, GitOutputError> {
     if leading_globals(args)
         .iter()
         .any(|a| is_refused_leading_global(a))
@@ -970,28 +1027,29 @@ pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
             "refusing git invocation with a value-taking global flag: {args:?}. \
              Put config overrides in git::CONFIG_OVERRIDES instead."
         ));
-        return None;
+        return Err(GitOutputError::Refused);
     }
     if reads_worktree_content(args) {
         match content_filter_probe(project_dir) {
             Some(false) => {}
             Some(true) => {
                 warn_refused_once();
-                return None;
+                return Err(GitOutputError::Refused);
             }
             None => {
                 crate::ui::warn(&probe_timeout_message(project_dir));
-                return None;
+                return Err(GitOutputError::Refused);
             }
         }
     }
-    let mut cmd = Command::new(trusted_git()?);
+    let mut cmd = Command::new(trusted_git().ok_or(GitOutputError::Refused)?);
     harden(&mut cmd);
-    for arg in insert_diff_flags(args) {
-        cmd.arg(arg);
-    }
-    cmd.current_dir(project_dir);
-    Some(cmd)
+    let args = insert_diff_flags(args);
+    let (globals, rest) = args.split_at(leading_globals(&args).len());
+    cmd.args(globals).current_dir(project_dir);
+    neutralise_filters(&mut cmd).map_err(GitOutputError::Io)?;
+    cmd.args(rest);
+    Ok(cmd)
 }
 
 /// Upper bound on any parent-side `git` invocation that reads repository files
@@ -1113,7 +1171,7 @@ pub fn try_output(
     project_dir: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, GitOutputError> {
-    let cmd = command(project_dir, args).ok_or(GitOutputError::Refused)?;
+    let cmd = build(project_dir, args)?;
     output_bounded(cmd, GIT_TIMEOUT).map_err(GitOutputError::Io)
 }
 
@@ -1136,7 +1194,10 @@ pub fn output(project_dir: &Path, args: &[&str]) -> Option<std::process::Output>
 ///
 /// Hardened like every other call: `dir` may be inside a hostile repo.
 pub fn project_root(dir: &Path) -> Result<PathBuf, Option<String>> {
-    let cmd = command(dir, &["rev-parse", "--show-toplevel"]).ok_or(None)?;
+    let cmd = build(dir, &["rev-parse", "--show-toplevel"]).map_err(|e| match e {
+        GitOutputError::Io(e) => Some(e.to_string()),
+        GitOutputError::Refused => None,
+    })?;
     let output = output_bounded(cmd, GIT_TIMEOUT).map_err(|e| Some(e.to_string()))?;
     if output.status.success() {
         let path = String::from_utf8(output.stdout).map_err(|_| None)?;
@@ -1250,7 +1311,7 @@ mod tests {
     fn no_global_filters_adds_no_config() {
         #[allow(clippy::disallowed_methods)] // never spawned
         let mut cmd = Command::new("/usr/bin/true");
-        neutralise_filters(&mut cmd, &[]);
+        append_config(&mut cmd, &filter_overrides(&[]));
         assert_eq!(cmd.get_envs().count(), 0);
     }
 
@@ -1261,7 +1322,7 @@ mod tests {
         assert_eq!(names, ["lfs", "a.b c=d"]);
         #[allow(clippy::disallowed_methods)] // never spawned
         let mut cmd = Command::new("/usr/bin/true");
-        neutralise_filters(&mut cmd, &names);
+        append_config(&mut cmd, &filter_overrides(&names));
         let env: std::collections::HashMap<_, _> = cmd
             .get_envs()
             .map(|(k, v)| {
@@ -1275,6 +1336,26 @@ mod tests {
         assert_eq!(env["GIT_CONFIG_KEY_5"], "filter.a.b c=d.clean");
         assert_eq!(env["GIT_CONFIG_VALUE_5"], "");
         assert_eq!(env["GIT_CONFIG_VALUE_7"], "false");
+    }
+
+    #[test]
+    fn append_config_keeps_earlier_entries() {
+        #[allow(clippy::disallowed_methods)] // never spawned
+        let mut cmd = Command::new("/usr/bin/true");
+        append_config(&mut cmd, &filter_overrides(&["lfs".to_owned()]));
+        append_config(&mut cmd, &[("protocol.allow".into(), "never".into())]);
+        let get = |k: &str| {
+            cmd.get_envs()
+                .find(|(n, _)| *n == k)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("5"));
+        assert_eq!(
+            get("GIT_CONFIG_KEY_0").as_deref(),
+            Some("filter.lfs.process")
+        );
+        assert_eq!(get("GIT_CONFIG_KEY_4").as_deref(), Some("protocol.allow"));
     }
 
     /// Parent-side git must go through [`command`], which applies the
@@ -1963,11 +2044,10 @@ mod tests {
         // re-open what CONFIG_OVERRIDES closes.
         for name in GIT_ENV_CLEARED {
             let entry = envs.iter().find(|(k, _)| k == name);
-            // Set by `neutralise_global_filters` when the runner's global
-            // config defines a filter (git-lfs on CI images).
-            if *name == "GIT_CONFIG_COUNT" && !global_filter_names().is_empty() {
-                let want = (global_filter_names().len() * 4).to_string();
-                assert_eq!(entry, Some(&(name.to_string(), Some(want))));
+            // Set by `neutralise_filters` when the runner's config defines a
+            // filter (git-lfs on CI images): then it holds only those.
+            if *name == "GIT_CONFIG_COUNT" && get("GIT_CONFIG_COUNT").is_some() {
+                assert!(get("GIT_CONFIG_KEY_0").unwrap().starts_with("filter."));
                 continue;
             }
             assert!(

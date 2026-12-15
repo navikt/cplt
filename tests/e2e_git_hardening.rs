@@ -1039,15 +1039,30 @@ fn writing_the_remote_head_symref_is_blocked_on_both_ref_backends() {
 /// A filter the user defines globally, `filter.<name>.clean = <program>`,
 /// with the program found on `PATH` in `bin` (it writes the fixture marker),
 /// and a repository routing every file through it. `HOME` is the scratch dir.
-fn global_filter_fixture(name: &str) -> Option<(Fixture, PathBuf)> {
+fn global_filter_fixture(name: &str, layout: &str) -> Option<(Fixture, PathBuf)> {
     let f = fixture()?;
     let home = f.repo.parent().unwrap().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        home.join(".gitconfig"),
-        format!("[filter \"{name}\"]\n\tclean = cplt-filter-probe\n\trequired = true\n"),
-    )
-    .unwrap();
+    std::fs::create_dir_all(home.join(".config/git")).unwrap();
+    let filter = format!("[filter \"{name}\"]\n\tclean = cplt-filter-probe\n\trequired = true\n");
+    let extra = home.join("extra.gitconfig");
+    let gitconfig = match layout {
+        "include" => format!("[include]\n\tpath = {}\n", extra.display()),
+        "includeif" => format!(
+            "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+            std::fs::canonicalize(&f.repo).unwrap().display(),
+            extra.display()
+        ),
+        // git reads both; ~/.gitconfig existing must not hide the XDG file.
+        "xdg" => {
+            std::fs::write(home.join(".config/git/config"), &filter).unwrap();
+            "[user]\n\tname = t\n".to_owned()
+        }
+        // A config git cannot parse: the filter list cannot be read.
+        "broken" => "[filter \"lfs\"\n".to_owned(),
+        _ => filter.clone(),
+    };
+    std::fs::write(&extra, &filter).unwrap();
+    std::fs::write(home.join(".gitconfig"), gitconfig).unwrap();
     let bin = f.repo.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let probe = bin.join("cplt-filter-probe");
@@ -1075,6 +1090,13 @@ fn global_filter_child() {
         return;
     };
     let repo = PathBuf::from(repo);
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("refused") {
+        assert!(
+            cplt::git::command(&repo, &["status", "--porcelain"]).is_none(),
+            "a git query ran although its filters could not be listed"
+        );
+        return;
+    }
     if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("audit") {
         {
             let _ = cplt::audit::run(
@@ -1105,7 +1127,11 @@ fn global_filter_child() {
 }
 
 fn run_global_filter_child(name: &str, mode: &str) -> Option<Fixture> {
-    let (f, bin) = global_filter_fixture(name)?;
+    run_filter_child(name, mode, "plain")
+}
+
+fn run_filter_child(name: &str, mode: &str, layout: &str) -> Option<Fixture> {
+    let (f, bin) = global_filter_fixture(name, layout)?;
     let home = f.repo.parent().unwrap().join("home");
     #[allow(clippy::disallowed_methods)] // this test binary, by absolute path
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1153,4 +1179,40 @@ fn a_global_filter_with_an_odd_name_is_not_run() {
         return;
     };
     assert!(!f.marker.exists(), "global filter with an odd name ran");
+}
+
+/// Filters git sees through `include.path`, the XDG config next to an
+/// existing `~/.gitconfig`, and `includeIf "gitdir:"` for this repository.
+#[test]
+fn a_filter_from_an_included_file_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "include") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "included filter ran");
+}
+
+#[test]
+fn a_filter_from_the_xdg_config_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "xdg") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "XDG filter ran");
+}
+
+#[test]
+fn a_filter_behind_include_if_gitdir_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "includeif") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "includeIf filter ran");
+}
+
+/// When the filter list cannot be read, the query is refused, not run with
+/// filters left on.
+#[test]
+fn an_unreadable_filter_list_refuses_the_query() {
+    let Some(f) = run_filter_child("lfs", "refused", "broken") else {
+        return;
+    };
+    assert!(!f.marker.exists());
 }
