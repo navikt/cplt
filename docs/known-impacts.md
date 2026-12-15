@@ -1236,6 +1236,10 @@ This lifts TCC restrictions for all child processes, while the cplt sandbox keep
    read = ["~/Screenshots"]
    ```
 
+## Post-session report and Git LFS
+
+cplt's own git commands run with every content filter from your git config turned off (global, XDG, included files), so the post-session report counts a changed Git LFS file as a pointer change, not by its real content. The same holds for the git fallback cplt uses to clone a proposed repository when `gh` is missing: LFS files arrive as pointers, so run `git lfs pull` in the clone. The filter's command is found through `PATH`, and `PATH` can hold directories the agent can write.
+
 ## Git workflow (commit & push)
 
 Git commit works for every agent. Whether `git push` works over HTTPS depends on which agent is running, because the credential channel differs per agent.
@@ -1707,7 +1711,7 @@ The audit reports `incomplete` instead of listing changes, and the one-time `cpl
 
 One consequence is worth knowing: on Linux without that setting (or without Bubblewrap), where `.git/config` is writable, an agent can deliberately force the audit to `incomplete` by writing a filter into it. That is inherent to failing closed.
 
-**Fix:** move the filter to your global config if it belongs there (`git config --global filter.lfs.clean …`), or accept the `incomplete` audit for that repository. If you need `cplt trust accept` to work, remove the repo-local filter for the one invocation.
+**Fix:** move the filter to your global config if it belongs there (`git config --global filter.lfs.clean …`), or accept the `incomplete` audit for that repository. A global filter does not run in cplt's own git commands either, so the report then compares the stored content without it: a Git LFS file shows as a pointer change, a git-crypt file as ciphertext. If you need `cplt trust accept` to work, remove the repo-local filter for the one invocation.
 
 ## yarn 1 and unreadable home rc files
 

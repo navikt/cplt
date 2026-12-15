@@ -178,9 +178,9 @@ impl Context {
         let budget = Budget::new(&stop);
         // The launch checkout may be linked and have a different HEAD from the
         // main checkout. Pin its commit before any agent can move either ref.
-        let mut head = git::command(project, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .ok_or("no trusted git binary to snapshot launch HEAD")?;
-        harden_data_query(&ctx, &mut head);
+        let head = git::command_with(project, &["rev-parse", "--verify", "HEAD^{commit}"], |c| {
+            harden_data_query(&ctx, c);
+        })?;
         let out = run_bounded(head, &budget)?;
         let sha =
             commit_id(&out).map_err(|_| "cannot snapshot launch HEAD: it must name a commit")?;
@@ -959,7 +959,7 @@ fn remove_with_budget(
         refuse_filters(ctx, budget)?;
         let git_dir = format!("--git-dir={}", admin.display());
         let work_tree = format!("--work-tree={}", target.display());
-        let mut cmd = git::command(
+        let cmd = git::command_with(
             &ctx.common,
             &[
                 &git_dir,
@@ -969,9 +969,8 @@ fn remove_with_budget(
                 "-z",
                 "--ignore-submodules=none",
             ],
-        )
-        .ok_or("no trusted git binary")?;
-        harden_data_query(ctx, &mut cmd);
+            |cmd| harden_data_query(ctx, cmd),
+        )?;
         let out = run_bounded(sandbox_git(ctx, cmd, None)?, budget)?;
         if !out.status.success() {
             return Err("cannot check the worktree for local changes".into());
@@ -1260,27 +1259,30 @@ fn refuse_filters(ctx: &Context, budget: &Budget<'_>) -> Result<(), String> {
         &[
             "config",
             "--includes",
+            "--show-scope",
             "--name-only",
             "--get-regexp",
             r"^filter\.",
         ],
     )?;
     let out = run_bounded(cmd, budget)?;
+    // `command` scope is cplt's own neutralising overrides
+    // (`git::neutralise_filters`), not a filter the user configured.
+    let keys: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(scope, _)| *scope != "command")
+        .map(|(_, key)| key)
+        .collect();
     match out.status.code() {
-        Some(1) => Ok(()),
-        Some(0) => {
-            let keys: Vec<&str> = std::str::from_utf8(&out.stdout)
-                .unwrap_or("")
-                .lines()
-                .filter_map(|l| l.split_whitespace().next())
-                .collect();
-            Err(format!(
-                "refusing: a git content filter is configured ({}). Private checkout cannot \
+        Some(0 | 1) if keys.is_empty() => Ok(()),
+        Some(0) => Err(format!(
+            "refusing: a git content filter is configured ({}). Private checkout cannot \
                  reproduce its transformations. Remove those filter.* entries from the repository or your global git \
                  config, or use `git worktree add` inside the sandbox instead.",
-                truncate(&keys.join(", "), 200)
-            ))
-        }
+            truncate(&keys.join(", "), 200)
+        )),
         _ => Err("cannot check the repository for content filters".into()),
     }
 }
@@ -1324,9 +1326,7 @@ fn pinned_common_command(ctx: &Context, args: &[&str]) -> Result<Command, String
     let dir = format!("--git-dir={}", ctx.common.display());
     let mut all = vec![dir.as_str()];
     all.extend_from_slice(args);
-    let mut cmd = git::command(&ctx.common, &all).ok_or("no trusted git binary")?;
-    harden_data_query(ctx, &mut cmd);
-    Ok(cmd)
+    git::command_with(&ctx.common, &all, |cmd| harden_data_query(ctx, cmd))
 }
 
 fn harden_data_query(ctx: &Context, cmd: &mut Command) {
@@ -1343,10 +1343,9 @@ fn harden_data_query(ctx: &Context, cmd: &mut Command) {
     cmd.env("GIT_COMMON_DIR", &ctx.common)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", crate::git::NO_PROTOCOL)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "protocol.allow")
-        .env("GIT_CONFIG_VALUE_0", "never");
+        .env("GIT_ALLOW_PROTOCOL", crate::git::NO_PROTOCOL);
+    // Appended: `git::command` already put the filter overrides there.
+    crate::git::append_config(cmd, &[("protocol.allow".into(), "never".into())]);
 }
 
 type ProtectedTree = BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)>;
@@ -1632,13 +1631,13 @@ fn verify_protected_checkout(
     let entries: Vec<_> = ctx.protected.iter().collect();
     for batch in entries.chunks(128) {
         budget.check()?;
-        let mut cmd =
-            git::private_data_command(private, worktree).ok_or("no trusted git binary")?;
-        cmd.current_dir(worktree)
-            .args(["hash-object", "--no-filters", "--"]);
-        for (path, _) in batch {
-            cmd.arg(std::ffi::OsStr::from_bytes(path));
-        }
+        let cmd = git::private_data_command(private, worktree, |cmd| {
+            cmd.current_dir(worktree)
+                .args(["hash-object", "--no-filters", "--"]);
+            for (path, _) in batch {
+                cmd.arg(std::ffi::OsStr::from_bytes(path));
+            }
+        })?;
         let out = run_bounded(sandbox_git(ctx, cmd, private.parent())?, budget)?;
         if !out.status.success() {
             return Err("cannot verify protected checkout content".into());
@@ -1793,9 +1792,10 @@ fn checkout(
         .map_err(|e| format!("cannot write private config: {e}"))?;
     std::fs::write(private.join("HEAD"), format!("{sha}\n"))
         .map_err(|e| format!("cannot write private HEAD: {e}"))?;
-    let mut cmd = git::private_checkout_command(private, worktree, sha)
-        .ok_or("no trusted git binary to create the worktree")?;
-    cmd.current_dir(worktree);
+    let cmd = git::private_data_command(private, worktree, |cmd| {
+        cmd.current_dir(worktree)
+            .args(["read-tree", "--reset", "-u", sha]);
+    })?;
     let out = run_bounded(sandbox_git(ctx, cmd, private.parent())?, budget)?;
     if out.status.success() {
         Ok(())
@@ -2459,6 +2459,40 @@ fn request(body: serde_json::Value, name: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A data query must keep the filter overrides `git::command` set.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // never spawned
+    fn a_data_query_keeps_the_filter_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = || Arc::new(File::open(dir.path()).unwrap());
+        let ctx = Context {
+            base: dir.path().into(),
+            common_fd: fd(),
+            objects_fd: fd(),
+            common: dir.path().into(),
+            objects: dir.path().into(),
+            home: None,
+            xdg_config_home: None,
+            read_policy: Arc::new(OnceLock::new()),
+            #[cfg(target_os = "linux")]
+            landlock: Arc::new(OnceLock::new()),
+            protected: BTreeMap::new(),
+            root: dir.path().into(),
+        };
+        let mut cmd = Command::new("/usr/bin/true");
+        crate::git::append_config(&mut cmd, &[("filter.lfs.clean".into(), String::new())]);
+        harden_data_query(&ctx, &mut cmd);
+        let get = |k: &str| {
+            cmd.get_envs()
+                .find(|(n, _)| *n == k)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("2"));
+        assert_eq!(get("GIT_CONFIG_KEY_0").as_deref(), Some("filter.lfs.clean"));
+        assert_eq!(get("GIT_CONFIG_KEY_1").as_deref(), Some("protocol.allow"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

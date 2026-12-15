@@ -7340,6 +7340,8 @@ fn run_git_any_status(
     // Not the `CONFIG_OVERRIDES`: these queries read config the gate judges
     // by (`submodule.recurse` among them), and run nothing those keys name.
     // `refuse_transport` adds only `help.autocorrect` and `alias.remote-/`.
+    // No `git::neutralise_filters`: `config`, `remote`, `rev-parse` and
+    // `symbolic-ref` read no working-tree content, so run no filter.
     if !IN_GATE.load(std::sync::atomic::Ordering::Relaxed) {
         crate::git::refuse_transport(&mut cmd);
     }

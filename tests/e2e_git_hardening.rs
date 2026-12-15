@@ -1035,3 +1035,212 @@ fn writing_the_remote_head_symref_is_blocked_on_both_ref_backends() {
         );
     }
 }
+
+/// A filter the user defines globally, `filter.<name>.clean = <program>`,
+/// with the program found on `PATH` in `bin` (it writes the fixture marker),
+/// and a repository routing every file through it. `HOME` is the scratch dir.
+fn global_filter_fixture(name: &str, layout: &str) -> Option<(Fixture, PathBuf)> {
+    let f = fixture()?;
+    let home = f.repo.parent().unwrap().join("home");
+    std::fs::create_dir_all(home.join(".config/git")).unwrap();
+    let filter = format!("[filter \"{name}\"]\n\tclean = cplt-filter-probe\n\trequired = true\n");
+    let extra = home.join("extra.gitconfig");
+    let gitconfig = match layout {
+        "include" => format!("[include]\n\tpath = {}\n", extra.display()),
+        "includeif" => format!(
+            "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+            std::fs::canonicalize(&f.repo).unwrap().display(),
+            extra.display()
+        ),
+        // git reads both; ~/.gitconfig existing must not hide the XDG file.
+        "xdg" => {
+            std::fs::write(home.join(".config/git/config"), &filter).unwrap();
+            "[user]\n\tname = t\n".to_owned()
+        }
+        "onbranch" => format!(
+            "[includeIf \"onbranch:evil\"]\n\tpath = {}\n",
+            extra.display()
+        ),
+        // A config git cannot parse: the filter list cannot be read.
+        "broken" => "[filter \"lfs\"\n".to_owned(),
+        _ => filter.clone(),
+    };
+    std::fs::write(&extra, &filter).unwrap();
+    std::fs::write(home.join(".gitconfig"), gitconfig).unwrap();
+    let bin = f.repo.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let probe = bin.join("cplt-filter-probe");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\n: > '{}'\nexec cat\n", f.marker.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(f.repo.join(".gitattributes"), format!("* filter={name}\n")).unwrap();
+    assert!(git(&f.repo, &["add", "-A"]));
+    assert!(git(&f.repo, &["commit", "-qm", "attrs"]));
+    Some((f, bin))
+}
+
+/// Child half of the global-filter tests: runs in a fresh process, so the
+/// once-per-process read of the global config sees this test's `HOME`.
+#[test]
+#[ignore = "run by the global filter tests"]
+fn global_filter_child() {
+    let Some(repo) = std::env::var_os("CPLT_TEST_REPO") else {
+        return;
+    };
+    let repo = PathBuf::from(repo);
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("refused") {
+        assert!(
+            cplt::git::command(&repo, &["status", "--porcelain"]).is_none(),
+            "a git query ran although its filters could not be listed"
+        );
+        return;
+    }
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("onbranch") {
+        // First query on `main`, where the filter is not defined; then the
+        // agent moves HEAD to the branch that switches it on.
+        let status = || {
+            let cmd = cplt::git::command(&repo, &["status", "--porcelain"]).unwrap();
+            cplt::git::output_bounded(cmd, cplt::git::GIT_TIMEOUT).unwrap();
+        };
+        std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+        status();
+        assert!(git(&repo, &["symbolic-ref", "HEAD", "refs/heads/evil"]));
+        std::fs::write(repo.join("data.txt"), "before\nafter\nmore\n").unwrap();
+        status();
+        return;
+    }
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("audit") {
+        {
+            let _ = cplt::audit::run(
+                &repo,
+                &[],
+                &[],
+                &[],
+                cplt::audit::AuditMode::Enabled,
+                "",
+                || {
+                    std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+                    0
+                },
+                || None,
+            );
+        }
+    } else {
+        {
+            std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+            let cmd = cplt::git::command(&repo, &["status", "--porcelain"]).unwrap();
+            let out = cplt::git::output_bounded(cmd, cplt::git::GIT_TIMEOUT).unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("data.txt"),
+                "status lost the change: {out:?}"
+            );
+        }
+    }
+}
+
+fn run_global_filter_child(name: &str, mode: &str) -> Option<Fixture> {
+    run_filter_child(name, mode, "plain")
+}
+
+fn run_filter_child(name: &str, mode: &str, layout: &str) -> Option<Fixture> {
+    let (f, bin) = global_filter_fixture(name, layout)?;
+    let home = f.repo.parent().unwrap().join("home");
+    #[allow(clippy::disallowed_methods)] // this test binary, by absolute path
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "global_filter_child"])
+        .env("CPLT_TEST_REPO", &f.repo)
+        .env("CPLT_TEST_MODE", mode)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CEILING_DIRECTORIES", f.repo.parent().unwrap())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the child failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(f)
+}
+
+/// A user-global filter command resolves through `PATH`, which may hold a
+/// directory the agent can write. The audit's `git diff` must not run it.
+#[test]
+fn a_global_filter_is_not_run_by_the_audit() {
+    let Some(f) = run_global_filter_child("lfs", "audit") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter ran in the audit");
+}
+
+#[test]
+fn a_global_filter_is_not_run_by_git_status() {
+    let Some(f) = run_global_filter_child("lfs", "status") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter ran in git status");
+}
+
+/// A filter name with a dot and an `=` must still be neutralised: `-c`
+/// would split it at the `=`.
+#[test]
+fn a_global_filter_with_an_odd_name_is_not_run() {
+    let Some(f) = run_global_filter_child("a.b=c", "status") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter with an odd name ran");
+}
+
+/// Filters git sees through `include.path`, the XDG config next to an
+/// existing `~/.gitconfig`, and `includeIf "gitdir:"` for this repository.
+#[test]
+fn a_filter_from_an_included_file_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "include") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "included filter ran");
+}
+
+#[test]
+fn a_filter_from_the_xdg_config_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "xdg") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "XDG filter ran");
+}
+
+#[test]
+fn a_filter_behind_include_if_gitdir_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "includeif") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "includeIf filter ran");
+}
+
+/// When the filter list cannot be read, the query is refused, not run with
+/// filters left on.
+#[test]
+fn an_unreadable_filter_list_refuses_the_query() {
+    let Some(f) = run_filter_child("lfs", "refused", "broken") else {
+        return;
+    };
+    assert!(!f.marker.exists());
+}
+
+/// `includeIf "onbranch:"` turns a filter on when the agent moves `HEAD`: a
+/// listing taken before the switch must not be reused after it.
+#[test]
+fn a_filter_switched_on_by_a_branch_change_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "onbranch", "onbranch") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "onbranch filter ran after HEAD moved");
+}

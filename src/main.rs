@@ -15526,7 +15526,11 @@ fn clone_process(bin: &Path, args: &[String], cwd: &Path) -> Option<std::process
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut c = cplt::git::command(cwd, &args)?;
         // The hardened command allows no transport; the clone URL is always
-        // `https://github.com/<identity>`, built by `clone_command`.
+        // `https://github.com/<identity>`, built by `clone_command`. Its
+        // filter listing ran in `cwd`, the parent directory, before the clone
+        // exists, so only user-level filters are neutralised; the clone's
+        // checkout cannot add repository config first, and `PATH` is pinned
+        // to the trusted dirs below.
         c.env("GIT_ALLOW_PROTOCOL", "https");
         c
     };
