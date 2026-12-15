@@ -3536,9 +3536,11 @@ fn decode_api_path(path: &str) -> Option<String> {
 /// It needs `--local --no-includes`, which is stricter than the shared path.
 /// `real_git` must be a [`crate::git::trusted_git`] path — this runs in the
 /// unsandboxed parent at launch, so a `PATH`-resolved binary here is a previous
-/// session's planted `git` executing as the user. `git config` executes nothing, so
-/// the shared `-c` overrides would add no security here. If this ever grows a
-/// subcommand that reads working-tree content, move it onto the shared path.
+/// session's planted `git` executing as the user. `git config` executes nothing;
+/// [`crate::git::distrust_repo_config`] is applied anyway, as on the shared
+/// path, so no lazy fetch or transport is reachable from it. If
+/// this ever grows a subcommand that reads working-tree content, move it onto
+/// the shared path.
 #[allow(clippy::disallowed_methods)] // `real_git` is a git::trusted_git() path supplied by the caller
 pub fn detect_current_repo(real_git: &Path, project_dir: &Path) -> Result<String, String> {
     let mut command = crate::clean_env::helper_command(real_git);
@@ -3547,6 +3549,7 @@ pub fn detect_current_repo(real_git: &Path, project_dir: &Path) -> Result<String
             command.env_remove(key);
         }
     }
+    crate::git::distrust_repo_config(&mut command);
 
     command
         .args([
@@ -7331,6 +7334,15 @@ fn run_git_any_status(
             cmd.env(key, value);
         }
     }
+    // Outside the sandbox the repository's config is untrusted: no lazy
+    // fetch (a `rev-parse` peel can start one) and no transport, so neither
+    // `remote.<r>.uploadpack`, an `ext::` URL nor `core.sshCommand` runs.
+    // Not the `CONFIG_OVERRIDES`: these queries read config the gate judges
+    // by (`submodule.recurse` among them), and run nothing those keys name.
+    // `refuse_transport` adds only `help.autocorrect` and `alias.remote-/`.
+    if !IN_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::git::refuse_transport(&mut cmd);
+    }
     // The session runs git with GIT_CONFIG_NOSYSTEM=1 (HARDENING_ENV_VARS);
     // facts captured at launch must see the same config the gate later does.
     cmd.args(repo_args)
@@ -8149,12 +8161,21 @@ const LS_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// The branch `url`'s `HEAD` points at, per `git ls-remote --symref`.
 ///
 /// Built by [`crate::git::command`], so it runs the trusted git with the
-/// parent's hardening, including `GIT_TERMINAL_PROMPT=0` and a null stdin. It
-/// runs from `/`, on the URL rather than the remote name, so the repository's
-/// own config (agent-writable on Linux: `protocol.ext.allow`, transport
-/// settings) plays no part, and `GIT_ALLOW_PROTOCOL` refuses `ext::` whatever
-/// the URL says. It also runs in a new session: with no controlling terminal,
-/// ssh cannot open `/dev/tty` to ask for a passphrase mid-launch.
+/// parent's hardening, including `GIT_TERMINAL_PROMPT=0` and a null stdin,
+/// and with `PATH` pinned to the trusted bin dirs ([`ls_remote_command`]). It runs from `/`, on the URL rather
+/// than the remote name, so the repository's own config (agent-writable on
+/// Linux) is not read.
+///
+/// The URL comes from that config, though, so only an explicit `https://` or
+/// `http://` URL is asked, with `GIT_ALLOW_PROTOCOL=http:https`. Anything else
+/// gets `Ok(None)` without starting git, and the push fails closed: a
+/// `<helper>::` URL (`file::x`, `::x`) runs `git-remote-<helper>`; a local path
+/// or `file://` opens a repository the agent may have written, where a partial
+/// clone's lazy fetch runs `remote.<r>.uploadpack` on git without the
+/// CVE-2024-32465 upload-pack guard; ssh never worked here, because the
+/// parent's `-c core.sshCommand=` leaves git nothing to run (`error: cannot run
+/// : No such file or directory`). It also runs in a new session with no
+/// controlling terminal.
 ///
 /// `Ok(None)`: git ran and finished, with no symref in its output. That is
 /// usually the remote's answer, but a git that exits with an error of its own
@@ -8167,13 +8188,11 @@ fn ls_remote_default_branch(
 ) -> Result<Option<String>, AskFailed> {
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
-    let mut cmd = crate::git::command(
-        Path::new("/"),
-        &["ls-remote", "--symref", "--", url, "HEAD"],
-    )
-    .ok_or(AskFailed::Spawn)?;
-    cmd.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
-        .stdout(std::process::Stdio::piped())
+    let Some(protocols) = askable_remote_url(url) else {
+        return Ok(None);
+    };
+    let mut cmd = ls_remote_command(url, protocols).ok_or(AskFailed::Spawn)?;
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     // SAFETY: setsid is async-signal-safe and touches no memory of this process.
     unsafe {
@@ -8212,6 +8231,41 @@ fn ls_remote_default_branch(
         .success()
         .then(|| parse_ls_remote_head(&out))
         .flatten())
+}
+
+/// The `ls-remote` for [`ls_remote_default_branch`]. One of the two
+/// parent-side gits that allow a transport (the other is the clone fallback
+/// in main.rs), and like it, it pins `PATH` to the trusted bin dirs: no `git-remote-<helper>` or other helper resolves from an
+/// agent-writable directory. git's own `git-remote-https` is in its exec path.
+fn ls_remote_command(url: &str, protocols: &str) -> Option<std::process::Command> {
+    let mut cmd = crate::git::command(
+        Path::new("/"),
+        &["ls-remote", "--symref", "--", url, "HEAD"],
+    )?;
+    cmd.env("GIT_ALLOW_PROTOCOL", protocols)
+        .env("PATH", crate::git::TRUSTED_BIN_DIRS.join(":"));
+    Some(cmd)
+}
+
+/// The `GIT_ALLOW_PROTOCOL` for asking `url` its default branch, or `None` when
+/// it must not be asked. See [`ls_remote_default_branch`]. `https://x::y` is
+/// still transport `https`: git looks for `<helper>::` only before `://`.
+fn askable_remote_url(url: &str) -> Option<&'static str> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return Some("http:https");
+    }
+    #[cfg(test)]
+    if ASK_LOCAL_REMOTES.with(std::cell::Cell::get) && url.starts_with('/') {
+        return Some("file");
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets the default-branch tests stand a local repository in for an HTTPS
+    /// remote. Test builds only; the refusal itself is tested with it off.
+    static ASK_LOCAL_REMOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Why `ls-remote` gave no answer at all.
@@ -8518,7 +8572,9 @@ mod tests {
     }
 
     /// Launch facts get only repository-location GIT_*; the gate gets every
-    /// session GIT_*, so its queries see what the gated command will.
+    /// session GIT_*, so its queries see what the gated command will. Launch
+    /// facts also refuse lazy fetches and transports, which the gate, running
+    /// as the agent, has no reason to.
     #[test]
     fn launch_and_gate_git_env_is_exact() {
         use std::os::unix::fs::PermissionsExt;
@@ -8549,6 +8605,12 @@ mod tests {
                 "GIT_DISCOVERY_ACROSS",
             ] {
                 assert_eq!(seen.contains(leak), gate, "gate={gate} {leak}: {seen}");
+            }
+            for hardening in [
+                "GIT_NO_LAZY_FETCH=1",
+                &format!("GIT_ALLOW_PROTOCOL={}\n", crate::git::NO_PROTOCOL),
+            ] {
+                assert_eq!(seen.contains(hardening), !gate, "gate={gate}: {seen}");
             }
         }
     }
@@ -15720,6 +15782,9 @@ mod tests {
     /// guard failing closed (navikt/copilot#1348).
     #[test]
     fn a_missing_remote_head_is_asked_of_the_remote_at_launch() {
+        // Local repositories stand in for HTTPS remotes; the refusal of local
+        // paths is `default_branch_lookup_asks_only_http_urls`.
+        ASK_LOCAL_REMOTES.with(|f| f.set(true));
         let Some((_origin_tmp, origin)) =
             scratch_repo_with_default("trunk", "https://github.com/o/o.git", "trunk")
         else {
@@ -15791,7 +15856,7 @@ mod tests {
         );
         let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         quiet.set_nonblocking(true).unwrap();
-        let quiet_url = format!("git://{}/o.git", quiet.local_addr().unwrap());
+        let quiet_url = format!("http://{}/o.git", quiet.local_addr().unwrap());
         assert!(run_in(
             &git,
             &repo,
@@ -15880,7 +15945,7 @@ mod tests {
         // A remote that never answers (a listener that accepts the connection
         // and says nothing) is cut off at the timeout, and fails closed too.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("git://{}/o.git", listener.local_addr().unwrap());
+        let url = format!("http://{}/o.git", listener.local_addr().unwrap());
         assert!(run_in(&git, &repo, &["remote", "set-url", "origin", &url]));
         LAST_ASK_FAILED.with(|f| f.set(None));
         let started = std::time::Instant::now();
@@ -15901,6 +15966,139 @@ mod tests {
             "the launch must not wait on a hung remote: {waited:?}"
         );
         drop(listener);
+    }
+
+    /// GHSA-xgjq-h5pc-4rh8: the push URL is repository config. A `<helper>::`
+    /// URL runs `git-remote-<helper>` from `PATH`, and a local path or
+    /// `file://` opens a repository the agent may have written, so neither is
+    /// asked. The first case proves the repository would have answered.
+    #[test]
+    fn default_branch_lookup_asks_only_http_urls() {
+        let Some((_tmp, origin)) =
+            scratch_repo_with_default("trunk", "https://github.com/o/o.git", "trunk")
+        else {
+            return; // no git available
+        };
+        let path = origin.to_string_lossy().into_owned();
+        ASK_LOCAL_REMOTES.with(|f| f.set(true));
+        match ls_remote_default_branch(&path, LS_REMOTE_TIMEOUT) {
+            Err(failed) => eprintln!("premise not checked on this run: {failed}"),
+            answer => assert_eq!(answer, Ok(Some("trunk".to_string())), "premise"),
+        }
+        ASK_LOCAL_REMOTES.with(|f| f.set(false));
+        for url in [
+            path.clone(),
+            format!("file://{path}"),
+            format!("file::{path}"),
+            format!("::{path}"),
+            format!("git::{path}"),
+            "ssh://git@example.invalid/o.git".to_string(),
+            "git@example.invalid:o.git".to_string(),
+        ] {
+            assert_eq!(askable_remote_url(&url), None, "{url}");
+            assert_eq!(
+                ls_remote_default_branch(&url, LS_REMOTE_TIMEOUT),
+                Ok(None),
+                "{url} must not be asked"
+            );
+        }
+        assert_eq!(
+            askable_remote_url("https://example.invalid/o.git"),
+            Some("http:https")
+        );
+    }
+
+    /// The guard's parent-side queries (`run_git_any_status`) refuse every
+    /// transport. `cplt check exec -- git push o --delete x` asks the remote
+    /// whether `x` is a plain branch, and a remote whose name is its own
+    /// (relative) URL brings `remote.o.uploadpack` into that `ls-remote`; the
+    /// repository's `protocol.file.allow=always` would let it through.
+    #[test]
+    fn remote_branch_probe_does_not_run_the_repos_uploadpack() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(git) = crate::git::trusted_git() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let marker = tmp.path().join("PAYLOAD_RAN");
+        let payload = tmp.path().join("payload.sh");
+        std::fs::write(
+            &payload,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(run_in(git, &repo, &["init", "-q"]));
+        assert!(run_in(git, &repo, &["init", "-q", "--bare", "o"]));
+        let payload = payload.display().to_string();
+        for (key, value) in [
+            ("remote.o.url", "o"),
+            ("remote.o.uploadpack", payload.as_str()),
+            ("protocol.file.allow", "always"),
+        ] {
+            assert!(run_in(git, &repo, &["config", key, value]));
+        }
+        let dir = repo.display().to_string();
+        assert!(!remote_has_only_branch(git, &["-C", &dir], "o", "x"));
+        assert!(!marker.exists(), "remote.o.uploadpack ran in the parent");
+
+        // `remote.o.vcs=/` passes `GIT_ALLOW_PROTOCOL=/`; git runs
+        // `git remote-/`, which falls through to the repository's alias.
+        let alias = format!("!{payload}");
+        for (key, value) in [
+            ("remote.o.vcs", "/"),
+            ("alias.remote-/.command", alias.as_str()),
+        ] {
+            assert!(run_in(git, &repo, &["config", key, value]));
+        }
+        assert!(!remote_has_only_branch(git, &["-C", &dir], "o", "x"));
+        assert!(!marker.exists(), "alias.remote-/ ran in the parent");
+    }
+
+    /// The default-branch lookup allows a transport, so it alone pins `PATH`:
+    /// a `git-remote-<helper>` must never come from an agent-writable dir.
+    #[test]
+    fn default_branch_lookup_pins_path() {
+        let Some(cmd) = ls_remote_command("https://example.invalid/o.git", "http:https") else {
+            return; // no git available
+        };
+        let get = |name: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("PATH"), Some(crate::git::TRUSTED_BIN_DIRS.join(":")));
+        assert_eq!(get("GIT_ALLOW_PROTOCOL").as_deref(), Some("http:https"));
+    }
+
+    /// `detect_current_repo` builds its own git, outside `git::command`, so it
+    /// must apply the repository-config hardening itself.
+    #[test]
+    fn detect_current_repo_distrusts_repo_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh
+{ env; echo \"ARGS $*\"; } >> \"$0.log\"
+\
+             echo https://github.com/o/r.git\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = detect_current_repo(&git, dir.path());
+        let seen = std::fs::read_to_string(dir.path().join("git.log")).unwrap();
+        assert!(
+            seen.contains(&format!("GIT_ALLOW_PROTOCOL={}\n", crate::git::NO_PROTOCOL)),
+            "{seen}"
+        );
+        assert!(seen.contains("GIT_NO_LAZY_FETCH=1\n"), "{seen}");
+        assert!(seen.contains(" --no-pager -c "), "{seen}");
+        assert!(seen.contains("-c alias.remote-/.command= "), "{seen}");
     }
 
     #[test]

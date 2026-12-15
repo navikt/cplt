@@ -15524,7 +15524,11 @@ fn clone_process(bin: &Path, args: &[String], cwd: &Path) -> Option<std::process
         c
     } else {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        cplt::git::command(cwd, &args)?
+        let mut c = cplt::git::command(cwd, &args)?;
+        // The hardened command allows no transport; the clone URL is always
+        // `https://github.com/<identity>`, built by `clone_command`.
+        c.env("GIT_ALLOW_PROTOCOL", "https");
+        c
     };
     cmd.env("PATH", cplt::git::TRUSTED_BIN_DIRS.join(":"));
     Some(cmd)
@@ -17936,6 +17940,23 @@ mod tests {
             assert!(
                 envs.contains(&(std::ffi::OsStr::new(name), None)),
                 "{name} must be cleared: {envs:?}"
+            );
+        }
+
+        // The git fallback: the hardened command allows no transport, so the
+        // clone names `https`, and only `https`.
+        if let Some(git) = cplt::git::trusted_git() {
+            let fallback = super::clone_process(git, &args, dir.path()).expect("command");
+            let allowed: Vec<_> = fallback
+                .get_envs()
+                .filter(|(k, _)| *k == "GIT_ALLOW_PROTOCOL")
+                .collect();
+            assert_eq!(
+                allowed,
+                [(
+                    std::ffi::OsStr::new("GIT_ALLOW_PROTOCOL"),
+                    Some(std::ffi::OsStr::new("https"))
+                )]
             );
         }
 

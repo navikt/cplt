@@ -47,12 +47,28 @@
 //! | `diff.<d>.textconv` | `diff --quiet` (via `.gitattributes`) | `--no-textconv` |
 //! | `filter.<f>.clean` | `status`, `diff` (via `.gitattributes`) | refuse — see below |
 //! | `filter.<f>.process` | `status`, `diff` (via `.gitattributes`) | refuse — see below |
+//! | `remote.<r>.uploadpack`, `ext::` URLs | any object read, via a partial clone's lazy fetch | `GIT_NO_LAZY_FETCH`, no transport — see below |
+//!
+//! # Lazy fetches
+//!
+//! In a partial clone (`extensions.partialClone` plus `remote.<r>.promisor`),
+//! any command that reads a missing object (`cat-file`, `rev-parse
+//! <rev>^{commit}`, `diff`) fetches it from the promisor remote first. The
+//! remote's URL and `uploadpack` are repository config, so the fetch runs a
+//! program of the repository's choosing: `remote.<r>.uploadpack` for a local
+//! path, the URL itself for `ext::`. Neither has a fixed key `-c` could name.
+//! [`distrust_repo_config`] turns lazy fetching off (`GIT_NO_LAZY_FETCH`, git
+//! 2.44 and later) and, for older git, refuses every transport
+//! (`GIT_ALLOW_PROTOCOL` set to [`NO_PROTOCOL`]; the repository's own
+//! `protocol.<name>.allow` cannot override it, unlike `protocol.allow`), so
+//! the fetch dies before it starts a program. The object then reads as missing.
 //!
 //! Not reachable by any subcommand cplt runs, but overridden anyway because the
 //! cost is nil and the next subcommand someone adds must not reopen the hole:
 //! `core.hooksPath`, `core.pager`, `core.editor`, `sequence.editor`,
-//! `core.sshCommand`, `core.gitProxy`, `core.alternateRefsCommand`,
-//! `credential.helper`, `uploadpack.packObjectsHook`, `gpg.program`.
+//! `core.sshCommand`, `core.gitProxy`, `core.askPass`,
+//! `core.alternateRefsCommand`, `credential.helper`,
+//! `uploadpack.packObjectsHook`, `gpg.program`.
 //!
 //! Confirmed *not* a vector: `alias.*` (git refuses to let an alias shadow a
 //! builtin, and every subcommand cplt runs is a builtin), `filter.<f>.smudge`
@@ -461,9 +477,24 @@ pub const CONFIG_OVERRIDES: &[(&str, &str, &str)] = &[
         "Alternates enumeration only. Cost: none.",
     ),
     (
+        "core.askPass",
+        "",
+        "Empty skips SSH_ASKPASS too, so a credential prompt falls through to \
+         GIT_TERMINAL_PROMPT=0 and fails. The parent authenticates nothing. \
+         Cost: none.",
+    ),
+    (
         "credential.helper",
         "",
         "Empty resets the helper list. The parent authenticates nothing. \
+         Cost: none.",
+    ),
+    (
+        "protocol.allow",
+        "never",
+        "Default only: the repository's own protocol.<name>.allow beats it, \
+         so GIT_ALLOW_PROTOCOL (NO_PROTOCOL) is the guard, not this. Kept so \
+         a caller that drops the env var still starts from no transport. \
          Cost: none.",
     ),
     (
@@ -618,7 +649,9 @@ thread_local! {
 /// `core.hooksPath` and `detect` reads `commit.gpgsign`, both to decide what the
 /// sandbox must allow. Blanking global config would silently break sandbox path
 /// detection for every hooks user, and buys nothing: the threat is the
-/// *repository's* config, not the user's.
+/// *repository's* config, not the user's. The sandbox grants `~/.gitconfig`
+/// and `~/.config/git/config` read-only (`sandbox_policy::HOME_CONFIG_FILES`),
+/// and `-c` beats global config as well.
 fn harden(cmd: &mut Command) {
     #[cfg(test)]
     HARDENED_COMMANDS.with(|n| n.set(n.get() + 1));
@@ -626,6 +659,22 @@ fn harden(cmd: &mut Command) {
     // Only the helper allowlist: no inherited GIT_* (same reasoning as
     // `gh_proxy::detect_current_repo`) and no token from the user's shell.
     crate::clean_env::helper_env(cmd);
+    distrust_repo_config(cmd);
+}
+
+/// Treat the repository's own git config as untrusted input for `cmd`.
+///
+/// For a parent-side git that runs in, or on, a repository the agent can
+/// write. It sets the environment below and prepends `--no-pager` and the
+/// [`CONFIG_OVERRIDES`], so it must be applied before the subcommand is added.
+/// It does not clear the inherited environment; [`command`] does that first,
+/// and a caller that keeps some `GIT_*` on purpose must vet them itself.
+///
+/// A call that needs the network sets `GIT_ALLOW_PROTOCOL` to the protocols
+/// it uses after this, and never lets the repository's config name the
+/// remote: see `gh_proxy::ls_remote_default_branch`, which runs from `/` on a
+/// URL.
+pub fn distrust_repo_config(cmd: &mut Command) {
     cmd
         // Skip /etc/gitconfig. Matches the sandboxed child's hardening
         // (`sandbox_policy::HARDENING_ENV_VARS`). Cost: a site-wide
@@ -640,10 +689,72 @@ fn harden(cmd: &mut Command) {
         // every site: read-only queries never take the index lock.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null());
+    refuse_transport(cmd);
+    // Every caller pipes stdout, so no pager would start; this makes it
+    // independent of that, `pager.<cmd>` included.
+    cmd.arg("--no-pager");
     for (key, value, _) in CONFIG_OVERRIDES {
         cmd.arg("-c").arg(format!("{key}={value}"));
     }
 }
+
+/// No lazy fetch and no transport for `cmd`: the part of
+/// [`distrust_repo_config`] that changes no config value the git gate reads.
+/// It adds `-c` arguments, so apply it before the subcommand.
+///
+/// For a parent-side query that must read the repository's config exactly as
+/// the sandboxed git will see it, such as the git guard's launch facts, and so
+/// cannot take the [`CONFIG_OVERRIDES`]. Such a query must not run anything
+/// that could reach the program-naming keys those override.
+pub fn refuse_transport(cmd: &mut Command) {
+    cmd
+        // A partial clone fetches a missing object from its promisor remote,
+        // running whatever `remote.<r>.uploadpack` or an `ext::` URL names.
+        // See "Lazy fetches" above. Git 2.44 and later.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // No transport: the lazy-fetch guard for git before 2.44, and for
+        // any other fetch the repository's config could start. Wins over
+        // `protocol.<name>.allow` in that config. See [`NO_PROTOCOL`].
+        .env("GIT_ALLOW_PROTOCOL", NO_PROTOCOL)
+        .env("GIT_PROTOCOL_FROM_USER", "0");
+    // `remote.<r>.vcs=/` names the one helper the allowlist passes, and git
+    // runs it as `git remote-/`. No `git-remote-/` file can exist, but git
+    // then tries an alias: `[alias "remote-/"] command = !cmd` directly, or
+    // `help.autocorrect` turning the unknown `remote-/` into a near alias such
+    // as `alias.remote-a`. Both run `cmd` in the parent. Command-scope `-c`
+    // beats repository config and reaches the `git remote-/` child through
+    // `GIT_CONFIG_PARAMETERS`. The empty `alias.remote-/.command` alone stops
+    // both (`expansion of alias 'remote-/' failed; '' is not a git
+    // command`); `help.autocorrect=0` is a second layer in case a git ever
+    // autocorrects past a failed alias. Neither key is one the git gate reads, so the
+    // guard's launch queries take them too. An old-style `alias.remote-/` is
+    // not a valid key.
+    for (key, value) in HELPER_LOOKUP_OVERRIDES {
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
+    // `PATH` is deliberately the caller's: a user-global filter such as
+    // git-lfs from mise, nix or ~/.local/bin must still be found. With no
+    // transport allowed, git starts no `git-remote-<helper>` from it. The
+    // calls that allow a transport (`gh_proxy::ls_remote_default_branch`,
+    // the clone fallback in main.rs) pin `PATH` themselves.
+}
+
+/// The `-c` overrides [`refuse_transport`] adds. See there.
+pub const HELPER_LOOKUP_OVERRIDES: &[(&str, &str)] =
+    &[("help.autocorrect", "0"), ("alias.remote-/.command", "")];
+
+/// The `GIT_ALLOW_PROTOCOL` value that allows no transport.
+///
+/// Not the empty string: git splits an empty value into a list holding one
+/// empty name, and a `::<url>` URL asks for the remote helper named `""`, so
+/// it passes and git runs `git-remote-` from `PATH` (git 2.56.1: `fatal:
+/// remote helper '' aborted session`). `/` is no URL scheme and no `::`
+/// helper name, so no transport passes (`fatal: transport '' not allowed`).
+/// The one thing it does name is `remote.<r>.vcs=/`: git then runs `git
+/// remote-/`, which finds no program but would fall through to an alias,
+/// so [`refuse_transport`] also neutralises `help.autocorrect` and
+/// `alias.remote-/`.
+pub const NO_PROTOCOL: &str = "/";
 
 /// Broker checkout reads only private administration. Do not route this through
 /// command(): its content-filter probe would discover an ambient repository.
@@ -664,12 +775,9 @@ pub(crate) fn private_checkout_command(
 pub(crate) fn private_data_command(private: &Path, worktree: &Path) -> Option<Command> {
     let mut cmd = Command::new(trusted_git()?);
     harden(&mut cmd);
+    // `harden` already refuses lazy fetches and every transport.
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .arg("-c")
-        .arg("protocol.allow=never")
         .arg("--git-dir")
         .arg(private)
         .arg("--work-tree")
@@ -1200,7 +1308,9 @@ mod tests {
             ("core.sshCommand", ""),
             ("core.gitProxy", ""),
             ("core.alternateRefsCommand", ""),
+            ("core.askPass", ""),
             ("credential.helper", ""),
+            ("protocol.allow", "never"),
             ("uploadpack.packObjectsHook", ""),
             ("gpg.program", "false"),
             ("submodule.recurse", "false"),
@@ -1745,11 +1855,22 @@ mod tests {
         assert_eq!(get("GIT_ATTR_NOSYSTEM").as_deref(), Some("1"));
         assert_eq!(get("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
         assert_eq!(get("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
+        assert_eq!(get("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+        assert_eq!(get("GIT_ALLOW_PROTOCOL").as_deref(), Some(NO_PROTOCOL));
+        assert_eq!(get("GIT_PROTOCOL_FROM_USER").as_deref(), Some("0"));
         // Every override reaches the command line.
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        assert!(args.iter().any(|a| a == "--no-pager"), "{args:?}");
+        // Spelled out, not read from the const: dropping one must fail here.
+        for pair in ["help.autocorrect=0", "alias.remote-/.command="] {
+            assert!(
+                args.iter().any(|a| a == pair),
+                "{pair} missing from {args:?}"
+            );
+        }
         for (key, value, _) in CONFIG_OVERRIDES {
             assert!(
                 args.iter().any(|a| a == &format!("{key}={value}")),

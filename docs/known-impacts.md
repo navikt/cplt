@@ -1294,6 +1294,25 @@ Exporting a token in your own shell is not enough on its own: `GH_TOKEN`, `GITHU
 
 > **Tip:** the git guard already refuses default-branch and force pushes, but it is a command filter an agent can step around (see [SECURITY.md](../SECURITY.md)). Add [branch protection rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-a-branch-protection-rule/about-branch-protection-rules) so the server refuses them too. Good practice regardless of cplt.
 
+### Pushes refused when the remote's default branch is unknown (behaviour change)
+
+Under `git_guard.protect_default_branch_only` (the default), a push is refused when:
+
+- the push URL is a local path, `file://`, `git://` or a non-GitHub ssh URL, and
+- the repository has no recorded `refs/remotes/<remote>/HEAD`.
+
+The refusal says the default branch "could not be determined for the URL it pushes to". cplt asks the remote for its default branch only over `https://` and `http://`, and GitHub remotes through `gh`. Other URLs come from repository config the agent may write. A `<helper>::` URL would run a program of its choosing outside the sandbox, and a local repository could run one through a lazy fetch. ssh never answered here before either.
+
+Who is affected: only repositories whose push URL is one of the above and that have never recorded the remote's HEAD. A normal `git clone` records it. HTTPS remotes and GitHub remotes in any form are unchanged.
+
+Recovery, once, outside the sandbox. First check the remote, because an agent session may have written it: `git remote -v` and `git config --get-regexp '^remote\.'` should show only URLs you expect. Then:
+
+```bash
+git remote set-head <remote> --auto
+```
+
+cplt then reads the default branch locally at every launch. That holds only while every push URL of the remote is its fetch URL. A separate `pushurl` gets no answer this way, and pushes to it stay refused.
+
 ## Git restrictions
 
 Some git operations are blocked to prevent persistence attacks that would survive the sandbox session:

@@ -1343,7 +1343,7 @@ fn harden_data_query(ctx: &Context, cmd: &mut Command) {
     cmd.env("GIT_COMMON_DIR", &ctx.common)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_ALLOW_PROTOCOL", crate::git::NO_PROTOCOL)
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "protocol.allow")
         .env("GIT_CONFIG_VALUE_0", "never");
