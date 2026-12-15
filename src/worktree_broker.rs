@@ -1344,7 +1344,7 @@ fn harden_data_query(ctx: &Context, cmd: &mut Command) {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", crate::git::NO_PROTOCOL);
-    // Appended: `git::command` already put the filter overrides there.
+    // Runs as `finish`: the filter overrides are listed and appended after this.
     crate::git::append_config(cmd, &[("protocol.allow".into(), "never".into())]);
 }
 
