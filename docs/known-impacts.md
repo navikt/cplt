@@ -1236,6 +1236,10 @@ This lifts TCC restrictions for all child processes, while the cplt sandbox keep
    read = ["~/Screenshots"]
    ```
 
+## Post-session report and Git LFS
+
+cplt's own git commands run with every content filter from your global git config turned off, so the post-session report counts a changed Git LFS file as a pointer change, not by its real content. The same holds for the git fallback cplt uses to clone a proposed repository when `gh` is missing: LFS files arrive as pointers, so run `git lfs pull` in the clone. The filter's command is found through `PATH`, and `PATH` can hold directories the agent can write.
+
 ## Git workflow (commit & push)
 
 Git commit works for every agent. Whether `git push` works over HTTPS depends on which agent is running, because the credential channel differs per agent.

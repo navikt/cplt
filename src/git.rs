@@ -70,7 +70,8 @@
 //! `core.alternateRefsCommand`, `credential.helper`,
 //! `uploadpack.packObjectsHook`, `gpg.program`.
 //!
-//! Confirmed *not* a vector: `alias.*` (git refuses to let an alias shadow a
+//! Confirmed *not* a vector: `alias.*`, except `remote-/` (see
+//! [`refuse_transport`]) (git refuses to let an alias shadow a
 //! builtin, and every subcommand cplt runs is a builtin), `filter.<f>.smudge`
 //! (checkout only), `merge.<m>.driver` (merge only), `diff.<d>.command`
 //! (external diff, ignored by `--numstat` and `--quiet`).
@@ -705,7 +706,8 @@ pub fn distrust_repo_config(cmd: &mut Command) {
 /// For a parent-side query that must read the repository's config exactly as
 /// the sandboxed git will see it, such as the git guard's launch facts, and so
 /// cannot take the [`CONFIG_OVERRIDES`]. Such a query must not run anything
-/// that could reach the program-naming keys those override.
+/// that could reach the program-naming keys those override. It also turns
+/// off the user's global content filters ([`neutralise_global_filters`]).
 pub fn refuse_transport(cmd: &mut Command) {
     cmd
         // A partial clone fetches a missing object from its promisor remote,
@@ -725,18 +727,102 @@ pub fn refuse_transport(cmd: &mut Command) {
     // beats repository config and reaches the `git remote-/` child through
     // `GIT_CONFIG_PARAMETERS`. The empty `alias.remote-/.command` alone stops
     // both (`expansion of alias 'remote-/' failed; '' is not a git
-    // command`); `help.autocorrect=0` is a second layer in case a git ever
-    // autocorrects past a failed alias. Neither key is one the git gate reads, so the
+    // command`); `help.autocorrect=0` covers a git ever autocorrecting past a
+    // failed alias; on a git without subsection aliases it may be the only guard. Neither key is one the git gate reads, so the
     // guard's launch queries take them too. An old-style `alias.remote-/` is
     // not a valid key.
     for (key, value) in HELPER_LOOKUP_OVERRIDES {
         cmd.arg("-c").arg(format!("{key}={value}"));
     }
-    // `PATH` is deliberately the caller's: a user-global filter such as
-    // git-lfs from mise, nix or ~/.local/bin must still be found. With no
-    // transport allowed, git starts no `git-remote-<helper>` from it. The
+    neutralise_global_filters(cmd);
+    // `PATH` is deliberately the caller's; the content filters git would
+    // look up on it are turned off above. With no transport allowed, git
+    // starts no `git-remote-<helper>` from it. The
     // calls that allow a transport (`gh_proxy::ls_remote_default_branch`,
     // the clone fallback in main.rs) pin `PATH` themselves.
+}
+
+/// Turn off every content filter the user's global config defines, for `cmd`.
+///
+/// A global filter's command (`filter.lfs.process = git-lfs filter-process`)
+/// is resolved through `PATH`, and `PATH` may hold a directory the agent can
+/// write ahead of the real one, so a working-tree query could run a planted
+/// program outside the sandbox. An empty `process`/`clean`/`smudge` with
+/// `required=false` makes git pass content through unchanged (checked on git
+/// 2.54 and 2.56). Cost: the audit sees LFS-tracked files as pointer changes.
+/// Repository-defined filters are refused separately ([`content_filter_probe`]).
+///
+/// Set through `GIT_CONFIG_COUNT`, not `-c`: `-c` splits at the first `=`,
+/// and a subsection name may contain one. Overwrites any `GIT_CONFIG_*`
+/// already on `cmd`; every caller starts from the helper environment.
+fn neutralise_global_filters(cmd: &mut Command) {
+    neutralise_filters(cmd, global_filter_names());
+}
+
+fn neutralise_filters(cmd: &mut Command, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let mut n = 0;
+    for name in names {
+        for (key, value) in [
+            ("process", ""),
+            ("clean", ""),
+            ("smudge", ""),
+            ("required", "false"),
+        ] {
+            cmd.env(
+                format!("GIT_CONFIG_KEY_{n}"),
+                format!("filter.{name}.{key}"),
+            )
+            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
+            n += 1;
+        }
+    }
+    cmd.env("GIT_CONFIG_COUNT", n.to_string());
+}
+
+/// Subsection names of every `filter.<name>.*` in the user's global config,
+/// read once per process with no repository in reach.
+fn global_filter_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let Some(git) = trusted_git() else {
+            return Vec::new();
+        };
+        let mut cmd = crate::clean_env::helper_command(git);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .current_dir("/")
+            .args([
+                "config",
+                "--global",
+                "--name-only",
+                "-z",
+                "--get-regexp",
+                r"^filter\.",
+            ]);
+        let Ok(out) = output_bounded(cmd, GIT_TIMEOUT) else {
+            return Vec::new();
+        };
+        parse_filter_names(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// `filter.<name>.<key>` NUL-separated keys to the distinct `<name>`s. The
+/// name may hold dots, so the key is the part after the last one.
+fn parse_filter_names(keys: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for key in keys.split('\0') {
+        if let Some((name, _)) = key
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 /// The `-c` overrides [`refuse_transport`] adds. See there.
@@ -1160,6 +1246,37 @@ fn warn_refused_once() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_global_filters_adds_no_config() {
+        #[allow(clippy::disallowed_methods)] // never spawned
+        let mut cmd = Command::new("/usr/bin/true");
+        neutralise_filters(&mut cmd, &[]);
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn filter_names_keep_dots_and_odd_characters() {
+        let names =
+            parse_filter_names("filter.lfs.process\0filter.lfs.required\0filter.a.b c=d.clean\0");
+        assert_eq!(names, ["lfs", "a.b c=d"]);
+        #[allow(clippy::disallowed_methods)] // never spawned
+        let mut cmd = Command::new("/usr/bin/true");
+        neutralise_filters(&mut cmd, &names);
+        let env: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.unwrap().to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(env["GIT_CONFIG_COUNT"], "8");
+        assert_eq!(env["GIT_CONFIG_KEY_5"], "filter.a.b c=d.clean");
+        assert_eq!(env["GIT_CONFIG_VALUE_5"], "");
+        assert_eq!(env["GIT_CONFIG_VALUE_7"], "false");
+    }
+
     /// Parent-side git must go through [`command`], which applies the
     /// config overrides and env clearing. A raw `Command::new` naming git
     /// anywhere else in non-test code fails here unless listed: the listed

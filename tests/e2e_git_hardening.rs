@@ -1035,3 +1035,122 @@ fn writing_the_remote_head_symref_is_blocked_on_both_ref_backends() {
         );
     }
 }
+
+/// A filter the user defines globally, `filter.<name>.clean = <program>`,
+/// with the program found on `PATH` in `bin` (it writes the fixture marker),
+/// and a repository routing every file through it. `HOME` is the scratch dir.
+fn global_filter_fixture(name: &str) -> Option<(Fixture, PathBuf)> {
+    let f = fixture()?;
+    let home = f.repo.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!("[filter \"{name}\"]\n\tclean = cplt-filter-probe\n\trequired = true\n"),
+    )
+    .unwrap();
+    let bin = f.repo.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let probe = bin.join("cplt-filter-probe");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\n: > '{}'\nexec cat\n", f.marker.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(f.repo.join(".gitattributes"), format!("* filter={name}\n")).unwrap();
+    assert!(git(&f.repo, &["add", "-A"]));
+    assert!(git(&f.repo, &["commit", "-qm", "attrs"]));
+    Some((f, bin))
+}
+
+/// Child half of the global-filter tests: runs in a fresh process, so the
+/// once-per-process read of the global config sees this test's `HOME`.
+#[test]
+#[ignore = "run by the global filter tests"]
+fn global_filter_child() {
+    let Some(repo) = std::env::var_os("CPLT_TEST_REPO") else {
+        return;
+    };
+    let repo = PathBuf::from(repo);
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("audit") {
+        {
+            let _ = cplt::audit::run(
+                &repo,
+                &[],
+                &[],
+                &[],
+                cplt::audit::AuditMode::Enabled,
+                "",
+                || {
+                    std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+                    0
+                },
+                || None,
+            );
+        }
+    } else {
+        {
+            std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+            let cmd = cplt::git::command(&repo, &["status", "--porcelain"]).unwrap();
+            let out = cplt::git::output_bounded(cmd, cplt::git::GIT_TIMEOUT).unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("data.txt"),
+                "status lost the change: {out:?}"
+            );
+        }
+    }
+}
+
+fn run_global_filter_child(name: &str, mode: &str) -> Option<Fixture> {
+    let (f, bin) = global_filter_fixture(name)?;
+    let home = f.repo.parent().unwrap().join("home");
+    #[allow(clippy::disallowed_methods)] // this test binary, by absolute path
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "global_filter_child"])
+        .env("CPLT_TEST_REPO", &f.repo)
+        .env("CPLT_TEST_MODE", mode)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CEILING_DIRECTORIES", f.repo.parent().unwrap())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the child failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(f)
+}
+
+/// A user-global filter command resolves through `PATH`, which may hold a
+/// directory the agent can write. The audit's `git diff` must not run it.
+#[test]
+fn a_global_filter_is_not_run_by_the_audit() {
+    let Some(f) = run_global_filter_child("lfs", "audit") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter ran in the audit");
+}
+
+#[test]
+fn a_global_filter_is_not_run_by_git_status() {
+    let Some(f) = run_global_filter_child("lfs", "status") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter ran in git status");
+}
+
+/// A filter name with a dot and an `=` must still be neutralised: `-c`
+/// would split it at the `=`.
+#[test]
+fn a_global_filter_with_an_odd_name_is_not_run() {
+    let Some(f) = run_global_filter_child("a.b=c", "status") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter with an odd name ran");
+}
