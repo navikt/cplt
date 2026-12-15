@@ -137,8 +137,11 @@ parent, before the agent starts, with a 5 second limit for all remotes together
 and no terminal prompt. It asks about the push URLs (`git remote get-url
 --push`), since that is where a push goes: a GitHub repository through
 `gh api repos/<owner>/<name>` (the parent's own git runs with no credential
-helper, so a private repository would not answer it), anything else with
-`git ls-remote --symref <url> HEAD`. If a remote has several push URLs, they
+helper, so a private repository would not answer it), an explicit `https://`
+or `http://` URL with `git ls-remote --symref <url> HEAD`. Any other push URL
+(a local path, `file://`, `git://`, non-GitHub ssh) is not asked, so pushes
+there are refused until `git remote set-head <remote> --auto` runs outside the
+sandbox (see [known impacts](known-impacts.md)). If a remote has several push URLs, they
 must all give the same answer. The answer is recorded in
 `refs/remotes/<remote>/HEAD`, as `git remote set-head <remote> <branch>` would
 have, so later launches, `cplt check exec` and `cplt doctor` read it locally

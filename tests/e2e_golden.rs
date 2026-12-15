@@ -545,11 +545,12 @@ fn golden_push_with_upstream_flag_succeeds_quietly() {
 }
 
 /// A repository with no `refs/remotes/origin/HEAD` (`git init` + `git remote
-/// add`) refused every push until the operator ran set-head outside the
-/// sandbox (navikt/copilot#1348). The launch now asks the remote, so a
-/// feature branch pushes and the default branch is still refused.
+/// add`) and a local-path remote: the launch asks only http(s) remotes, so
+/// every push fails closed and names the recovery. After `git remote set-head
+/// origin --auto` outside the sandbox, a feature branch pushes and the default
+/// branch is still refused.
 #[test]
-fn golden_missing_origin_head_is_asked_of_the_remote() {
+fn golden_missing_origin_head_on_local_remote_needs_set_head() {
     require_launch!();
     let home_dir = make_config_home("golden-no-origin-head");
     let home = home_dir.path().to_path_buf();
@@ -579,10 +580,21 @@ fn golden_missing_origin_head_is_asked_of_the_remote() {
         launch(&home, &work, &args)
     };
     let (_, stderr, status) = push("feature/no-head");
+    common::assert_refused(&stderr, status.success(), "could not be determined");
     assert!(
-        !stderr.contains("could be captured at launch"),
-        "the remote's HEAD must have been captured:\n{stderr}"
+        stderr.contains("git remote set-head origin --auto"),
+        "the refusal must name the recovery:\n{stderr}"
     );
+    assert!(
+        !common::git_ok(
+            &work,
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]
+        ),
+        "a local remote must not be asked for its HEAD"
+    );
+
+    run(&["remote", "set-head", "origin", "--auto"]);
+    let (_, stderr, status) = push("feature/no-head");
     assert!(
         status.success(),
         "a feature-branch push must work:\n{stderr}"
