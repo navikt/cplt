@@ -939,15 +939,20 @@ fn reads_worktree_content(args: &[&str]) -> bool {
         // Plain `ls-files` lists the index and never refreshes it, so no
         // filter runs. Options that stat or compare the worktree do not
         // get the exemption.
-        Some("ls-files") => args.iter().any(|a| {
-            a.starts_with("-m")
-                || a.starts_with("-d")
-                || a.starts_with("-k")
-                || a.starts_with("--modified")
-                || a.starts_with("--deleted")
-                || a.starts_with("--killed")
-                || a.starts_with("--debug")
-                || a.starts_with("--eol")
+        Some("ls-files") => args.iter().any(|a| match a.strip_prefix("--") {
+            Some(long) => ["modified", "others", "deleted", "killed", "debug", "eol"]
+                .iter()
+                .any(|f| long.starts_with(f)),
+            // Combined short flags (`-om`) count too.
+            None => a
+                .strip_prefix('-')
+                .is_some_and(|short| short.contains(['m', 'o', 'd', 'k'])),
+        }),
+        // `cat-file` reads blobs, but these options run filters or textconv.
+        Some("cat-file") => args.iter().any(|a| {
+            ["--filters", "--textconv", "--path"]
+                .iter()
+                .any(|f| a.starts_with(f))
         }),
         Some(sub) => !CONTENT_FREE_SUBCOMMANDS.contains(&sub),
         // No subcommand at all (`git --version`): nothing to read. Still
@@ -1954,6 +1959,73 @@ mod tests {
         assert!(reads_worktree_content(&["stash", "list"]));
         assert!(reads_worktree_content(&["commit", "-m", "x"]));
         assert!(reads_worktree_content(&[]));
+    }
+
+    #[test]
+    fn content_reading_flags_lose_the_exemption() {
+        assert!(!reads_worktree_content(&["ls-files", "-z", "--cached"]));
+        for flags in [
+            ["-m"],
+            ["--modified"],
+            ["-o"],
+            ["--others"],
+            ["-d"],
+            ["--deleted"],
+            ["-k"],
+            ["--killed"],
+            ["-om"],
+            ["-zd"],
+            ["--eol"],
+            ["--debug"],
+        ] {
+            let args = [&["ls-files"][..], &flags[..]].concat();
+            assert!(reads_worktree_content(&args), "{args:?}");
+        }
+        for flags in [
+            ["--filters"],
+            ["--filters=HEAD:x"],
+            ["--textconv"],
+            ["--path"],
+            ["--path=x"],
+        ] {
+            let args = [&["cat-file"][..], &flags[..], &["HEAD:x"][..]].concat();
+            assert!(reads_worktree_content(&args), "{args:?}");
+        }
+    }
+
+    /// `finish` can move the command to another repository; the filters must
+    /// be listed for the one git will actually run in.
+    #[test]
+    fn filters_are_listed_on_the_finished_command() {
+        let empty = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("tempdir");
+        let git = trusted_git().expect("git");
+        #[allow(clippy::disallowed_methods)] // resolved trusted git, test setup
+        let ok = Command::new(git)
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("git init")
+            .success();
+        assert!(ok);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join(".git/config"))
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, b"[filter \"followup\"]\n\tclean = cat\n")
+            })
+            .expect("write config");
+        let target = repo.path().to_path_buf();
+        let cmd = command_with(empty.path(), &["status"], |c| {
+            c.current_dir(&target);
+        })
+        .expect("built");
+        let neutralised = cmd
+            .get_envs()
+            .any(|(_, v)| v.is_some_and(|v| v == "filter.followup.clean"));
+        assert!(neutralised, "{:?}", cmd.get_envs().collect::<Vec<_>>());
     }
 
     #[test]
