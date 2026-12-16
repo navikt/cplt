@@ -446,10 +446,19 @@ fn place_pnpm_shadow(
                 let _ = std::fs::remove_file(&tmp);
                 return placed;
             }
+            // Durable before it is published under the key and reused by later
+            // launches; per-session links and clones need no sync.
+            sync_pnpm_shadow(&file, &tmp).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
             std::fs::rename(&tmp, &cached).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 format!("Cannot store pnpm shadow copy {}: {e}", cached.display())
             })?;
+            let dir = std::fs::File::open(&cache_dir).map_err(|e| {
+                format!("Cannot open pnpm shadow cache {}: {e}", cache_dir.display())
+            })?;
+            sync_pnpm_shadow(&dir, &cache_dir)?;
             file
         }
     };
@@ -492,8 +501,16 @@ fn gc_pnpm_shadow_cache(cache_dir: &Path, keep: &str) {
     }
 }
 
+fn sync_pnpm_shadow(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    SYNCS.with(|n| n.set(n.get() + 1));
+    file.sync_all()
+        .map_err(|e| format!("Cannot sync pnpm shadow {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 thread_local! {
+    static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FAIL_CLONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -3099,6 +3116,18 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), &cache).unwrap();
         assert!(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).is_err());
         assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pnpm_shadow_syncs_new_cache_entries_only() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, _) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        SYNCS.with(|n| n.set(0));
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        // The temp file before the rename, then the cache dir after it.
+        assert_eq!(SYNCS.with(std::cell::Cell::get), 2);
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        assert_eq!(SYNCS.with(std::cell::Cell::get), 2);
     }
 
     #[test]
