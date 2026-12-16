@@ -1345,6 +1345,25 @@ pub fn auth_report(d: &AuthDecision<'_>, home: &Path) -> (Option<String>, String
                  `gh auth login --hostname github.com --web` on the host",
             ))
         }
+        None if d.agent == Agent::Copilot
+            && d.macos
+            && d.env_token.is_none()
+            && d.kept_reason
+                .is_some_and(crate::sandbox::is_multiple_copilot_accounts_reason) =>
+        {
+            Some(Finding::warning(
+                "Keychain holds multiple `copilot-cli` entries, so cplt kept the Keychain grant \
+                 instead of substituting a gh token. When signing in via gh with gh_guard active, \
+                 MCP servers inside Copilot can fail to read a GitHub token after the first \
+                 `gh auth token` call.",
+                Some(
+                    "open Keychain Access -> login, search for `copilot-cli`, and delete unused \
+                     entries (leave at most one matching your gh account, or none if you sign in \
+                     via gh; `/logout` in Copilot does not remove them when signed in via gh)"
+                        .to_string(),
+                ),
+            ))
+        }
         _ => None,
     };
     (keychain, auth, finding)
@@ -2568,11 +2587,59 @@ mod tests {
             kept_reason: Some("gh is a, Copilot is b: kept to avoid switching account"),
             ..decision(Agent::Copilot, true)
         };
-        let (kc, _, _) = auth_report(&d, Path::new("/Users/u"));
+        let (kc, _, f) = auth_report(&d, Path::new("/Users/u"));
         assert_eq!(
             kc.as_deref(),
             Some("granted (gh is a, Copilot is b: kept to avoid switching account)")
         );
+        assert!(f.is_none());
+    }
+
+    #[test]
+    fn auth_multiple_keychain_accounts_warns_with_fix() {
+        let reason = "the Keychain holds 2 Copilot accounts and cplt cannot tell which one Copilot uses: kept to avoid switching account";
+        let d = AuthDecision {
+            kept_reason: Some(reason),
+            ..decision(Agent::Copilot, true)
+        };
+        let (_, _, f) = auth_report(&d, Path::new("/Users/u"));
+        let f = f.expect("multiple Copilot accounts should emit a warning");
+        assert_eq!(f.level, Level::Warning);
+        assert!(f.message.contains("copilot-cli"));
+        assert!(
+            f.fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("Keychain Access") && fix.contains("copilot-cli"))
+        );
+
+        // Negative cases: non-macOS, exported env token, non-Copilot agent, and
+        // a single-account mismatch whose account text happens to mention "Copilot accounts".
+        let cases = [
+            AuthDecision {
+                kept_reason: Some(reason),
+                gh_login: true,
+                ..decision(Agent::Copilot, false)
+            },
+            AuthDecision {
+                kept_reason: Some(reason),
+                env_token: Some("GH_TOKEN"),
+                ..decision(Agent::Copilot, true)
+            },
+            AuthDecision {
+                kept_reason: Some(reason),
+                ..decision(Agent::Claude, true)
+            },
+            AuthDecision {
+                kept_reason: Some(
+                    "gh is a, Copilot is Copilot accounts: kept to avoid switching account",
+                ),
+                ..decision(Agent::Copilot, true)
+            },
+        ];
+        for (i, case) in cases.into_iter().enumerate() {
+            let (_, _, f) = auth_report(&case, Path::new("/Users/u"));
+            assert!(f.is_none(), "unexpected finding for case {i}: {f:?}");
+        }
     }
 
     #[test]
