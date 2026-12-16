@@ -393,6 +393,9 @@ fn place_pnpm_shadow(
     let meta = source
         .metadata()
         .map_err(|e| format!("Cannot inspect pnpm store binary: {e}"))?;
+    if !pnpm_shadow_cache_is_protected() {
+        return copy_executable(source, destination);
+    }
     let key = pnpm_shadow_cache_key(&meta);
     let cache_dir = base.join(PNPM_SHADOW_CACHE);
     match cache_dir.symlink_metadata() {
@@ -480,6 +483,23 @@ fn place_pnpm_shadow(
     clone_or_copy_executable(&cached_file, destination).map(drop)
 }
 
+/// Whether the sandbox stops the agent from rewriting a cache entry in place.
+/// Landlock never mediates chmod, and truncate only from ABI v3, so below v3
+/// an agent could chmod the predictable entry, truncate and re-extend it, and
+/// restore 0500 for later sessions to reuse. There every session copies
+/// afresh. An unknown ABI counts as unprotected. bubblewrap is not relied on.
+fn pnpm_shadow_cache_is_protected() -> bool {
+    // Test seam: the ABI to assume, 0 meaning unknown.
+    #[cfg(test)]
+    if let Some(abi) = LANDLOCK_ABI.with(std::cell::Cell::get) {
+        return abi >= 3;
+    }
+    #[cfg(target_os = "linux")]
+    return crate::sandbox::available_abi_version().is_some_and(|v| v >= 3);
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
 /// Drop cached copies for other source identities once they are a day old.
 /// Sessions hold their own clone or copy, so removing a cache entry never touches a running session.
 fn gc_pnpm_shadow_cache(cache_dir: &Path, keep: &str) {
@@ -516,6 +536,7 @@ fn sync_pnpm_shadow(file: &std::fs::File, path: &Path) -> Result<(), String> {
 thread_local! {
     static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CLONE_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static LANDLOCK_ABI: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static CHANGE_SOURCE_AFTER_COPY: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -524,6 +545,12 @@ thread_local! {
 /// file at `destination` where the filesystem can (APFS, Btrfs, XFS), else
 /// copy it. Returns whether it cloned.
 fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Result<bool, String> {
+    let cloned = clone_or_fill(source, destination)?;
+    // One chmod for every path: clone, reflink and copy alike.
+    set_executable_mode(destination).map(|()| cloned)
+}
+
+fn clone_or_fill(source: &std::fs::File, destination: &Path) -> Result<bool, String> {
     use std::os::fd::AsRawFd;
 
     // Test seam: an errno the clone call reports instead of running.
@@ -534,7 +561,6 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
         let c_dest = std::ffi::CString::new(destination.as_os_str().as_bytes())
             .map_err(|e| format!("Invalid pnpm shadow path: {e}"))?;
         // SAFETY: `source` owns a valid descriptor and `c_dest` is
@@ -543,12 +569,7 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
             && unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, c_dest.as_ptr(), 0) }
                 == 0
         {
-            return std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o500))
-                .map(|()| true)
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(destination);
-                    format!("Cannot set pnpm shadow permissions: {e}")
-                });
+            return Ok(true);
         }
     }
     let destination_file = create_executable(destination)?;
@@ -583,13 +604,14 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
             ));
         }
     }
-    fill_executable(source, destination_file, destination).map(|()| false)
+    fill_executable(source, destination_file).map(|()| false)
 }
 
 /// Copy `source` byte for byte to a new 0500 file: a fresh inode with no
 /// inherited flags, xattrs or timestamps.
 fn copy_executable(source: &std::fs::File, destination: &Path) -> Result<(), String> {
-    fill_executable(source, create_executable(destination)?, destination)
+    fill_executable(source, create_executable(destination)?)?;
+    set_executable_mode(destination)
 }
 
 fn create_executable(destination: &Path) -> Result<std::fs::File, String> {
@@ -605,17 +627,24 @@ fn create_executable(destination: &Path) -> Result<std::fs::File, String> {
 fn fill_executable(
     source: &std::fs::File,
     mut destination_file: std::fs::File,
-    destination: &Path,
 ) -> Result<(), String> {
     use std::io::Seek;
-    use std::os::unix::fs::PermissionsExt;
     let mut source = source;
     source
         .seek(std::io::SeekFrom::Start(0))
         .and_then(|_| std::io::copy(&mut source, &mut destination_file))
-        .map_err(|e| format!("Cannot copy pnpm executable into shadow: {e}"))?;
-    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o500))
-        .map_err(|e| format!("Cannot set pnpm shadow permissions: {e}"))
+        .map(drop)
+        .map_err(|e| format!("Cannot copy pnpm executable into shadow: {e}"))
+}
+
+/// Exactly 0500 whatever the umask: `create_new(..).mode(0o500)` is masked,
+/// and an exec bit the umask strips leaves a shadow nobody can run.
+fn set_executable_mode(destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o500)).map_err(|e| {
+        let _ = std::fs::remove_file(destination);
+        format!("Cannot set pnpm shadow permissions: {e}")
+    })
 }
 
 /// The store binary pnpm runs from, opened once so the shadow copies exactly
@@ -3046,6 +3075,8 @@ mod tests {
     /// A pnpm whose inode is hardlinked into the store, so it needs a shadow.
     fn hardlinked_pnpm(home: &Path, body: &[u8]) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
+        // Cache tests must not depend on the host kernel's Landlock ABI.
+        LANDLOCK_ABI.with(|a| a.set(Some(3)));
         let global = home.join("Library/pnpm/global");
         let links = home.join("Library/pnpm/store/v10/links/pnpm-package");
         std::fs::create_dir_all(&global).unwrap();
@@ -3308,11 +3339,65 @@ mod tests {
             std::fs::read(dir.path().join("copy")).unwrap(),
             b"\xcf\xfa\xed\xfebody"
         );
-        #[cfg(target_os = "macos")]
+        // HFS+ and other non-cloning volumes copy instead: either is fine.
+        assert!(clone_or_copy_executable(&file, &dir.path().join("clone")).is_ok());
         assert_eq!(
-            clone_or_copy_executable(&file, &dir.path().join("clone")),
-            Ok(true)
+            std::fs::read(dir.path().join("clone")).unwrap(),
+            b"\xcf\xfa\xed\xfebody"
         );
+    }
+
+    #[test]
+    fn pnpm_shadow_is_exactly_0500_under_a_hostile_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"\xcf\xfa\xed\xfebody").unwrap();
+        let file = std::fs::File::open(&source).unwrap();
+        let dest = dir.path().join("copy");
+        // umask is process-wide, so set it only in a forked child.
+        // SAFETY: the child only makes a few syscalls and exits with _exit.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::umask(0o111) };
+            let ok = clone_or_copy_executable(&file, &dest).is_ok()
+                && clone_or_copy_executable(&file, &dir.path().join("clone")).is_ok();
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        for name in ["copy", "clone"] {
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0o500, "{name}");
+        }
+    }
+
+    #[test]
+    fn pnpm_shadow_skips_the_cache_without_landlock_truncate() {
+        use std::os::unix::fs::MetadataExt;
+        // 0 stands for an unknown ABI, which must count as unprotected.
+        for abi in [0, 2] {
+            let home = tempfile::tempdir().unwrap();
+            let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+            LANDLOCK_ABI.with(|a| a.set(Some(abi)));
+            let first = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path());
+            let second = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path());
+            LANDLOCK_ABI.with(|a| a.set(Some(3)));
+            let (first, second) = (first.unwrap().unwrap(), second.unwrap().unwrap());
+            assert!(!cache.exists(), "{abi:?}");
+            assert_ne!(
+                std::fs::metadata(first.binary()).unwrap().ino(),
+                std::fs::metadata(second.binary()).unwrap().ino()
+            );
+            assert_eq!(
+                std::fs::read(second.binary()).unwrap(),
+                b"\xcf\xfa\xed\xfeone"
+            );
+        }
     }
 
     #[test]
