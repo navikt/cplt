@@ -515,7 +515,7 @@ fn sync_pnpm_shadow(file: &std::fs::File, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static FAIL_CLONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLONE_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static CHANGE_SOURCE_AFTER_COPY: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -527,10 +527,11 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
+    // Test seam: an errno the clone call reports instead of running.
     #[cfg(test)]
-    let forced = FAIL_CLONE.with(std::cell::Cell::get);
+    let forced = CLONE_ERRNO.with(std::cell::Cell::get);
     #[cfg(not(test))]
-    let forced = false;
+    let forced = 0;
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -538,7 +539,7 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
             .map_err(|e| format!("Invalid pnpm shadow path: {e}"))?;
         // SAFETY: `source` owns a valid descriptor and `c_dest` is
         // NUL-terminated. fclonefileat never overwrites an existing file.
-        if !forced
+        if forced == 0
             && unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, c_dest.as_ptr(), 0) }
                 == 0
         {
@@ -552,17 +553,35 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
     }
     let destination_file = create_executable(destination)?;
     #[cfg(target_os = "linux")]
-    // SAFETY: both descriptors are valid for the call.
-    if !forced
-        && unsafe {
-            libc::ioctl(
-                destination_file.as_raw_fd(),
-                libc::FICLONE,
-                source.as_raw_fd(),
-            )
-        } == 0
     {
-        return Ok(true);
+        // SAFETY: both descriptors are valid for the call.
+        let cloned = forced == 0
+            && unsafe {
+                libc::ioctl(
+                    destination_file.as_raw_fd(),
+                    libc::FICLONE,
+                    source.as_raw_fd(),
+                )
+            } == 0;
+        if cloned {
+            return Ok(true);
+        }
+        let errno = if forced != 0 {
+            forced
+        } else {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        };
+        // Only "this filesystem cannot reflink" falls back to a copy; any
+        // other failure is real and must not be papered over.
+        if ![libc::EOPNOTSUPP, libc::EXDEV, libc::EINVAL].contains(&errno) {
+            drop(destination_file);
+            let _ = std::fs::remove_file(destination);
+            return Err(format!(
+                "Cannot clone pnpm shadow {}: {}",
+                destination.display(),
+                std::io::Error::from_raw_os_error(errno)
+            ));
+        }
     }
     fill_executable(source, destination_file, destination).map(|()| false)
 }
@@ -3270,10 +3289,21 @@ mod tests {
         let source = dir.path().join("source");
         std::fs::write(&source, b"\xcf\xfa\xed\xfebody").unwrap();
         let file = std::fs::File::open(&source).unwrap();
-        FAIL_CLONE.with(|f| f.set(true));
+        CLONE_ERRNO.with(|f| f.set(libc::EOPNOTSUPP));
         let copied = clone_or_copy_executable(&file, &dir.path().join("copy"));
-        FAIL_CLONE.with(|f| f.set(false));
+        #[cfg(target_os = "linux")]
+        let failed = {
+            CLONE_ERRNO.with(|f| f.set(libc::EIO));
+            clone_or_copy_executable(&file, &dir.path().join("io"))
+        };
+        CLONE_ERRNO.with(|f| f.set(0));
         assert_eq!(copied, Ok(false));
+        // Any other clone error fails loudly and leaves nothing behind.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(failed.is_err());
+            assert!(!dir.path().join("io").exists());
+        }
         assert_eq!(
             std::fs::read(dir.path().join("copy")).unwrap(),
             b"\xcf\xfa\xed\xfebody"
