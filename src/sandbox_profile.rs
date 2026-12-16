@@ -568,6 +568,11 @@ fn emit_process_rules(sb: &mut String) {
     sbpl!(sb, "(allow process-fork)");
     // Allow sending signals to processes in the same sandbox (e.g. Turbopack killing workers)
     sbpl!(sb, "(allow signal (target same-sandbox))");
+    // Apple Events make another app act with the user's full rights (System
+    // Events can restart the Mac with no TCC prompt). `(deny default)` already
+    // refuses them; state it so the profile shows it and no later allow is
+    // mistaken for covering it (GHSA-6wx7-2jp8-w78w).
+    sbpl!(sb, "(deny appleevent-send)");
     sbpl!(sb);
 
     // TTY/terminal control — needed for interactive CLIs (e.g. Node.js setRawMode)

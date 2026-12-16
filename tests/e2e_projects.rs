@@ -1130,6 +1130,45 @@ fun main() {
         );
     }
 
+    /// GHSA-6wx7-2jp8-w78w: an Apple Event makes another app act outside the
+    /// sandbox. Finder runs in every GUI session. A send the sandbox refuses
+    /// fails with -600 before TCC is asked; an allowed one reaches TCC
+    /// (-1743, -10004, or a prompt the timeout ends) or succeeds.
+    #[test]
+    fn apple_events_are_refused_by_the_sandbox() {
+        require_sandbox!();
+        // -600 also means "not running": without Finder the test proves nothing.
+        let finder = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-x", "Finder"])
+            .status()
+            .expect("run pgrep");
+        assert!(finder.success(), "Finder must be running for this test");
+        let project = TempProject::scaffold_node();
+        let output = cplt_cmd()
+            .args(["--yes", "--no-validate", "--quiet"])
+            .args(["--project-dir", &project.canonical_path().to_string_lossy()])
+            .args(["exec", "--", "/usr/bin/osascript"])
+            .args(["-e", "with timeout of 5 seconds"])
+            .args([
+                "-e",
+                "tell application id \"com.apple.finder\" to count windows",
+            ])
+            .args(["-e", "end timeout"])
+            .current_dir(project.path())
+            .output()
+            .expect("cplt should run osascript");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "Apple Event must fail: {all}");
+        assert!(
+            all.contains("(-600)"),
+            "the sandbox, not TCC, must refuse the event: {all}"
+        );
+    }
+
     #[test]
     fn pi_launches_from_the_nested_invocation_directory() {
         require_sandbox!();
