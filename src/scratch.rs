@@ -3001,6 +3001,13 @@ mod tests {
             .unwrap();
         // Reused, not rewritten.
         assert_eq!(std::fs::metadata(&cached).unwrap().ino(), cached_ino);
+        // Seatbelt may resolve a shared inode to the cache path, which has no
+        // exec grant, so macOS sessions need their own inode.
+        #[cfg(target_os = "macos")]
+        assert_ne!(
+            std::fs::metadata(second.binary()).unwrap().ino(),
+            cached_ino
+        );
         let second_bin = second.binary();
         drop(first);
         assert_eq!(std::fs::read(&second_bin).unwrap(), b"\xcf\xfa\xed\xfeone");
