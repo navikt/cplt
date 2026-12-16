@@ -1137,6 +1137,12 @@ fun main() {
     #[test]
     fn apple_events_are_refused_by_the_sandbox() {
         require_sandbox!();
+        // -600 also means "not running": without Finder the test proves nothing.
+        let finder = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-x", "Finder"])
+            .status()
+            .expect("run pgrep");
+        assert!(finder.success(), "Finder must be running for this test");
         let project = TempProject::scaffold_node();
         let output = cplt_cmd()
             .args(["--yes", "--no-validate", "--quiet"])
