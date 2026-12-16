@@ -3499,6 +3499,20 @@ fn copilot_keychain_acct_via(security: &Path) -> Result<Option<String>, String> 
     copilot_keychain_accts(&String::from_utf8_lossy(&out))
 }
 
+const MULTIPLE_COPILOT_ACCOUNTS_PREFIX: &str = "the Keychain holds ";
+const MULTIPLE_COPILOT_ACCOUNTS_SUFFIX: &str =
+    " Copilot accounts and cplt cannot tell which one Copilot uses";
+
+/// Whether a [`keychain_kept_reason`] string came from multiple `copilot-cli`
+/// Keychain items, so `cplt doctor` can attach a targeted fix hint without
+/// matching an unshared prose fragment.
+#[must_use]
+pub fn is_multiple_copilot_accounts_reason(why: &str) -> bool {
+    why.strip_prefix(MULTIPLE_COPILOT_ACCOUNTS_PREFIX)
+        .and_then(|rest| rest.split_once(MULTIPLE_COPILOT_ACCOUNTS_SUFFIX))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The single Copilot account in `security dump-keychain` output.
 fn copilot_keychain_accts(out: &str) -> Result<Option<String>, String> {
     let mut accts: Vec<String> = Vec::new();
@@ -3521,7 +3535,7 @@ fn copilot_keychain_accts(out: &str) -> Result<Option<String>, String> {
     match accts.len() {
         0 | 1 => Ok(accts.pop()),
         n => Err(format!(
-            "the Keychain holds {n} Copilot accounts and cplt cannot tell which one Copilot uses"
+            "{MULTIPLE_COPILOT_ACCOUNTS_PREFIX}{n}{MULTIPLE_COPILOT_ACCOUNTS_SUFFIX}"
         )),
     }
 }
