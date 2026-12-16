@@ -16635,9 +16635,10 @@ mod tests {
             assert!(
                 scope_refusal.guidance.contains("GET")
                     && scope_refusal.guidance.contains("gh api")
-                    && scope_refusal
-                        .guidance
-                        .contains("Writes and state changes remain limited to the scope set"),
+                    && scope_refusal.guidance.contains(
+                        "Writes, state changes, and repository-scoped reads (secrets, variables) \
+                         remain limited to the scope set",
+                    ),
                 "unexpected scope refusal guidance for {args:?}: {}",
                 scope_refusal.guidance
             );
