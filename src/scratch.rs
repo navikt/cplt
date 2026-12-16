@@ -525,7 +525,6 @@ thread_local! {
 /// copy it. Returns whether it cloned.
 fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Result<bool, String> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::PermissionsExt;
 
     // Test seam: an errno the clone call reports instead of running.
     #[cfg(test)]
@@ -535,6 +534,7 @@ fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Resul
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
         let c_dest = std::ffi::CString::new(destination.as_os_str().as_bytes())
             .map_err(|e| format!("Invalid pnpm shadow path: {e}"))?;
         // SAFETY: `source` owns a valid descriptor and `c_dest` is
