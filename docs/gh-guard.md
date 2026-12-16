@@ -288,8 +288,6 @@ gh search *
 gh auth status              # but not with --show-token or -t, see below
 gh auth git-credential      # git credential helper, required for HTTPS push
 gh config list/get/clear-cache
-gh secret list
-gh variable list/get
 gh label list
 gh cache list
 gh ssh-key list
@@ -300,12 +298,14 @@ gh ruleset *
 gh attestation *
 ```
 
-### Scope-checked (current-repo writes)
+### Scope-checked (current-repo writes and settings reads)
 
 ```
 gh pr create/comment/edit/review/ready/close/reopen/checkout/update-branch
 gh issue create/comment/edit/close/reopen/develop
 gh label create/edit
+gh secret list              # repository scope only; -o/--org and -u/--user refused
+gh variable list/get        # repository scope only; -o/--org and -u/--user refused
 ```
 
 ### Blocked (destructive/out-of-scope)

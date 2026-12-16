@@ -650,6 +650,18 @@ fn subcommand_long_value_flags(command: &str, subcommand: Option<&str>) -> &'sta
         ("repo", Some("view")) => &["--repo", "--branch", "--json", "--jq", "--template"],
         ("repo", Some("clone")) => &["--upstream-remote-name"],
         ("repo", Some("fork")) => &["--remote-name", "--org", "--fork-name"],
+        ("secret", Some("list")) => &[
+            "--repo",
+            "--app",
+            "--env",
+            "--org",
+            "--json",
+            "--jq",
+            "--template",
+        ],
+        ("variable", Some("list" | "get")) => {
+            &["--repo", "--env", "--org", "--json", "--jq", "--template"]
+        }
         // Gated subcommands: every non-boolean flag in cli/cli b546819
         // (pkg/cmd/{pr,issue,label}), plus `--repo`.
         ("pr", Some("checkout")) => &["--repo", "--branch", "--worktree"],
@@ -1768,8 +1780,8 @@ static POLICY: &[PolicyEntry] = &[
     PolicyEntry {
         command: "secret",
         subcommand: "list",
-        decision: Decision::Allow,
-        reason: "read-only (names only)",
+        decision: Decision::ScopeCheck,
+        reason: "repository-scoped read (names only)",
     },
     PolicyEntry {
         command: "secret",
@@ -1787,14 +1799,14 @@ static POLICY: &[PolicyEntry] = &[
     PolicyEntry {
         command: "variable",
         subcommand: "list",
-        decision: Decision::Allow,
-        reason: "read-only",
+        decision: Decision::ScopeCheck,
+        reason: "repository-scoped read",
     },
     PolicyEntry {
         command: "variable",
         subcommand: "get",
-        decision: Decision::Allow,
-        reason: "read-only",
+        decision: Decision::ScopeCheck,
+        reason: "repository-scoped read",
     },
     PolicyEntry {
         command: "variable",
@@ -3349,8 +3361,7 @@ fn requires_invocation_repo_check(cmd: &ParsedCommand) -> bool {
 /// `extension`, `attestation`, `copilot`, ssh/gpg keys) do not resolve a
 /// repository from the cwd, so they stay usable from any directory.
 const CWD_SCOPED_COMMANDS: &[&str] = &[
-    "pr", "issue", "run", "workflow", "release", "label", "cache", "secret", "variable", "repo",
-    "ruleset",
+    "pr", "issue", "run", "workflow", "release", "label", "cache", "repo", "ruleset",
 ];
 
 /// Subcommands of a [`CWD_SCOPED_COMMANDS`] group that do not target the cwd
@@ -4294,6 +4305,26 @@ fn gate_decision(
                 return Ok(GateApproval::default());
             }
 
+            // `gh secret list` and `gh variable list|get` accept `-o/--org` and
+            // `-u/--user` to read organization- or user-level settings without
+            // `-R`. Refuse those under scope_check so they cannot bypass the
+            // repository scope (#1354).
+            if matches!(cmd.command.as_str(), "secret" | "variable")
+                && let Some(flag) = org_or_user_scope_flag(&cmd, args)
+            {
+                return Err(Refusal {
+                    headline: format!(
+                        "'gh {} {}' with '{flag}' targets organization or user settings outside \
+                         repository scope.",
+                        cmd.command,
+                        cmd.subcommand.as_deref().unwrap_or("")
+                    ),
+                    guidance: "Run it against an in-scope repository without org/user scope flags."
+                        .to_string(),
+                    agent_note: &[RESTRICTED, NOTE],
+                });
+            }
+
             let cross_repo_read = is_cross_repo_api_read(&cmd);
             let scope = match resolve_scope() {
                 Ok(scope) => scope,
@@ -4400,7 +4431,8 @@ fn gate_decision(
                          `repos/<owner>/<repo>/...`, `search/*`, `orgs/<org>/repos`, \
                          `users/<user>`, `users/<user>/repos`, or `rate_limit`; pass `-X GET` with \
                          `-f`/`-F` query parameters, without `--input`) are allowed against any \
-                         repository. Writes and state changes remain limited to the scope set. \
+                         repository. Writes, state changes, and repository-scoped reads (secrets, \
+                         variables) remain limited to the scope set. \
                          If the agent works in that repository too and it is checked out on this \
                          machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>` \
                          and it joins the scope set — beside this repository or inside it, \
@@ -4478,6 +4510,45 @@ fn gate_decision(
             }),
         },
     }
+}
+
+/// Detect `-o`/`--org` or `-u`/`--user` on `gh secret`/`gh variable` commands,
+/// skipping values of value-taking flags so `-e -o` is not a false positive and
+/// never breaking on `--` so `-t -- ... -o other-org` cannot bypass the check.
+fn org_or_user_scope_flag(cmd: &ParsedCommand, args: &[&str]) -> Option<&'static str> {
+    let short_val = subcommand_short_value_flags(&cmd.command, cmd.subcommand.as_deref());
+    let long_val = subcommand_long_value_flags(&cmd.command, cmd.subcommand.as_deref());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--org" || arg.starts_with("--org=") {
+            return Some("--org");
+        }
+        if arg == "--user" || arg.starts_with("--user=") {
+            return Some("--user");
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+        {
+            for ch in short.chars() {
+                if ch == '=' {
+                    break;
+                }
+                if ch == 'o' {
+                    return Some("-o");
+                }
+                if ch == 'u' {
+                    return Some("-u");
+                }
+                if short_val.contains(&ch) {
+                    break;
+                }
+            }
+        }
+        i += 1 + usize::from(flag_takes_next(arg, short_val, long_val));
+    }
+    None
 }
 
 /// `gh api graphql`: read-only queries rooted at a repository in scope, and a
@@ -9142,6 +9213,106 @@ mod tests {
                 result.decision,
                 Decision::Block,
                 "expected Block for {cmd} {sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_and_variable_reads_are_scope_checked() {
+        let policy = GatePolicy::default();
+        let scope = ["owner/repo".to_string()];
+
+        // Out-of-scope -R (including `ls` aliases and pre-subcommand `-R`) must be refused (#1354).
+        for args in [
+            &["variable", "list", "-R", "other/repo"][..],
+            &["variable", "ls", "-R", "other/repo"][..],
+            &["variable", "get", "FOO", "-R", "other/repo"][..],
+            &["secret", "list", "-R", "other/repo"][..],
+            &["secret", "ls", "-R", "other/repo"][..],
+            &["-R", "other/repo", "secret", "list"][..],
+        ] {
+            let err = gate_with_repo_scope(args, &policy, &scope, None)
+                .expect_err(&format!("expected refusal for {args:?}"));
+            assert!(
+                err.headline.contains("other/repo"),
+                "refusal should name target repo for {args:?}: {}",
+                err.headline
+            );
+        }
+
+        // Org and user scope flags (including attached forms and `--` bypass attempts) must be refused.
+        for args in [
+            &["variable", "list", "-o", "other-org"][..],
+            &["variable", "list", "-oother-org"][..],
+            &["variable", "list", "-o=other-org"][..],
+            &["variable", "list", "--org=other-org"][..],
+            &["variable", "ls", "-o", "other-org"][..],
+            &["variable", "get", "FOO", "--org", "other-org"][..],
+            &[
+                "variable",
+                "list",
+                "-t",
+                "--",
+                "-t",
+                "{{.}}",
+                "-o",
+                "other-org",
+            ][..],
+            &[
+                "variable",
+                "list",
+                "--jq",
+                "--",
+                "--jq",
+                ".",
+                "--org",
+                "other-org",
+            ][..],
+            &["secret", "list", "-o", "other-org"][..],
+            &["secret", "ls", "-o", "other-org"][..],
+            &["secret", "list", "-u"][..],
+            &["secret", "list", "-u=true"][..],
+            &["secret", "list", "--user"][..],
+            &["secret", "list", "--user=true"][..],
+            &["secret", "list", "-q", "--", "-q", ".", "-u"][..],
+        ] {
+            let err = gate_with_repo_scope(args, &policy, &scope, None)
+                .expect_err(&format!("expected refusal for {args:?}"));
+            assert!(
+                err.headline.contains("outside repository scope"),
+                "refusal should explain org/user scope for {args:?}: {}",
+                err.headline
+            );
+        }
+
+        // Implicit-target invocations without `-R` fail closed when invocation repo cannot be resolved.
+        for args in [
+            &["secret", "list"][..],
+            &["secret", "list", "-a", "dependabot"][..],
+            &["variable", "list"][..],
+            &["variable", "get", "FOO"][..],
+        ] {
+            gate_with_repo_scope(args, &policy, &scope, None)
+                .expect_err(&format!("expected fail-closed refusal for {args:?}"));
+        }
+
+        // In-scope repository reads remain allowed (including value-taking flags whose values look like flags).
+        for args in [
+            &["variable", "list", "-R", "owner/repo"][..],
+            &["variable", "get", "FOO", "-R", "owner/repo"][..],
+            &["variable", "list", "-R", "owner/repo", "-e", "prod"][..],
+            &["variable", "list", "-R", "owner/repo", "-e", "-o"][..],
+            &["variable", "list", "-R", "owner/repo", "--env", "--org"][..],
+            &["variable", "list", "-R", "owner/repo", "-eprod"][..],
+            &["secret", "list", "-R", "owner/repo"][..],
+            &["secret", "list", "-R", "owner/repo", "-acodespaces"][..],
+            &["secret", "list", "-R", "owner/repo", "-h=true"][..],
+        ] {
+            let approval = gate_with_repo_scope(args, &policy, &scope, None)
+                .unwrap_or_else(|e| panic!("expected allow for {args:?}, got: {}", e.headline));
+            assert_eq!(
+                approval.repo_scope.as_deref(),
+                Some("github.com/owner/repo")
             );
         }
     }
@@ -16664,9 +16835,10 @@ mod tests {
             assert!(
                 scope_refusal.guidance.contains("GET")
                     && scope_refusal.guidance.contains("gh api")
-                    && scope_refusal
-                        .guidance
-                        .contains("Writes and state changes remain limited to the scope set"),
+                    && scope_refusal.guidance.contains(
+                        "Writes, state changes, and repository-scoped reads (secrets, variables) \
+                         remain limited to the scope set",
+                    ),
                 "unexpected scope refusal guidance for {args:?}: {}",
                 scope_refusal.guidance
             );
