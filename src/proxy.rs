@@ -4442,6 +4442,13 @@ pub(crate) mod tests {
         assert_eq!(observed[1].count, 3);
     }
 
+    /// Resolves every name to one public address, so a test that needs an allowed
+    /// target does not depend on what the machine's DNS answers.
+    fn public_resolver() -> ResolverFn {
+        let public_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        Arc::new(move |_h: &str, p: u16| Some(std::net::SocketAddr::new(public_ip, p)))
+    }
+
     /// Start a proxy with a default allowlist for end-to-end CONNECT tests.
     /// Traffic is forwarded to the (fake) `upstream`; a public-IP resolver is
     /// injected so the SSRF/resolved-IP guard passes deterministically for
@@ -4451,9 +4458,6 @@ pub(crate) mod tests {
         allowed_domains_file: Option<PathBuf>,
         upstream: UpstreamProxy,
     ) -> ProxyHandle {
-        let public_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
-        let resolver: ResolverFn =
-            Arc::new(move |_h: &str, p: u16| Some(std::net::SocketAddr::new(public_ip, p)));
         start(ProxyOptions {
             port: 0,
             blocked_file: None,
@@ -4474,7 +4478,7 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(5),
             upstream: Some(upstream),
             upstream_no_proxy: Vec::new(),
-            resolver: Some(resolver),
+            resolver: Some(public_resolver()),
         })
         .expect("proxy start failed")
     }
@@ -6436,7 +6440,7 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(5),
             upstream: Some(upstream),
             upstream_no_proxy: Vec::new(),
-            resolver: None,
+            resolver: Some(public_resolver()),
         })
         .expect("proxy start failed")
     }
@@ -6784,9 +6788,10 @@ pub(crate) mod tests {
         drop(dead);
         let upstream = UpstreamProxy::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
 
+        // An IP literal resolves without DNS: the probe has no injected resolver.
         let err = probe_dial(
             &NetPolicy::default(),
-            "api.github.com",
+            "203.0.113.7",
             443,
             Some(&upstream),
             &[],
@@ -6806,7 +6811,7 @@ pub(crate) mod tests {
             vec![443],
             None,
             Vec::new(),
-            None,
+            Some(public_resolver()),
         );
         let resp = {
             use std::io::{Read as _, Write as _};
@@ -7240,7 +7245,7 @@ pub(crate) mod tests {
             vec![443, 80],
             None,
             Vec::new(),
-            None,
+            Some(public_resolver()),
         );
 
         let status = proxy_connect(proxy.port, "example.com:443");
@@ -7267,7 +7272,7 @@ pub(crate) mod tests {
             vec![443, 80],
             None,
             Vec::new(),
-            None,
+            Some(public_resolver()),
         );
 
         let status = proxy_connect(proxy.port, "example.com:443");
