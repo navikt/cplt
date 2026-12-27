@@ -9103,7 +9103,7 @@ fn assemble_sandbox(
     );
 
     if !opts.inspect_only {
-        sandbox::ensure_podman_state_dirs(&sandbox_config);
+        sandbox::ensure_runtime_state_dirs(&sandbox_config);
     } else if opts.live_probes {
         note_dirs_a_launch_creates(&sandbox_config, resolved.readonly_host_tool_paths);
     }
@@ -9480,7 +9480,7 @@ fn build_sandbox_config<'a>(
 /// grants: say so instead of reporting a policy no launch builds (#1227).
 fn note_dirs_a_launch_creates(config: &sandbox::SandboxConfig, readonly_host_tool_paths: bool) {
     let mut missing = sandbox::missing_split_tool_dirs(config.home_dir, readonly_host_tool_paths);
-    missing.extend(sandbox::missing_podman_state_dirs(config));
+    missing.extend(sandbox::missing_runtime_state_dirs(config));
     if let Some(msg) = dirs_a_launch_creates_message(&missing) {
         ui::info(&msg);
     }

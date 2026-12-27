@@ -197,7 +197,7 @@ pub(crate) use exec::which_binary;
 // Landlock policy types — cross-platform for testing.
 pub use landlock_mod::{
     FsAccess, FsRule, LandlockPolicy, NetRule, blocked_syscall_names, describe_policy,
-    ensure_podman_state_dirs, generate_policy, missing_podman_state_dirs,
+    ensure_runtime_state_dirs, generate_policy, missing_runtime_state_dirs,
 };
 // Kernel capability probe — used by integration tests (securityfs is
 // root-only on some hosts, so tests cannot read abi_version from there).
@@ -4948,6 +4948,7 @@ fn bwrap_plan(
         config.extra_deny,
         &socket_masks,
         &credential_links,
+        &landlock_mod::pnpm_lock_dirs(config),
         config.scratch_dir,
         create_mask_placeholder,
     );

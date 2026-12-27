@@ -194,6 +194,16 @@ if sys.platform.startswith("linux"):
     rt = os.environ.get("XDG_RUNTIME_DIR")
     if rt:
         print("RTBUS:" + str(reach(rt + "/bus")), flush=True)
+        # pnpm 12's lock dirs (#1347): usable, and all there is in there.
+        import fcntl
+        for d in ("pnpm-dir-locks", "pnpm-store-operation-locks"):
+            try:
+                f = open("%s/%s-%d/probe.lock" % (rt, d, os.getuid()), "w")
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                print("LOCK:" + d, flush=True)
+            except OSError as x:
+                print("NOLOCK:%s %s" % (d, x), flush=True)
+        print("RTLS:" + ",".join(sorted(os.listdir(rt))), flush=True)
     print("TMP:" + ",".join(sorted(os.listdir("/tmp"))), flush=True)
     if "{session_bus}":
         print("SESSBUS:" + str(reach("{session_bus}")), flush=True)
@@ -300,6 +310,21 @@ if sys.platform.startswith("linux"):
                 assert!(
                     stdout.contains("RTBUS:False"),
                     "session bus reachable: {stdout}"
+                );
+                // SAFETY: getuid() takes no arguments and always succeeds.
+                let uid = unsafe { libc::getuid() };
+                let names = ["pnpm-dir-locks", "pnpm-store-operation-locks"];
+                let dirs = names.map(|d| format!("{d}-{uid}"));
+                for (name, dir) in names.iter().zip(&dirs) {
+                    assert!(stdout.contains(&format!("LOCK:{name}\n")), "{stdout}");
+                    assert!(
+                        fake_rt.join(dir).join("probe.lock").exists(),
+                        "host pnpm must see the same lock file"
+                    );
+                }
+                assert!(
+                    stdout.contains(&format!("RTLS:{}\n", dirs.join(","))),
+                    "only the lock dirs may show in the runtime dir: {stdout}"
                 );
             }
             let tmp = stdout
