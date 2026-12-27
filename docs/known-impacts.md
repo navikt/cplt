@@ -26,7 +26,7 @@ in PATH. Check the selected path with `cplt doctor --verbose`, then launch
 ## Gradle, Maven and Yarn homes are read-only outside their caches
 
 Inside cplt, `~/.gradle` and `~/.m2` are read-only except for the
-directories a build fills: `caches/`, `wrapper/`, `native/`, `daemon/`,
+directories a build fills: `caches/`, `wrapper/`, `native/`,
 `.tmp/`, `notifications/` and `workers/` under `~/.gradle`, and `repository/` and `wrapper/` under `~/.m2`.
 `~/.yarn` is read-only except `berry/`. Host builds run or obey the other
 files there (`init.d/`, `init.gradle`, `gradle.properties`, `settings.xml`,
@@ -63,6 +63,48 @@ ignores the failed write of `_update-notifier-last-checked` in the root, so
 `npm install` and `npx` work as before. cplt creates `~/.npm`, `~/.gradle`,
 `~/.m2` and `~/.yarn` and their writable subdirectories before launch, since
 the sandbox cannot.
+
+## Gradle keeps its own daemon registry inside cplt (behaviour change)
+
+Gradle daemons started inside cplt and daemons started outside it no longer
+share a registry, so neither side reuses the other's daemon:
+
+- `~/.gradle/daemon` (registry and daemon logs), and `daemon/` under a
+  `GRADLE_USER_HOME` set at launch, belong to the host. The sandbox cannot
+  write there, and on macOS, and on Linux with bubblewrap, it cannot read
+  there either. This holds with `allow.read` or `allow.write` on `~/.gradle`.
+- Inside, cplt sets `-Dorg.gradle.daemon.registry.base` through `GRADLE_OPTS`
+  and `JAVA_TOOL_OPTIONS`. The directory is in the scratch dir, so the registry
+  and its logs go away with the session. With `--no-scratch-dir` it is under
+  `.tmp/` in the Gradle user home. A `GRADLE_OPTS` you already have is kept,
+  and a value that sets the property itself wins.
+
+The first build in each session starts a new daemon. Caches, the wrapper,
+native libraries, init scripts and `gradle.properties` work as before.
+
+A build fails only when both variables are replaced inside the sandbox, for
+example by a project's `.envrc` or mise config:
+
+```
+Could not create service of type DaemonDir using DaemonRegistryServices.createDaemonDir().
+```
+
+Append to `GRADLE_OPTS` there instead of replacing it, or put the property back:
+
+```sh
+export GRADLE_OPTS="$GRADLE_OPTS -Dorg.gradle.daemon.registry.base=$TMPDIR/gradle-daemon"
+```
+
+A program that starts Gradle through the Tooling API reads only
+`JAVA_TOOL_OPTIONS`. With `--pass-env JAVA_TOOL_OPTIONS`, add the property to
+your own value.
+
+**Linux without bubblewrap:** Landlock cannot hide a directory inside
+`~/.gradle`, which builds must read, so `daemon/` is read-only there but still
+readable. When `allow_localhost_any` is on and the directory has content, cplt
+says so at launch. Install bubblewrap, or run `gradle --stop` outside cplt
+first. A host registry that you moved with `org.gradle.daemon.registry.base` is
+not covered on any platform; add that directory to `deny.paths`.
 
 ## Subscriptions and self-update ignore `~/.curlrc` (behaviour change)
 
@@ -1022,7 +1064,7 @@ Localhost outbound is blocked by default on macOS, so sandboxed processes cannot
 | ------------------------------ | ----------------- | ---------------------------------------------------- |
 | `npm install` (registry)       | ✅ Works           | Uses HTTPS to `registry.npmjs.org:443`               |
 | `gradle build` (Maven Central) | ✅ Works           | Uses HTTPS to `repo1.maven.org:443`                  |
-| Gradle daemon (ephemeral port) | ❌ Blocked         | Use `--allow-localhost-any` (daemon uses random ports) |
+| Gradle daemon (ephemeral port) | ❌ Blocked         | Use `--allow-localhost-any` (daemon uses random ports). Daemons are [not shared with the host](#gradle-keeps-its-own-daemon-registry-inside-cplt-behaviour-change) |
 | Gradle/JVM startup (native libs)| ❌ Blocked        | Use scratch dir (default) or `--allow-tmp-exec`, see [JVM note](#temp-dir-execution-go-test-mise-node-gyp) |
 | Local PostgreSQL (`:5432`)     | ❌ Blocked         | Use `--allow-localhost 5432`                         |
 | Local Redis (`:6379`)          | ❌ Blocked         | Use `--allow-localhost 6379`                         |
@@ -1520,7 +1562,7 @@ So the only rule that would match these workers is `*:*`, which allows every out
 
 The same gap applies to the **proxy** settings cplt injects. The init script forwards `http(s).proxyHost`/`proxyPort`/`nonProxyHosts` from the daemon into `Test` and `JavaExec` forks alongside `preferIPv4Stack`, but `WorkerExecutor` forks are out of reach for the same reason: a worker that fetches anything connects directly and does not appear in the proxy log.
 
-One more case worth knowing: a **Gradle daemon started outside cplt and then reused inside** is not proxied either. `JAVA_TOOL_OPTIONS` is not part of Gradle's daemon-compatibility check, so an existing daemon can be reused without ever having seen the proxy properties. Use `--no-daemon`, or let the first daemon start inside cplt.
+A Gradle daemon started outside cplt never saw the proxy properties. Gradle inside cplt does not look for one, because it [keeps its own daemon registry](#gradle-keeps-its-own-daemon-registry-inside-cplt-behaviour-change) and starts its first daemon inside.
 
 **Workaround until the plugin propagates the environment:** run the affected tasks outside cplt, and keep the rest of the build inside.
 
