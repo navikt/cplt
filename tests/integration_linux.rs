@@ -2709,6 +2709,67 @@ print('BIND_OK')
         );
     }
 
+    /// #1348: the clipboard and browser settings do nothing on Linux, and a
+    /// launch says so when the user set one, by flag or in config.
+    #[test]
+    fn inert_clipboard_and_browser_settings_are_said_at_launch() {
+        require_landlock!();
+        let project = create_test_project();
+        // cplt refuses a CPLT_CONFIG inside the project.
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = config_dir.path().join("config.toml");
+        fs::write(&config, "[sandbox]\nallow_browser = true\n").unwrap();
+        let stderr = |flags: &[&str], config: Option<&Path>| {
+            let mut cmd = cplt_cmd();
+            if let Some(c) = config {
+                cmd.env("CPLT_CONFIG", c);
+            }
+            let out = cmd
+                .args(["--print-profile", "--project-dir"])
+                .arg(project.path())
+                .args(flags)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{err}");
+            err
+        };
+        let quiet = stderr(&[], None);
+        assert!(!quiet.contains("No effect on Linux"), "{quiet}");
+        // Nor does the sign-in hint suggest the flag this warns about.
+        let hint = stderr(&["--agent", "antigravity"], None);
+        assert!(hint.contains("copy the sign-in link"), "{hint}");
+        assert!(!hint.contains("--allow-browser"), "{hint}");
+        for (flags, config, want) in [
+            (&["--allow-clipboard"][..], None, "sandbox.deny_clipboard"),
+            (&["--allow-browser"][..], None, "sandbox.allow_browser"),
+            (&[][..], Some(config.as_path()), "sandbox.allow_browser"),
+        ] {
+            let err = stderr(flags, config);
+            assert!(
+                err.contains(&format!("No effect on Linux: {want}")),
+                "{err}"
+            );
+        }
+        // Nor may the launch summary list the inert setting as a grant.
+        for launch in [
+            &["--agent", "shell", "--", "-c", "true"][..],
+            &["exec", "--", "true"],
+        ] {
+            let out = cplt_cmd()
+                .args(["--yes", "--no-validate", "--no-quiet", "--verbose"])
+                .args(["--allow-browser", "--project-dir"])
+                .arg(project.path())
+                .args(launch)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{launch:?}: {err}");
+            assert!(err.contains("Project:"), "{launch:?}, no summary: {err}");
+            assert!(!err.contains("Browser:"), "{launch:?}: {err}");
+        }
+    }
+
     // ── E2E project workflow tests ────────────────────────────────
 
     #[test]
