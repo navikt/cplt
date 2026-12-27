@@ -2669,6 +2669,44 @@ print('BIND_OK')
         );
     }
 
+    /// #1348: the clipboard and browser settings do nothing on Linux, and a
+    /// launch says so when the user set one, by flag or in config.
+    #[test]
+    fn inert_clipboard_and_browser_settings_are_said_at_launch() {
+        require_landlock!();
+        let project = create_test_project();
+        let config = project.path().join("cplt-test-config.toml");
+        fs::write(&config, "[sandbox]\nallow_browser = true\n").unwrap();
+        let stderr = |flags: &[&str], config: Option<&Path>| {
+            let mut cmd = cplt_cmd();
+            if let Some(c) = config {
+                cmd.env("CPLT_CONFIG", c);
+            }
+            let out = cmd
+                .args(["--print-profile", "--project-dir"])
+                .arg(project.path())
+                .args(flags)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{err}");
+            err
+        };
+        let quiet = stderr(&[], None);
+        assert!(!quiet.contains("No effect on Linux"), "{quiet}");
+        for (flags, config, want) in [
+            (&["--allow-clipboard"][..], None, "sandbox.deny_clipboard"),
+            (&["--allow-browser"][..], None, "sandbox.allow_browser"),
+            (&[][..], Some(config.as_path()), "sandbox.allow_browser"),
+        ] {
+            let err = stderr(flags, config);
+            assert!(
+                err.contains(&format!("No effect on Linux: {want}")),
+                "{err}"
+            );
+        }
+    }
+
     // ── E2E project workflow tests ────────────────────────────────
 
     #[test]

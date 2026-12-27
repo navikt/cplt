@@ -4559,9 +4559,15 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
             && active_agent.oauth_needs_browser()
             && !resolved.allow_browser
         {
+            // --allow-browser does nothing on Linux (#1348).
+            let how = if cfg!(target_os = "linux") {
+                "If you are prompted, copy the sign-in link into your browser; cplt \
+                 cannot open one on Linux."
+            } else {
+                "Add --allow-browser if you are prompted to sign in."
+            };
             ui::warn(&format!(
-                "{} signs in through a browser. Add --allow-browser if you are \
-                 prompted to sign in.",
+                "{} signs in through a browser. {how}",
                 active_agent.display_name()
             ));
         }
@@ -8620,6 +8626,34 @@ fn create_playwright_socket_dir(
         .map_err(|error| anyhow::anyhow!("Cannot create Playwright socket dir: {error}"))
 }
 
+/// #1348: the clipboard and browser settings act on macOS only, and both
+/// defaults are off, so either one here was set by the user.
+#[cfg(any(target_os = "linux", test))]
+fn inert_login_settings_warning(deny_clipboard: bool, allow_browser: bool) -> Option<String> {
+    let set: Vec<&str> = [
+        (
+            !deny_clipboard,
+            "sandbox.deny_clipboard = false (--allow-clipboard)",
+        ),
+        (
+            allow_browser,
+            "sandbox.allow_browser = true (--allow-browser)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    if set.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "No effect on Linux: {}. The agent has no clipboard or browser there. To open a \
+         login link, select it in the terminal (hold Shift while dragging) and paste it \
+         into your browser. See docs/known-impacts.md.",
+        set.join(", ")
+    ))
+}
+
 /// Assemble the sandbox for this run: scratch dir, agent config dirs, session
 /// brief, optional Gradle hook, optional proxy, and the compiled profile.
 ///
@@ -8753,6 +8787,12 @@ fn assemble_sandbox(
             "proxy.netns has no effect on macOS: Seatbelt already pins the agent's \
              network to the proxy.",
         );
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(line) =
+        inert_login_settings_warning(resolved.deny_clipboard, resolved.allow_browser)
+    {
+        ui::warn(&line);
     }
     #[cfg(target_os = "macos")]
     if resolved.allow_rootless_docker && !resolved.allow_docker {
@@ -17537,6 +17577,19 @@ mod tests {
         assert!(super::prompt_forced(false, true));
         assert!(!super::prompt_forced(true, true));
         assert!(!super::prompt_forced(false, false));
+    }
+
+    /// #1348: names only the settings the user turned on; silent on defaults.
+    #[test]
+    fn inert_login_settings_are_named_only_when_set() {
+        let warn = super::inert_login_settings_warning;
+        assert_eq!(warn(true, false), None);
+        for (deny_clipboard, allow_browser) in [(false, false), (true, true), (false, true)] {
+            let w = warn(deny_clipboard, allow_browser).unwrap();
+            assert!(w.starts_with("No effect on Linux: sandbox."), "{w}");
+            assert_eq!(w.contains("--allow-clipboard"), !deny_clipboard, "{w}");
+            assert_eq!(w.contains("--allow-browser"), allow_browser, "{w}");
+        }
     }
 
     /// #1227: check names the dirs it probed without, and stays quiet otherwise.
