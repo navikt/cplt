@@ -776,6 +776,16 @@ pub(crate) fn build_bwrap_args(
         args.extend(["--tmpfs".to_string(), dir_str]);
     }
 
+    // ── pnpm's store lock dir, back inside the masked runtime dir (#1347) ──
+    for dir in deny_masks
+        .lock_dirs
+        .iter()
+        .filter_map(|d| nofollow_bind_path(d))
+    {
+        let d = dir.to_string_lossy().into_owned();
+        args.extend(["--bind".to_string(), d.clone(), d]);
+    }
+
     // ── Grants inside a masked credential directory, bound back (#551) ──
     // A per-file `allow.read ~/.ssh/known_hosts`, or the `--allow-gpg-signing`
     // files in a linked `~/.gnupg`, would otherwise vanish under the tmpfs.
@@ -981,6 +991,9 @@ pub(crate) struct DenyMasks {
     credential_dirs: Vec<(PathBuf, PathBuf)>,
     /// The user's deny paths, canonical. Nothing under one is bound back.
     user_denied: Vec<PathBuf>,
+    /// pnpm's store lock dir when a built-in socket mask covers it, bound back
+    /// after the mask.
+    lock_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1060,6 +1073,11 @@ impl DenyMasks {
 /// One that cannot be masked is not put in `skipped`, which reports the
 /// user's deny paths; the caller asks [`DenyMasks::covers`] and warns itself.
 ///
+/// `lock_dirs` holds pnpm's store lock dir (#1347). One hidden only because
+/// the MCP broker masks the runtime dir above it is bound back; nothing else
+/// in there is.
+/// Not one that holds a masked socket: the bind would show it again.
+///
 /// Without `create` the placeholder is only named, never created or touched:
 /// inspect-only runs write nothing to the host (#1198), and
 /// [`test_functionality`] probes without it. The caller decides, because only
@@ -1070,6 +1088,7 @@ pub(crate) fn plan_deny_masks(
     extra_deny: &[PathBuf],
     socket_masks: &[PathBuf],
     credentials: &[CredentialLink],
+    lock_dirs: &[PathBuf],
     scratch_dir: Option<&Path>,
     create: bool,
 ) -> DenyMasks {
@@ -1215,6 +1234,17 @@ pub(crate) fn plan_deny_masks(
         .map(|l| (l.named.clone(), l.target.clone()))
         .collect();
 
+    let lock_dirs = lock_dirs
+        .iter()
+        .filter(|d| {
+            kept_dirs
+                .iter()
+                .any(|k| d.starts_with(k) && socket_canon.contains(k))
+                && !socket_canon.iter().any(|s| s.starts_with(d))
+        })
+        .cloned()
+        .collect();
+
     DenyMasks {
         dirs: kept_dirs,
         files,
@@ -1227,6 +1257,7 @@ pub(crate) fn plan_deny_masks(
         placeholder_error,
         credential_dirs,
         user_denied: user_canon,
+        lock_dirs,
     }
 }
 
@@ -1238,7 +1269,14 @@ pub(crate) fn build_deny_masks(
     credentials: &[CredentialLink],
     scratch_dir: Option<&Path>,
 ) -> DenyMasks {
-    plan_deny_masks(extra_deny, socket_masks, credentials, scratch_dir, true)
+    plan_deny_masks(
+        extra_deny,
+        socket_masks,
+        credentials,
+        &[],
+        scratch_dir,
+        true,
+    )
 }
 
 const MASK_PLACEHOLDER: &str = "deny-mask";
@@ -3934,6 +3972,7 @@ mod tests {
             std::slice::from_ref(&secret),
             &[],
             &[],
+            &[],
             Some(&scratch),
             false,
         );
@@ -3971,6 +4010,7 @@ mod tests {
             std::slice::from_ref(&secret),
             &[],
             &[],
+            &[],
             Some(&scratch),
             false,
         );
@@ -3988,6 +4028,7 @@ mod tests {
         symlink(&victim, scratch2.join(MASK_PLACEHOLDER)).expect("planted file link");
         plan_deny_masks(
             std::slice::from_ref(&secret),
+            &[],
             &[],
             &[],
             Some(&scratch2),
@@ -4341,6 +4382,57 @@ mod tests {
             2,
             "both sockets are covered by the ancestor tmpfs"
         );
+    }
+
+    /// #1347: the MCP broker masks the whole runtime dir. pnpm's lock dirs are
+    /// bound back after that mask; nothing else in it is, a lock dir holding a
+    /// masked socket is not, and neither is one swapped for a link.
+    #[test]
+    fn pnpm_lock_dirs_are_bound_back_after_the_runtime_dir_mask() {
+        let base = non_tmp_tempdir();
+        let rt = base.path().canonicalize().unwrap().join("rt");
+        let locks = [rt.join("store"), rt.join("dir")];
+        let grant = rt.join("user-grant");
+        for d in locks.iter().chain([&grant]) {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rules: Vec<FsRule> = locks
+            .iter()
+            .chain([&grant])
+            .map(|d| writable_rule(&d.to_string_lossy()))
+            .collect();
+        // Paths mounted after the runtime dir's tmpfs.
+        let after = |user: &[PathBuf], sockets: &[PathBuf]| {
+            let masks = plan_deny_masks(user, sockets, &[], &locks, None, false);
+            let args = build_bwrap_args(&rules, Overlays::default(), &masks);
+            let rt = rt.to_string_lossy();
+            let at = args
+                .windows(2)
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == rt)
+                .expect("the runtime dir is masked");
+            args[at + 2..].to_vec()
+        };
+        let bind = |d: &Path| {
+            let d = d.to_string_lossy().into_owned();
+            ["--bind".to_string(), d.clone(), d]
+        };
+        let sockets = [rt.clone()];
+        assert_eq!(
+            after(&[], &sockets),
+            [bind(&locks[0]), bind(&locks[1])].concat()
+        );
+        assert!(
+            after(std::slice::from_ref(&rt), &[]).is_empty(),
+            "only cplt's own mask is opened"
+        );
+
+        let bus = locks[0].join("bus");
+        std::fs::write(&bus, "").unwrap();
+        assert_eq!(after(&[], &[rt.clone(), bus]), bind(&locks[1]));
+
+        std::fs::remove_dir(&locks[1]).unwrap();
+        std::os::unix::fs::symlink(&grant, &locks[1]).unwrap();
+        assert_eq!(after(&[], &sockets), bind(&locks[0]));
     }
 
     #[test]

@@ -597,22 +597,47 @@ fn podman_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
     }
 }
 
-/// Create the Podman state dirs [`generate_policy`] grants. A rule on a
+/// The pnpm lock dir this launch grants, if any ([`policy::linux_pnpm_lock_dirs`]).
+/// Not one that touches a deny path, which Landlock could not carve back out, or
+/// cplt's own state, where a write grant would refuse the launch.
+pub(crate) fn pnpm_lock_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let state = policy::cplt_state_dirs(config.home_dir);
+    let closed: Vec<&PathBuf> = state.iter().flatten().chain(config.extra_deny).collect();
+    let mut dirs = policy::linux_pnpm_lock_dirs(
+        policy::current_uid(),
+        policy::xdg_runtime_dir_env().as_deref(),
+    );
+    dirs.retain(|d| !closed.iter().any(|c| super::overlaps_state(d, c)));
+    dirs
+}
+
+/// The dirs in the runtime dir a launch creates before it grants them.
+fn runtime_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
+    let mut dirs = podman_state_dirs(config);
+    dirs.extend(pnpm_lock_dirs(config));
+    dirs
+}
+
+/// Create the Podman and pnpm dirs [`generate_policy`] grants. A rule on a
 /// missing path is skipped and bwrap drops its bind, so a first
-/// `podman --remote` could not create `libpod/` in the read-only runtime dir.
-/// Made the way Podman would (0700, never through a link, never the runtime
+/// `podman --remote` could not create `libpod/` in the read-only runtime dir,
+/// nor pnpm its store lock dir (#1347).
+/// Made the way they would (0700, never through a link, never the runtime
 /// dir itself). Launch only, before the policy: inspect writes nothing (#1198).
-pub fn ensure_podman_state_dirs(config: &super::SandboxConfig) {
-    for dir in podman_state_dirs(config) {
+pub fn ensure_runtime_state_dirs(config: &super::SandboxConfig) {
+    for dir in runtime_state_dirs(config) {
         use std::os::unix::fs::DirBuilderExt as _;
         let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
     }
 }
 
-/// The Podman state dirs [`ensure_podman_state_dirs`] would create. For
+/// The dirs [`ensure_runtime_state_dirs`] would create. For
 /// `cplt check`, which must not write the host (#1227).
-pub fn missing_podman_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
-    podman_state_dirs(config)
+pub fn missing_runtime_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
+    runtime_state_dirs(config)
         .into_iter()
         .filter(|d| d.symlink_metadata().is_err())
         .collect()
@@ -1251,6 +1276,21 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
             // (`$XDG_RUNTIME_DIR/docker.sock -> /run/docker.sock`) swapped in
             // after the policy was built must fail closed, not move the grant.
             nofollow: docker == policy::DockerAccess::Rootless,
+            path,
+            access: FsAccess {
+                read: true,
+                write: true,
+                execute: false,
+                ioctl: false,
+                create_dirs: false,
+            },
+        });
+    }
+    // The runtime dir itself stays read-only, so the lock dir cannot be
+    // renamed or swapped from inside.
+    for path in pnpm_lock_dirs(config) {
+        fs_rules.push(FsRule {
+            nofollow: true,
             path,
             access: FsAccess {
                 read: true,
@@ -3865,6 +3905,78 @@ mod tests {
             );
         }
         assert!(!profile.join("libpod").exists(), "no libpod/ made in it");
+    }
+
+    /// #1347: a launch creates pnpm's store lock dir (0700) and grants exactly
+    /// that, read+write and nofollow. The runtime dir gets no write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pnpm_lock_dirs_are_created_and_granted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let project = PathBuf::from("/fake/user/project");
+        let home = tempfile::tempdir().unwrap();
+        let rt = tempfile::tempdir().unwrap();
+        let root = rt.path().canonicalize().unwrap();
+        temp_env::with_var("XDG_RUNTIME_DIR", Some(&root), || {
+            let config = test_config(&project, home.path());
+            let missing = missing_runtime_state_dirs(&config);
+            assert_eq!(missing.len(), 1, "{missing:?}");
+            assert!(missing.iter().all(|d| !d.exists()), "inspect creates none");
+            ensure_runtime_state_dirs(&config);
+            assert!(missing_runtime_state_dirs(&config).is_empty());
+
+            let policy = generate_policy(&config);
+            for dir in &missing {
+                let mode = dir.symlink_metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+                let rule = policy
+                    .fs_rules
+                    .iter()
+                    .find(|r| r.path == *dir)
+                    .expect("the lock dir should be granted");
+                assert!(rule.access.read && rule.access.write && rule.nofollow);
+                assert!(!rule.access.execute && !rule.access.ioctl && !rule.access.create_dirs);
+            }
+            assert!(
+                !policy.fs_rules.iter().any(|r| r.access.write
+                    && root.starts_with(&r.path)
+                    && r.path != Path::new("/tmp")),
+                "the runtime dir itself must not be writable"
+            );
+        });
+    }
+
+    /// A deny path at, above or inside a lock dir wins, and so does cplt's own
+    /// state: a write grant there would refuse a launch that works today.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pnpm_lock_dirs_yield_to_deny_paths_and_cplt_state() {
+        let project = PathBuf::from("/fake/user/project");
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".config/cplt/run");
+        let rt = home.path().join("rt");
+        for d in [&state, &rt] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let lock = format!("pnpm-store-operation-locks-{}", policy::current_uid());
+        let granted = |xdg: &Path, deny: &[PathBuf]| {
+            temp_env::with_vars(
+                [
+                    ("XDG_RUNTIME_DIR", Some(xdg.as_os_str())),
+                    ("XDG_CONFIG_HOME", None),
+                ],
+                || {
+                    let mut config = test_config(&project, home.path());
+                    config.extra_deny = deny;
+                    pnpm_lock_dirs(&config).len()
+                },
+            )
+        };
+        assert_eq!(granted(&rt, &[]), 1, "control");
+        assert_eq!(granted(&rt, std::slice::from_ref(&rt)), 0);
+        assert_eq!(granted(&rt, &[rt.join(&lock)]), 0);
+        assert_eq!(granted(&rt, &[rt.join(&lock).join("x")]), 0);
+        assert_eq!(granted(&state, &[]), 0);
     }
 
     /// `~/.testcontainers.properties` is read-only under `--allow-docker` (#209).

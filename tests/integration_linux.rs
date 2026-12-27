@@ -2380,6 +2380,60 @@ else:
         );
     }
 
+    /// #1347: pnpm 12 takes `flock`s on files in its store lock dir under
+    /// `$XDG_RUNTIME_DIR`. That works, with and without bubblewrap, and the
+    /// files land on the host, where host pnpm looks. The runtime dir itself
+    /// stays read-only, so the dir cannot be renamed. `pnpm-dir-locks`, which
+    /// guards more than the store, stays read-only too.
+    #[test]
+    fn pnpm_store_lock_dir_is_writable_and_the_runtime_dir_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        require_landlock!();
+        let root = home_dir().join(format!(".cplt-test-pnpm-locks-{}", std::process::id()));
+        let _cleanup = RemoveDirOnDrop(Some(root.clone()));
+        let project = create_test_project();
+        let script = r#"
+            for d in pnpm-store-operation-locks pnpm-dir-locks; do
+                f="$XDG_RUNTIME_DIR/$d-$(id -u)"
+                mkdir -p "$f" && flock "$f/probe.lock" true 2>/dev/null && echo "LOCKED $d"
+                mv "$f" "$f.moved" 2>/dev/null && echo "MOVED $d"
+            done
+            mkdir "$XDG_RUNTIME_DIR/other" 2>/dev/null && echo OTHER
+            echo done
+        "#;
+        // SAFETY: getuid() takes no arguments and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        let modes: &[&str] = if bwrap_available() {
+            &["--no-bubblewrap", "--use-bubblewrap"]
+        } else {
+            assert!(
+                !require_sandbox_enforced(),
+                "Bubblewrap required by CPLT_TEST_REQUIRE_SANDBOX but unavailable"
+            );
+            &["--no-bubblewrap"]
+        };
+        for mode in modes {
+            let xdg = root.join(mode);
+            fs::create_dir_all(&xdg).unwrap();
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+            // As host pnpm leaves it, so that only the grant is missing.
+            fs::create_dir(xdg.join(format!("pnpm-dir-locks-{uid}"))).unwrap();
+            let (_, out, err) = run_sandboxed_with_flags_env(
+                project.path(),
+                &[mode],
+                &[("XDG_RUNTIME_DIR", xdg.as_path())],
+                script,
+            );
+            assert_eq!(
+                out.lines().collect::<Vec<_>>(),
+                ["LOCKED pnpm-store-operation-locks", "done"],
+                "{mode}\nstderr: {err}"
+            );
+            let f = xdg.join(format!("pnpm-store-operation-locks-{uid}/probe.lock"));
+            assert!(f.exists(), "{mode}: {} is not on the host", f.display());
+        }
+    }
+
     #[test]
     fn abi_v9_gates_unix_socket_connect_without_bwrap() {
         // Kernel 7.1+ only. Deliberately NOT `require_landlock!(9)`: that
