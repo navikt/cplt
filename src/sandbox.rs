@@ -4233,9 +4233,38 @@ fn hidden_by_private_mount(path: &Path, rules: &[landlock_mod::FsRule]) -> bool 
             .any(|r| path.starts_with(&r.path))
 }
 
+/// `allow.exec` grants for Windows programs, which cannot start while
+/// bubblewrap hides the WSL interop sockets (#1349).
+///
+/// shortcut: finds grants on `/mnt/<drive>` and `.exe` files, not a directory
+/// elsewhere that holds one. Look inside when someone reports it.
+#[cfg(any(target_os = "linux", test))]
+fn windows_exec_grants_warning(exec: &[PathBuf], interop_hidden: bool) -> Option<String> {
+    if !interop_hidden {
+        return None;
+    }
+    let grants: Vec<String> = exec
+        .iter()
+        .filter(|p| {
+            // The join makes a grant of the drive itself, `/mnt/c`, count.
+            crate::agent::is_windows_interop_path(&p.join("x"))
+                || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        })
+        .map(|p| strip_control(&p.display().to_string()))
+        .collect();
+    (!grants.is_empty()).then(|| {
+        format!(
+            "allow.exec cannot start Windows programs in this run: {}. Bubblewrap hides the \
+             WSL interop socket they need. Run them from a terminal outside cplt. See \
+             docs/known-impacts.md.",
+            grants.join(", ")
+        )
+    })
+}
+
 /// Env-derived text (paths, bwrap's error) without control characters, for
 /// a line printed to the terminal.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn strip_control(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '?' } else { c })
@@ -5851,6 +5880,12 @@ fn prepare_impl(
         bwrap_wrapper.is_some().then_some(&deny_masks),
         deny_masks.socket_mask_count(),
     );
+    let interop_hidden = bwrap_wrapper.is_some()
+        && crate::agent::is_wsl()
+        && deny_masks.covers(Path::new("/run/WSL"));
+    if let Some(warning) = windows_exec_grants_warning(config.extra_exec, interop_hidden) {
+        ui::warn(&warning);
+    }
 
     // #386: a configured deny the backend cannot honour refuses the launch
     // when `sandbox.refuse_unenforced` is on (new configs); unset keeps the
@@ -6345,6 +6380,19 @@ mod tests {
             &[rule("/tmp/ro", false)]
         ));
         assert_eq!(strip_control("a\x1b[31mb\nc"), "a?[31mb?c");
+    }
+
+    #[test]
+    fn windows_exec_grants_are_named_only_while_interop_is_hidden() {
+        let grants = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+        for path in ["/mnt/c", "/mnt/c/tools", "/opt/tool.exe", "/opt/TOOL.EXE"] {
+            let exec = grants(&["/opt/homebrew", path]);
+            let warning = windows_exec_grants_warning(&exec, true).unwrap();
+            assert!(warning.contains(&format!("run: {path}. ")), "{warning}");
+            assert_eq!(windows_exec_grants_warning(&exec, false), None);
+        }
+        let ordinary = grants(&["/mnt/data/tools", "/mnt/wsl/tools", "/opt/exe"]);
+        assert_eq!(windows_exec_grants_warning(&ordinary, true), None);
     }
 
     #[test]

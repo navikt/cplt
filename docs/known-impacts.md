@@ -1200,7 +1200,9 @@ All of these already failed on `unshare` before this change. A namespace created
 
 ## Windows programs do not start from the sandbox (WSL2)
 
-WSL starts a Windows program by asking a server behind a socket in `/run/WSL`. That program runs as your Windows user, outside the sandbox, so cplt hides `/run/WSL` when bubblewrap is active ([#1349](https://github.com/navikt/cplt/issues/1349)). An `.exe` run by the agent then fails, also one you granted with `allow.exec`. No key turns this off. Run Windows programs from a terminal outside cplt.
+WSL starts a Windows program by asking a server behind a socket in `/run/WSL`. That program runs as your Windows user, outside the sandbox, so cplt hides `/run/WSL` when bubblewrap is active ([#1349](https://github.com/navikt/cplt/issues/1349)). An `.exe` run by the agent then fails. That includes one in the project directory, which needs no grant, and one you granted with `allow.exec`; cplt warns at launch when a grant is on a Windows drive (`/mnt/c`) or is an `.exe` file. Run Windows programs from a terminal outside cplt.
+
+No key lifts only this. Below kernel 7.1, `sandbox.use_bubblewrap = false` does lift it, by turning off all of bubblewrap: the separate process, mount and IPC namespaces, the private `/tmp`, and every mount mask, including the ones that enforce `deny.paths` and hide the D-Bus, systemd and container sockets. The Windows programs an agent then starts run outside the sandbox with your Windows user's access. We do not recommend it.
 
 - **Without bubblewrap** the socket stays reachable below kernel 7.1, and an agent can start Windows programs. cplt warns at launch. Install bubblewrap and set `sandbox.use_bubblewrap = true`, or turn interop off with `[interop] enabled = false` in `/etc/wsl.conf`
 - See [SECURITY.md](../SECURITY.md), Linux limitation 5, for what the mask does not cover

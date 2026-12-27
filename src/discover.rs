@@ -741,8 +741,9 @@ pub const TOOLS_TO_CHECK: &[&str] = &[
 /// installs the win32 platform package into the Windows tree, which is exactly
 /// how a user ended up with a Copilot CLI that could not start (#271). The
 /// rest — build tools, language runtimes, the `app_dirs()` applications — are
-/// only warned about: running one starts a Windows process outside the sandbox,
-/// which is worth saying but is not a broken install.
+/// only warned about: one does not start from a bubblewrap session, and runs
+/// outside the sandbox without bubblewrap (#1349). Worth saying, but not a
+/// broken install.
 pub const WSL_CRITICAL_TOOLS: &[&str] = &["gh", "git", "node", "npm"];
 
 use crate::sandbox::app_dirs;
@@ -960,7 +961,8 @@ fn tool_lines(tools: &[ToolInfo], wsl: bool, home: &Path) -> (Vec<String>, bool)
             } else {
                 format!(
                     "  {}\u{26a0}{} {}: {} is a Windows install reached through WSL interop; \
-                     running it starts a Windows process, outside the sandbox.",
+                     it does not start from a bubblewrap session, and without bubblewrap it runs \
+                     outside the sandbox.",
                     ui::stdout_color(ui::YELLOW),
                     ui::stdout_color(ui::RESET),
                     tool.name,
@@ -3706,6 +3708,11 @@ mod wsl_tool_report_tests {
         assert!(
             lines[0].contains('\u{26a0}'),
             "expected a warning sign, got: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("does not start from a bubblewrap session"),
+            "got: {}",
             lines[0]
         );
     }

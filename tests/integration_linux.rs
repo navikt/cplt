@@ -2026,6 +2026,62 @@ except OSError as e:
             "SECURITY.md, Linux limitation 5, no longer matches.\n\
              stdout: {stdout}\nstderr: {stderr}"
         );
+
+        // A grant for a Windows program cannot work under the mask, and every
+        // launch path says so on stderr.
+        let tools = tempdir_outside_tmp();
+        let exe = tools.path().join("tool.EXE");
+        fs::write(&exe, "").unwrap();
+        for (bwrap, warns) in [("--use-bubblewrap", true), ("--no-bubblewrap", false)] {
+            for launch in [
+                &["--agent", "shell", "--", "-c", "true"][..],
+                &["exec", "--", "true"],
+                &["--print-profile"],
+            ] {
+                let out = cplt_cmd()
+                    .args(["--yes", "--no-validate", bwrap, "--project-dir"])
+                    .arg(project.path())
+                    .arg("--allow-exec")
+                    .arg(&exe)
+                    .args(launch)
+                    .env("HOME", home_dir())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{launch:?} {bwrap}: {stderr}");
+                let text = "allow.exec cannot start Windows programs";
+                assert_eq!(stderr.contains(text), warns, "{launch:?} {bwrap}: {stderr}");
+                assert!(!stdout.contains(text), "{launch:?} {bwrap}: {stdout}");
+            }
+        }
+    }
+
+    /// Off WSL a `.exe` grant is an ordinary file, also when a deny on `/run`
+    /// covers where the interop sockets would be.
+    #[test]
+    fn exe_grant_off_wsl_gets_no_windows_warning() {
+        require_landlock!();
+        if !bwrap_available() || cplt::agent::is_wsl() {
+            eprintln!("SKIPPED: needs bubblewrap and a host that is not WSL");
+            return;
+        }
+        let project = create_test_project();
+        let tools = tempdir_outside_tmp();
+        let exe = tools.path().join("tool.exe");
+        fs::write(&exe, "").unwrap();
+        let out = cplt_cmd()
+            .args(["--print-profile", "--use-bubblewrap", "--deny-path", "/run"])
+            .arg("--project-dir")
+            .arg(project.path())
+            .arg("--allow-exec")
+            .arg(&exe)
+            .env("HOME", home_dir())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("Windows programs"), "{stderr}");
     }
 
     /// A file deny is not a Secret Service boundary: below ABI v9 an agent
