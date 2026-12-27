@@ -776,7 +776,7 @@ pub(crate) fn build_bwrap_args(
         args.extend(["--tmpfs".to_string(), dir_str]);
     }
 
-    // ── pnpm's lock dirs, back inside the masked runtime dir (#1347) ──
+    // ── pnpm's store lock dir, back inside the masked runtime dir (#1347) ──
     for dir in deny_masks
         .lock_dirs
         .iter()
@@ -991,7 +991,8 @@ pub(crate) struct DenyMasks {
     credential_dirs: Vec<(PathBuf, PathBuf)>,
     /// The user's deny paths, canonical. Nothing under one is bound back.
     user_denied: Vec<PathBuf>,
-    /// pnpm's lock dirs under a built-in socket mask, bound back after it.
+    /// pnpm's store lock dir when a built-in socket mask covers it, bound back
+    /// after the mask.
     lock_dirs: Vec<PathBuf>,
 }
 
@@ -1072,8 +1073,9 @@ impl DenyMasks {
 /// One that cannot be masked is not put in `skipped`, which reports the
 /// user's deny paths; the caller asks [`DenyMasks::covers`] and warns itself.
 ///
-/// `lock_dirs` are pnpm's (#1347). One hidden only because the MCP broker
-/// masks the runtime dir above it is bound back; nothing else in there is.
+/// `lock_dirs` holds pnpm's store lock dir (#1347). One hidden only because
+/// the MCP broker masks the runtime dir above it is bound back; nothing else
+/// in there is.
 /// Not one that holds a masked socket: the bind would show it again.
 ///
 /// Without `create` the placeholder is only named, never created or touched:

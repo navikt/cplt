@@ -2324,12 +2324,13 @@ else:
         );
     }
 
-    /// #1347: pnpm 12 takes `flock`s on files in two dirs under
-    /// `$XDG_RUNTIME_DIR`. Those work, with and without bubblewrap; the runtime
-    /// dir itself stays read-only, so neither dir can be renamed or a third
-    /// one made. The files land on the host, where host pnpm looks.
+    /// #1347: pnpm 12 takes `flock`s on files in its store lock dir under
+    /// `$XDG_RUNTIME_DIR`. That works, with and without bubblewrap, and the
+    /// files land on the host, where host pnpm looks. The runtime dir itself
+    /// stays read-only, so the dir cannot be renamed. `pnpm-dir-locks`, which
+    /// guards more than the store, stays read-only too.
     #[test]
-    fn pnpm_lock_dirs_are_writable_and_the_runtime_dir_is_not() {
+    fn pnpm_store_lock_dir_is_writable_and_the_runtime_dir_is_not() {
         use std::os::unix::fs::PermissionsExt as _;
         require_landlock!();
         let root = home_dir().join(format!(".cplt-test-pnpm-locks-{}", std::process::id()));
@@ -2338,7 +2339,7 @@ else:
         let script = r#"
             for d in pnpm-store-operation-locks pnpm-dir-locks; do
                 f="$XDG_RUNTIME_DIR/$d-$(id -u)"
-                mkdir -p "$f" && chmod 700 "$f" && flock "$f/probe.lock" true && echo "LOCKED $d"
+                mkdir -p "$f" && flock "$f/probe.lock" true 2>/dev/null && echo "LOCKED $d"
                 mv "$f" "$f.moved" 2>/dev/null && echo "MOVED $d"
             done
             mkdir "$XDG_RUNTIME_DIR/other" 2>/dev/null && echo OTHER
@@ -2359,6 +2360,8 @@ else:
             let xdg = root.join(mode);
             fs::create_dir_all(&xdg).unwrap();
             fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+            // As host pnpm leaves it, so that only the grant is missing.
+            fs::create_dir(xdg.join(format!("pnpm-dir-locks-{uid}"))).unwrap();
             let (_, out, err) = run_sandboxed_with_flags_env(
                 project.path(),
                 &[mode],
@@ -2367,17 +2370,11 @@ else:
             );
             assert_eq!(
                 out.lines().collect::<Vec<_>>(),
-                [
-                    "LOCKED pnpm-store-operation-locks",
-                    "LOCKED pnpm-dir-locks",
-                    "done"
-                ],
+                ["LOCKED pnpm-store-operation-locks", "done"],
                 "{mode}\nstderr: {err}"
             );
-            for d in ["pnpm-store-operation-locks", "pnpm-dir-locks"] {
-                let f = xdg.join(format!("{d}-{uid}")).join("probe.lock");
-                assert!(f.exists(), "{mode}: {} is not on the host", f.display());
-            }
+            let f = xdg.join(format!("pnpm-store-operation-locks-{uid}/probe.lock"));
+            assert!(f.exists(), "{mode}: {} is not on the host", f.display());
         }
     }
 

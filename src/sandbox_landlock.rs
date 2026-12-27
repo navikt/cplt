@@ -597,8 +597,8 @@ fn podman_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
     }
 }
 
-/// The pnpm lock dirs this launch grants ([`policy::linux_pnpm_lock_dirs`]).
-/// None that touches a deny path, which Landlock could not carve back out, or
+/// The pnpm lock dir this launch grants, if any ([`policy::linux_pnpm_lock_dirs`]).
+/// Not one that touches a deny path, which Landlock could not carve back out, or
 /// cplt's own state, where a write grant would refuse the launch.
 pub(crate) fn pnpm_lock_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
     if !cfg!(target_os = "linux") {
@@ -624,7 +624,7 @@ fn runtime_state_dirs(config: &super::SandboxConfig) -> Vec<PathBuf> {
 /// Create the Podman and pnpm dirs [`generate_policy`] grants. A rule on a
 /// missing path is skipped and bwrap drops its bind, so a first
 /// `podman --remote` could not create `libpod/` in the read-only runtime dir,
-/// nor pnpm its lock dirs (#1347).
+/// nor pnpm its store lock dir (#1347).
 /// Made the way they would (0700, never through a link, never the runtime
 /// dir itself). Launch only, before the policy: inspect writes nothing (#1198).
 pub fn ensure_runtime_state_dirs(config: &super::SandboxConfig) {
@@ -1286,8 +1286,8 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
             },
         });
     }
-    // The runtime dir itself stays read-only, so neither dir can be renamed
-    // or swapped from inside.
+    // The runtime dir itself stays read-only, so the lock dir cannot be
+    // renamed or swapped from inside.
     for path in pnpm_lock_dirs(config) {
         fs_rules.push(FsRule {
             nofollow: true,
@@ -3907,8 +3907,8 @@ mod tests {
         assert!(!profile.join("libpod").exists(), "no libpod/ made in it");
     }
 
-    /// #1347: a launch creates pnpm's two lock dirs (0700) and grants exactly
-    /// those, read+write and nofollow. The runtime dir gets no write.
+    /// #1347: a launch creates pnpm's store lock dir (0700) and grants exactly
+    /// that, read+write and nofollow. The runtime dir gets no write.
     #[cfg(target_os = "linux")]
     #[test]
     fn pnpm_lock_dirs_are_created_and_granted() {
@@ -3920,7 +3920,7 @@ mod tests {
         temp_env::with_var("XDG_RUNTIME_DIR", Some(&root), || {
             let config = test_config(&project, home.path());
             let missing = missing_runtime_state_dirs(&config);
-            assert_eq!(missing.len(), 2, "{missing:?}");
+            assert_eq!(missing.len(), 1, "{missing:?}");
             assert!(missing.iter().all(|d| !d.exists()), "inspect creates none");
             ensure_runtime_state_dirs(&config);
             assert!(missing_runtime_state_dirs(&config).is_empty());
@@ -3958,7 +3958,7 @@ mod tests {
         for d in [&state, &rt] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let lock = format!("pnpm-dir-locks-{}", policy::current_uid());
+        let lock = format!("pnpm-store-operation-locks-{}", policy::current_uid());
         let granted = |xdg: &Path, deny: &[PathBuf]| {
             temp_env::with_vars(
                 [
@@ -3972,10 +3972,10 @@ mod tests {
                 },
             )
         };
-        assert_eq!(granted(&rt, &[]), 2, "control");
+        assert_eq!(granted(&rt, &[]), 1, "control");
         assert_eq!(granted(&rt, std::slice::from_ref(&rt)), 0);
-        assert_eq!(granted(&rt, &[rt.join(&lock)]), 1);
-        assert_eq!(granted(&rt, &[rt.join(&lock).join("x")]), 1);
+        assert_eq!(granted(&rt, &[rt.join(&lock)]), 0);
+        assert_eq!(granted(&rt, &[rt.join(&lock).join("x")]), 0);
         assert_eq!(granted(&state, &[]), 0);
     }
 

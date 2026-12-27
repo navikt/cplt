@@ -1358,7 +1358,12 @@ pub fn linux_podman_state_dirs(
     drop_rootful_overlaps(home, uid, &rootful, dirs)
 }
 
-/// The two lock directories pnpm 12 keeps in `$XDG_RUNTIME_DIR` (#1347).
+/// The store lock directory pnpm 12 keeps in `$XDG_RUNTIME_DIR` (#1347), or
+/// nothing.
+///
+/// Only that one. pnpm's `pnpm-dir-locks-<uid>` next to it also guards host
+/// resources outside the store, such as the global bin directory, and pnpm
+/// works without it.
 ///
 /// Granted rather than redirected: host pnpm uses the same store, and the two
 /// exclude each other only through the same lock files. Nothing when pnpm
@@ -1382,14 +1387,12 @@ pub fn linux_pnpm_lock_dirs(uid: u32, xdg_runtime_dir: Option<&Path>) -> Vec<Pat
     if !usable {
         return Vec::new();
     }
-    ["pnpm-store-operation-locks", "pnpm-dir-locks"]
-        .iter()
-        .map(|name| root.join(format!("{name}-{uid}")))
-        .filter(|dir| match dir.symlink_metadata() {
-            Ok(m) => m.is_dir() && m.uid() == uid,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        })
-        .collect()
+    let dir = root.join(format!("pnpm-store-operation-locks-{uid}"));
+    let ours = match dir.symlink_metadata() {
+        Ok(m) => m.is_dir() && m.uid() == uid,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if ours { vec![dir] } else { Vec::new() }
 }
 
 /// Drop every candidate that equals, contains or sits under a rootful, Docker
@@ -7215,8 +7218,8 @@ mod tests {
         }
     }
 
-    /// #1347: the lock dirs exist only where pnpm itself would use the
-    /// runtime dir; anywhere else it takes `/tmp`.
+    /// #1347: only the store lock dir, never `pnpm-dir-locks`, and only where
+    /// pnpm itself would use the runtime dir; anywhere else it takes `/tmp`.
     #[test]
     fn pnpm_lock_dirs_need_a_runtime_dir_pnpm_accepts() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -7228,10 +7231,7 @@ mod tests {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
         };
         mode(0o700);
-        let expected = [
-            root.join(format!("pnpm-store-operation-locks-{uid}")),
-            root.join(format!("pnpm-dir-locks-{uid}")),
-        ];
+        let expected = [root.join(format!("pnpm-store-operation-locks-{uid}"))];
         assert_eq!(linux_pnpm_lock_dirs(uid, Some(&root)), expected);
         let link = base.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
@@ -7262,7 +7262,7 @@ mod tests {
         mode(0o700);
     }
 
-    /// An earlier session can write to the lock dirs' names only if something
+    /// An earlier session can write to the lock dir's name only if something
     /// else granted it, but whatever sits there must not carry the grant away.
     #[test]
     fn pnpm_lock_dirs_skip_an_entry_that_is_not_a_real_dir() {
@@ -7270,33 +7270,28 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().canonicalize().unwrap();
         let store = root.join(format!("pnpm-store-operation-locks-{uid}"));
-        let other = root.join(format!("pnpm-dir-locks-{uid}"));
         let target = root.join("target");
         std::fs::create_dir(&target).unwrap();
-        let only_other = |why: &str| {
-            assert_eq!(
-                linux_pnpm_lock_dirs(uid, Some(&root)),
-                std::slice::from_ref(&other),
-                "{why}"
-            );
+        let none = |why: &str| {
+            assert!(linux_pnpm_lock_dirs(uid, Some(&root)).is_empty(), "{why}");
         };
 
         std::os::unix::fs::symlink(&target, &store).unwrap();
-        only_other("symlink to a dir");
+        none("symlink to a dir");
         std::fs::remove_file(&store).unwrap();
         std::os::unix::fs::symlink(root.join("gone"), &store).unwrap();
-        only_other("dangling symlink");
+        none("dangling symlink");
         std::fs::remove_file(&store).unwrap();
         std::fs::write(&store, "").unwrap();
-        only_other("file");
+        none("file");
         std::fs::remove_file(&store).unwrap();
         let c = std::ffi::CString::new(store.to_str().unwrap()).unwrap();
         // SAFETY: `c` is a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        only_other("FIFO");
+        none("FIFO");
         std::fs::remove_file(&store).unwrap();
         std::fs::create_dir(&store).unwrap();
-        assert_eq!(linux_pnpm_lock_dirs(uid, Some(&root)).len(), 2);
+        assert_eq!(linux_pnpm_lock_dirs(uid, Some(&root)), [store]);
     }
 
     /// The banner must not claim rootful sockets are masked when nothing
