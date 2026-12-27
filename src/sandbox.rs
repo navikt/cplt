@@ -4015,8 +4015,8 @@ fn report_unix_socket_regime(
         // A present socket that got no mask (#805): say so, never "0 masked".
         crate::ui::warn(&format!(
             "UNIX-socket connect is NOT kernel-enforced (needs Landlock ABI v9 / kernel 7.1), \
-             and {n} known escape socket(s) (D-Bus, systemd, container runtimes) could not be \
-             masked{}: the agent can reach them.",
+             and {n} known escape socket(s) (D-Bus, systemd, WSL interop, container runtimes) could \
+             not be masked{}: the agent can reach them.",
             masks
                 .and_then(bubblewrap::DenyMasks::placeholder_error)
                 .map(|e| format!(" ({e})"))
@@ -4030,14 +4030,14 @@ fn report_unix_socket_regime(
         ui::info(
             "UNIX-socket connect is NOT kernel-enforced (needs Landlock ABI v9 / kernel 7.1). \
              Bubblewrap masks no escape sockets: none of the ones it would mask (D-Bus, \
-             systemd, container runtimes not allowed by a docker key) exist or are visible \
+             systemd, WSL interop, container runtimes not allowed by a docker key) exist or are visible \
              to this user. Any other pathname socket on the host stays reachable.",
         );
     } else if bwrap_active {
         ui::info(&format!(
             "UNIX-socket connect is NOT kernel-enforced (needs Landlock ABI v9 / kernel 7.1). \
              Bubblewrap masks {socket_masks} known escape socket(s) (D-Bus, systemd, \
-             container runtimes); any other pathname socket on the host stays reachable."
+             WSL interop, container runtimes); any other pathname socket on the host stays reachable."
         ));
     } else {
         crate::ui::warn(&unix_sockets_unrestricted(
@@ -4395,8 +4395,9 @@ fn unix_sockets_unrestricted(probe_failed: bool) -> String {
     format!(
         "UNIX sockets are NOT restricted in this run: Landlock cannot gate connect(2) \
          below ABI v9 (kernel 7.1) and Bubblewrap is not active, so nothing masks them. \
-         An agent can reach the D-Bus session bus or a container daemon socket and \
-         execute code outside the sandbox. {}",
+         An agent can reach the D-Bus session bus, a container daemon socket or, on WSL2, \
+         the interop socket that starts Windows programs, and execute code outside the \
+         sandbox. {}",
         if probe_failed {
             "Bubblewrap is installed but its probe failed; run `cplt doctor` for the user \
              namespace / AppArmor fix that closes the known paths."
@@ -4917,8 +4918,8 @@ fn bwrap_plan(
     // directories, but Bubblewrap can shadow them at the mount level — denied
     // files read as EACCES, denied dirs read as empty (macOS gives EACCES for
     // both; the content is unreachable either way).
-    // Built-in UNIX-socket masks (Finding A): D-Bus, systemd's private socket
-    // and — unless --allow-docker — the container-runtime sockets. Each is an
+    // Built-in UNIX-socket masks (Finding A): D-Bus, systemd's private socket,
+    // WSL's interop sockets and — unless --allow-docker — the container-runtime sockets. Each is an
     // escape *out of* the sandbox, and below kernel 7.1 Landlock cannot gate
     // connect(2) to a pathname socket at all, so a bwrap mount mask is the only
     // thing that can take them away. Non-existent entries are dropped here so
@@ -10645,6 +10646,7 @@ mod account_tests {
     fn unix_socket_warning_tells_probe_failure_from_missing_bwrap() {
         let missing = unix_sockets_unrestricted(false);
         assert!(missing.ends_with("Install bubblewrap to close the known paths."));
+        assert!(missing.contains("on WSL2, the interop socket"), "{missing}");
         let failed = unix_sockets_unrestricted(true);
         assert!(!failed.contains("Install bubblewrap"));
         assert!(failed.ends_with(

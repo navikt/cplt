@@ -1451,8 +1451,12 @@ fn print_sandbox_mechanism_status() -> bool {
                     ui::stdout_color(ui::YELLOW),
                     ui::stdout_color(ui::RESET)
                 );
-                println!("      Known escape sockets (D-Bus, systemd, container daemons) are only");
-                println!("      masked when Bubblewrap is active; otherwise unrestricted.");
+                println!(
+                    "      Known escape sockets (D-Bus, systemd, WSL interop, container daemons)"
+                );
+                println!(
+                    "      are only masked when Bubblewrap is active; otherwise unrestricted."
+                );
             }
             true
         } else {

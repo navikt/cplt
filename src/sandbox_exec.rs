@@ -2396,10 +2396,10 @@ fn bwrap_fallback_lost_warnings(
         // Security-relevant, not just a downgrade: below Landlock
         // ABI v9 (kernel 7.1) nothing else restricts connect(2) to
         // a pathname UNIX socket, so losing the masks re-opens the
-        // D-Bus / systemd / container-daemon escape entirely.
+        // D-Bus / systemd / WSL / container-daemon escape entirely.
         out.push(format!(
             "{socket_masks} UNIX-socket mask(s) are NOT applied in this run (D-Bus, systemd, \
-             container runtimes). Below kernel 7.1 Landlock cannot gate connect(2) \
+             WSL interop, container runtimes). Below kernel 7.1 Landlock cannot gate connect(2) \
              to a pathname socket, so those sockets are reachable from the agent."
         ));
     }

@@ -1988,6 +1988,46 @@ except OSError as e:
         }
     }
 
+    /// WSL2's interop server listens in `/run/WSL` (#1349), so whoever connects
+    /// there can start Windows programs. This stands in a listener for it: the
+    /// kernel side is the same on any Linux, the Windows side is not tested.
+    ///
+    /// Ignored by default because only root can create `/run/WSL`, and cplt
+    /// takes its presence to mean WSL, which would change other tests.
+    #[test]
+    #[ignore = "needs a writable /run/WSL; CI runs it in a step of its own"]
+    fn bwrap_masks_the_wsl_interop_dir() {
+        assert!(bwrap_available() && landlock_abi_version().is_some() && have_python3());
+        let sock = OutsideSocket::bind_at(PathBuf::from("/run/WSL/1_interop"));
+        let path = sock.path.to_string_lossy().into_owned();
+        let project = create_test_project();
+        let probe = format!("{}\necho PROBED", unix_connect_probe(&path));
+
+        for flags in [
+            &["--use-bubblewrap"][..],
+            &["--use-bubblewrap", "--allow-docker"],
+            &["--use-bubblewrap", "--allow-write", "/run/WSL"],
+        ] {
+            let (_, stdout, stderr) = run_sandboxed_with_flags(project.path(), flags, &probe);
+            assert!(
+                stdout.contains("PROBED") && !stdout.contains("CONNECTED"),
+                "{flags:?} must leave {path} unreachable.\n\
+                 stdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+
+        // The control, and the documented gap: without bubblewrap only
+        // Landlock ABI v9 stops the connect.
+        let (_, stdout, stderr) =
+            run_sandboxed_with_flags(project.path(), &["--no-bubblewrap"], &probe);
+        assert_eq!(
+            stdout.contains("CONNECTED"),
+            landlock_abi_version().is_some_and(|v| v < 9),
+            "SECURITY.md, Linux limitation 5, no longer matches.\n\
+             stdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
     /// A file deny is not a Secret Service boundary: below ABI v9 an agent
     /// can still send bytes to a denied pathname socket beside that tree.
     #[test]
