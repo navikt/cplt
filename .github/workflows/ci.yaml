@@ -798,6 +798,17 @@ jobs:
                  { s = 0 }' "$LOG"
           } | sort -u | sed 's/^/::error::Test failed: /'
 
+      - name: WSL interop socket mask (stand-in /run/WSL)
+        # After the main suite: cplt reads /run/WSL as a sign of WSL.
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo install -d -m 0777 /run/WSL
+          sh hack/home-guard.sh cargo test --test integration_linux -- \
+            --ignored bwrap_masks_the_wsl_interop_dir --nocapture 2>&1 | tee "$RUNNER_TEMP/wsl-output.log"
+          # A renamed test would otherwise match nothing and pass.
+          grep -q '1 passed' "$RUNNER_TEMP/wsl-output.log"
+
       - name: Stop 127.0.0.1:443 listener
         if: always()
         run: sudo systemctl stop cplt-e2e-443 2>/dev/null || true

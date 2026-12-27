@@ -4355,7 +4355,9 @@ mod tests {
         std::fs::create_dir(&systemd).expect("systemd");
 
         let masks = build_deny_masks(&[], &[bus.clone(), systemd.clone()], &[], Some(&scratch));
-        let args = build_bwrap_args(&[], Overlays::default(), &masks);
+        // A grant on the masked dir itself, as `--allow-write` would add.
+        let rules = [writable_rule(&systemd.to_string_lossy())];
+        let args = build_bwrap_args(&rules, Overlays::default(), &masks);
 
         let bus_str = bus.canonicalize().unwrap().to_string_lossy().into_owned();
         let systemd_str = systemd
@@ -4370,11 +4372,15 @@ mod tests {
                 .any(|w| w[0] == "--ro-bind" && w[2] == bus_str),
             "socket file must be shadowed by the placeholder bind: {args:?}"
         );
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--tmpfs" && w[1] == systemd_str),
-            "socket dir must be shadowed by a tmpfs: {args:?}"
-        );
+        let tmpfs = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == systemd_str)
+            .unwrap_or_else(|| panic!("socket dir must be shadowed by a tmpfs: {args:?}"));
+        let bind = args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[2] == systemd_str)
+            .expect("the writable grant must be bound");
+        assert!(tmpfs > bind, "a grant must not re-open the mask: {args:?}");
     }
 
     /// Every strict ancestor of `path` below `root` that is missing from `pins`.

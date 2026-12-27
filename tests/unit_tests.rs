@@ -11759,6 +11759,7 @@ fn socket_masks_cover_the_escape_sockets() {
         "/run/user/1000/bus",          // D-Bus session bus -> systemd-run --user
         "/run/user/1000/systemd",      // systemd's private socket
         "/run/dbus/system_bus_socket", // D-Bus system bus
+        "/run/WSL",                    // WSL2 interop -> Windows programs (#1349)
         "/run/docker.sock",            // docker daemon == host root
         "/var/run/docker.sock",
         "/run/user/1000/docker.sock", // rootless docker
@@ -11821,6 +11822,7 @@ fn allow_docker_lifts_only_the_container_masks() {
         "/run/user/1000/bus",
         "/run/user/1000/systemd",
         "/run/dbus/system_bus_socket",
+        "/run/WSL",
     ] {
         assert!(
             with_docker

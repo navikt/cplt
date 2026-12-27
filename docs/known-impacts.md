@@ -1189,6 +1189,13 @@ All of these already failed on `unshare` before this change. A namespace created
 - From kernel 7.1 (Landlock ABI v9), cplt's existing `ResolveUnix` rules mediate pathname connections; writable-tree grants, including `/tmp` and the project, also allow them. ABI v6 abstract-socket scoping does not close the ABI 4–8 pathname gap
 - If your threat model needs it closed, verify the masks in the actual run, or use a container or VM without the host bus exposed
 
+## Windows programs do not start from the sandbox (WSL2)
+
+WSL starts a Windows program by asking a server behind a socket in `/run/WSL`. That program runs as your Windows user, outside the sandbox, so cplt hides `/run/WSL` when bubblewrap is active ([#1349](https://github.com/navikt/cplt/issues/1349)). An `.exe` run by the agent then fails, also one you granted with `allow.exec`. No key turns this off. Run Windows programs from a terminal outside cplt.
+
+- **Without bubblewrap** the socket stays reachable below kernel 7.1, and an agent can start Windows programs. cplt warns at launch. Install bubblewrap and set `sandbox.use_bubblewrap = true`, or turn interop off with `[interop] enabled = false` in `/etc/wsl.conf`
+- See [SECURITY.md](../SECURITY.md), Linux limitation 5, for what the mask does not cover
+
 ## UDP is unrestricted outside proxy-forced (Linux)
 
 Landlock gates UDP only at ABI v10 and cplt handles TCP connect alone, so outbound UDP to any host and port — and inbound UDP bind — is unrestricted at the kernel in every Linux mode except `proxy.forced`. The CONNECT proxy carries TCP only, so UDP traffic never reaches it and never appears in the proxy log.

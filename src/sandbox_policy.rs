@@ -1169,9 +1169,14 @@ pub fn current_uid() -> u32 {
 /// - `/run/user/<uid>/systemd` — systemd's private socket
 ///   (`.../systemd/private`), same escape without going through D-Bus.
 /// - Docker/Podman daemon sockets — socket access is effectively host root.
+/// - `/run/WSL` — WSL2's interop sockets (#1349). The kernel hands every PE
+///   binary to `/init`, which asks the server behind `/run/WSL/<pid>_interop`
+///   to start it as a Windows process. The whole directory is masked, since
+///   WSL adds a socket per session and any of them will do. WSL creates it at
+///   boot, and the call site drops it on hosts that do not have it.
 ///
 /// `allow_docker` punches through the container-runtime entries only (#155):
-/// the D-Bus and systemd masks are never lifted. On Linux `--allow-docker` was
+/// the D-Bus, systemd and WSL masks are never lifted. On Linux `--allow-docker` was
 /// previously a documented no-op; it now means three things — *do not mask
 /// the daemon sockets*, *grant Landlock read+write on them* (see
 /// [`linux_docker_socket_paths`]) so `connect(2)` still works once the kernel
@@ -1199,6 +1204,7 @@ pub fn socket_mask_paths(
         .flat_map(|d| [d.join("bus"), d.join("systemd")])
         .collect();
     paths.push(PathBuf::from("/run/dbus/system_bus_socket"));
+    paths.push(PathBuf::from("/run/WSL"));
     match docker {
         DockerAccess::Off => paths.extend(linux_docker_socket_paths(home, uid, xdg_runtime_dir)),
         DockerAccess::Rootless => {
@@ -7121,6 +7127,7 @@ mod tests {
             "/run/podman",
             "/fake/user/.docker/desktop/docker.sock",
             "/run/user/1000/bus",
+            "/run/WSL",
         ] {
             assert!(
                 rootless.contains(&PathBuf::from(kept)),
