@@ -12319,7 +12319,8 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
                 if critical {
                     ", which cannot run in the Linux sandbox."
                 } else {
-                    "; running it starts a Windows process outside the sandbox."
+                    "; it does not start from a bubblewrap session, and without bubblewrap it \
+                     runs outside the sandbox."
                 }
             );
             findings.push(if critical {
