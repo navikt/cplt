@@ -1002,8 +1002,7 @@ Only the first link needs to be allowed, the authorize URL of the MCP gateway. T
 
 | Platform | Behaviour | Manual step |
 | --- | --- | --- |
-| Linux, cplt serves an OAuth MCP spec | cplt cannot open a browser from the sandbox. During an MCP OAuth flow, cplt checks the URL against the allowed hosts and prints a short note with the URL alone on its own line (`xdg-open` stays print-only). | Copy the printed URL and open it in your browser manually. |
-| Linux, every other session (for example a remote MCP server in Copilot CLI) | The agent has no clipboard and no browser: `DISPLAY`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are not passed in. The agent's `xdg-open` starts, but nothing opens. `sandbox.deny_clipboard = false` and `sandbox.allow_browser = true` have no effect on Linux, and cplt warns at launch when one is set. | Select the URL in the terminal and open it in your browser, as described below. |
+| Linux | By default the agent has no clipboard and no browser: cplt does not pass in `DISPLAY`, `WAYLAND_DISPLAY` or `DBUS_SESSION_BUS_ADDRESS`. The agent's `xdg-open` starts, but nothing opens. `sandbox.deny_clipboard = false` and `sandbox.allow_browser = true` have no effect on Linux, and cplt warns at launch when one is set. | Select the URL in the terminal and open it in your browser, as described below. |
 
 **Copying a login link from Copilot CLI on Linux.** Copilot CLI captures the mouse, so a plain drag does not select text. Hold Shift while dragging, copy with Ctrl+Shift+C, and open the link in your browser. The callback reaches Copilot CLI and the login completes, except with `proxy.netns` on (see above). `copilot --no-mouse`, or `/settings mouse off` in a session, also gives selection back to the terminal.
 

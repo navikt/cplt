@@ -1457,7 +1457,8 @@ impl Resolved {
                 "{blue}[cplt]{nc}    MSBuild:       {yellow}allowed{nc}     {dim}MSBuild<pid> sockets (--allow-msbuild){nc}"
             );
         }
-        if self.allow_browser {
+        // Inert elsewhere; the launch warns about it instead (#1348).
+        if self.allow_browser && cfg!(target_os = "macos") {
             out!(
                 "{blue}[cplt]{nc}    Browser:       {yellow}allowed{nc}     {dim}launches any app outside the sandbox (--allow-browser){nc}"
             );

@@ -532,7 +532,9 @@ version is: `open -a Terminal script.sh`
 This cannot be narrowed. SBPL's `lsopen` operation takes no filter, and the
 grant does not depend on the `open` binary: a program that calls
 LSOpenCFURLRef() reaches it directly. Turn it on only while a sign-in prompt is
-actually on screen, then turn it back off."
+actually on screen, then turn it back off.
+
+No effect on Linux."
     )]
     allow_browser: bool,
 
@@ -8647,9 +8649,9 @@ fn inert_login_settings_warning(deny_clipboard: bool, allow_browser: bool) -> Op
         return None;
     }
     Some(format!(
-        "No effect on Linux: {}. The agent has no clipboard or browser there. To open a \
-         login link, select it in the terminal (hold Shift while dragging) and paste it \
-         into your browser. See docs/known-impacts.md.",
+        "No effect on Linux: {}. By default the agent has no clipboard or browser there. To \
+         open a login link, select it in the terminal (hold Shift while dragging) and paste \
+         it into your browser. See docs/known-impacts.md.",
         set.join(", ")
     ))
 }

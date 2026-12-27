@@ -2711,6 +2711,23 @@ print('BIND_OK')
                 "{err}"
             );
         }
+        // Nor may the launch summary list the inert setting as a grant.
+        for launch in [
+            &["--agent", "shell", "--", "-c", "true"][..],
+            &["exec", "--", "true"],
+        ] {
+            let out = cplt_cmd()
+                .args(["--yes", "--no-validate", "--no-quiet", "--verbose"])
+                .args(["--allow-browser", "--project-dir"])
+                .arg(project.path())
+                .args(launch)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{launch:?}: {err}");
+            assert!(err.contains("Project:"), "{launch:?}, no summary: {err}");
+            assert!(!err.contains("Browser:"), "{launch:?}: {err}");
+        }
     }
 
     // ── E2E project workflow tests ────────────────────────────────
