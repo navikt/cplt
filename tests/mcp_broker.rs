@@ -194,8 +194,11 @@ if sys.platform.startswith("linux"):
     rt = os.environ.get("XDG_RUNTIME_DIR")
     if rt:
         print("RTBUS:" + str(reach(rt + "/bus")), flush=True)
-        # pnpm 12's lock dirs (#1347): usable, and all there is in there.
+        # pnpm 12's lock dirs (#1347): usable, in a runtime dir that passes
+        # pnpm's own owner and mode test, with the rest still hidden.
         import fcntl
+        st = os.stat(rt)
+        print("RTPNPM:" + str(st.st_uid == os.getuid() and st.st_mode & 0o322 == 0o300), flush=True)
         for d in ("pnpm-dir-locks", "pnpm-store-operation-locks"):
             try:
                 f = open("%s/%s-%d/probe.lock" % (rt, d, os.getuid()), "w")
@@ -203,7 +206,8 @@ if sys.platform.startswith("linux"):
                 print("LOCK:" + d, flush=True)
             except OSError as x:
                 print("NOLOCK:%s %s" % (d, x), flush=True)
-        print("RTLS:" + ",".join(sorted(os.listdir(rt))), flush=True)
+        # lstat, not a listing: Landlock denies reading the masked dir.
+        print("RTSEEN:" + str(os.path.lexists(rt + "/bus")), flush=True)
     print("TMP:" + ",".join(sorted(os.listdir("/tmp"))), flush=True)
     if "{session_bus}":
         print("SESSBUS:" + str(reach("{session_bus}")), flush=True)
@@ -323,8 +327,12 @@ if sys.platform.startswith("linux"):
                     );
                 }
                 assert!(
-                    stdout.contains(&format!("RTLS:{}\n", dirs.join(","))),
-                    "only the lock dirs may show in the runtime dir: {stdout}"
+                    stdout.contains("RTPNPM:True"),
+                    "pnpm would fall back to /tmp: {stdout}"
+                );
+                assert!(
+                    stdout.contains("RTSEEN:False"),
+                    "the rest of the runtime dir must stay hidden: {stdout}"
                 );
             }
             let tmp = stdout
