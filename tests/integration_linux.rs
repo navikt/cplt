@@ -2675,7 +2675,9 @@ print('BIND_OK')
     fn inert_clipboard_and_browser_settings_are_said_at_launch() {
         require_landlock!();
         let project = create_test_project();
-        let config = project.path().join("cplt-test-config.toml");
+        // cplt refuses a CPLT_CONFIG inside the project.
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = config_dir.path().join("config.toml");
         fs::write(&config, "[sandbox]\nallow_browser = true\n").unwrap();
         let stderr = |flags: &[&str], config: Option<&Path>| {
             let mut cmd = cplt_cmd();
