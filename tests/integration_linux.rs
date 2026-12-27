@@ -2696,6 +2696,10 @@ print('BIND_OK')
         };
         let quiet = stderr(&[], None);
         assert!(!quiet.contains("No effect on Linux"), "{quiet}");
+        // Nor does the sign-in hint suggest the flag this warns about.
+        let hint = stderr(&["--agent", "antigravity"], None);
+        assert!(hint.contains("copy the sign-in link"), "{hint}");
+        assert!(!hint.contains("--allow-browser"), "{hint}");
         for (flags, config, want) in [
             (&["--allow-clipboard"][..], None, "sandbox.deny_clipboard"),
             (&["--allow-browser"][..], None, "sandbox.allow_browser"),
