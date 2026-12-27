@@ -1376,9 +1376,9 @@ pub fn linux_pnpm_lock_dirs(uid: u32, xdg_runtime_dir: Option<&Path>) -> Vec<Pat
     else {
         return Vec::new();
     };
-    let usable = root.metadata().is_ok_and(|m| {
-        m.is_dir() && m.uid() == uid && m.mode() & 0o300 == 0o300 && m.mode() & 0o022 == 0
-    });
+    let usable = root
+        .metadata()
+        .is_ok_and(|m| m.uid() == uid && m.mode() & 0o300 == 0o300 && m.mode() & 0o022 == 0);
     if !usable {
         return Vec::new();
     }
