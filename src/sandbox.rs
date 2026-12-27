@@ -4831,6 +4831,38 @@ fn unmasked_credential_warnings(
         .collect()
 }
 
+/// Warnings for host Gradle daemon state the sandbox can still read: Landlock
+/// has no deny below the granted Gradle user home. Only when Gradle has run on
+/// the host, so a machine without such state stays quiet.
+#[cfg(target_os = "linux")]
+fn unmasked_gradle_warnings(
+    dirs: &[PathBuf],
+    rules: &[landlock_mod::FsRule],
+    masks: Option<&bubblewrap::DenyMasks>,
+) -> Vec<String> {
+    let readable = |dir: &Path| {
+        rules.iter().any(|r| {
+            r.access.read && std::fs::canonicalize(&r.path).is_ok_and(|p| dir.starts_with(p))
+        })
+    };
+    dirs.iter()
+        .filter(|d| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_some()))
+        .filter(|d| readable(d) && !masks.is_some_and(|m| m.covers(d)))
+        .map(|d| {
+            let fix = if masks.is_some() {
+                "Bubblewrap could not mask it there"
+            } else {
+                "Install bubblewrap to hide it"
+            };
+            format!(
+                "{} holds the state of Gradle daemons started outside cplt, and it is \
+                 readable in this run. {fix}, or run `gradle --stop` outside cplt first.",
+                d.display()
+            )
+        })
+        .collect()
+}
+
 /// Create the planned missing home Git config files (#553) and return what
 /// was made, or with `inspect_only`, what a launch would make.
 #[cfg(target_os = "linux")]
@@ -4877,7 +4909,9 @@ struct BwrapPlan {
     nested_repos: Vec<PathBuf>,
     nested_capped: bool,
     credential_links: Vec<landlock_mod::CredentialLink>,
+    /// Resolved credentials and `host_gradle_dirs`: what the pins keep in place.
     credential_targets: Vec<PathBuf>,
+    host_gradle_dirs: Vec<PathBuf>,
     ro_protect: Vec<PathBuf>,
     pins: Vec<PathBuf>,
     host_run: Vec<PathBuf>,
@@ -4938,8 +4972,15 @@ fn bwrap_plan(
     // there, and pins the directories above it so `mv ssh ssh2 && mkdir ssh`
     // cannot swap in a fresh one under the link.
     let credential_links = landlock_mod::credential_links(config.home_dir, &policy.fs_rules);
-    let credential_targets: Vec<PathBuf> =
-        credential_links.iter().map(|l| l.target.clone()).collect();
+    let host_gradle_dirs: Vec<PathBuf> = policy::gradle_daemon_dirs(config.home_dir)
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .collect();
+    let credential_targets: Vec<PathBuf> = credential_links
+        .iter()
+        .map(|l| l.target.clone())
+        .chain(host_gradle_dirs.iter().cloned())
+        .collect();
     let (ro_protect, pins, host_run) =
         overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
 
@@ -4978,6 +5019,7 @@ fn bwrap_plan(
         &socket_masks,
         &credential_links,
         &landlock_mod::pnpm_lock_dirs(config),
+        &host_gradle_dirs,
         config.scratch_dir,
         create_mask_placeholder,
     );
@@ -4987,6 +5029,7 @@ fn bwrap_plan(
         nested_capped,
         credential_links,
         credential_targets,
+        host_gradle_dirs,
         ro_protect,
         pins,
         host_run,
@@ -5562,6 +5605,7 @@ fn prepare_impl(
         nested_capped,
         credential_links,
         credential_targets,
+        host_gradle_dirs,
         mut ro_protect,
         mut pins,
         mut host_run,
@@ -5774,6 +5818,11 @@ fn prepare_impl(
     let masks = bwrap_wrapper.is_some().then_some(&deny_masks);
     for w in unmasked_credential_warnings(&credential_links, masks) {
         ui::warn(&w);
+    }
+    if config.allow_localhost_any {
+        for w in unmasked_gradle_warnings(&host_gradle_dirs, &policy.fs_rules, masks) {
+            ui::warn(&w);
+        }
     }
 
     // #524: the read-only bind on a dotfiles target is bwrap's; Landlock
@@ -6547,6 +6596,40 @@ mod tests {
         let unmasked = bubblewrap::build_deny_masks(&[], &[], &[], None);
         let w = unmasked_credential_warnings(&links, Some(&unmasked));
         assert!(w.len() == 1 && w[0].contains("could not mask"), "{w:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readable_gradle_daemon_state_warns_unless_masked() {
+        let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = base.path().canonicalize().unwrap();
+        let dirs = [home.join(".gradle/daemon")];
+        std::fs::create_dir_all(&dirs[0]).unwrap();
+        let rules = [landlock_mod::FsRule {
+            nofollow: false,
+            path: home.join(".gradle"),
+            access: landlock_mod::FsAccess {
+                read: true,
+                write: false,
+                execute: false,
+                ioctl: false,
+                create_dirs: false,
+            },
+        }];
+        let masks =
+            |host: &[PathBuf]| bubblewrap::plan_deny_masks(&[], &[], &[], &[], host, None, true);
+
+        assert!(
+            unmasked_gradle_warnings(&dirs, &rules, None).is_empty(),
+            "nothing to warn about before Gradle has run on the host"
+        );
+        std::fs::create_dir(dirs[0].join("8.14")).unwrap();
+        let w = unmasked_gradle_warnings(&dirs, &rules, None);
+        assert!(w.len() == 1 && w[0].contains("Install bubblewrap"), "{w:?}");
+        let w = unmasked_gradle_warnings(&dirs, &rules, Some(&masks(&[])));
+        assert!(w.len() == 1 && w[0].contains("could not mask"), "{w:?}");
+        assert!(unmasked_gradle_warnings(&dirs, &rules, Some(&masks(&dirs))).is_empty());
+        assert!(unmasked_gradle_warnings(&dirs, &[], None).is_empty());
     }
 
     #[cfg(target_os = "macos")]

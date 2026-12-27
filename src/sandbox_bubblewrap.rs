@@ -1001,6 +1001,7 @@ enum Origin {
     User,
     Socket,
     Credential,
+    HostState,
 }
 
 impl DenyMasks {
@@ -1078,6 +1079,10 @@ impl DenyMasks {
 /// in there is.
 /// Not one that holds a masked socket: the bind would show it again.
 ///
+/// `host_state` carries directories that belong to processes outside the
+/// sandbox (`policy::gradle_daemon_dirs`). Treated like the credentials, except
+/// that no grant inside one is bound back.
+///
 /// Without `create` the placeholder is only named, never created or touched:
 /// inspect-only runs write nothing to the host (#1198), and
 /// [`test_functionality`] probes without it. The caller decides, because only
@@ -1089,6 +1094,7 @@ pub(crate) fn plan_deny_masks(
     socket_masks: &[PathBuf],
     credentials: &[CredentialLink],
     lock_dirs: &[PathBuf],
+    host_state: &[PathBuf],
     scratch_dir: Option<&Path>,
     create: bool,
 ) -> DenyMasks {
@@ -1106,9 +1112,10 @@ pub(crate) fn plan_deny_masks(
         .map(|p| (p, Origin::User))
         .chain(socket_masks.iter().map(|p| (p, Origin::Socket)))
         .chain(credentials.iter().map(|l| (&l.target, Origin::Credential)))
+        .chain(host_state.iter().map(|p| (p, Origin::HostState)))
     {
         let mut skip = |p: PathBuf| {
-            if origin != Origin::Credential {
+            if !matches!(origin, Origin::Credential | Origin::HostState) {
                 skipped.push(p);
             }
         };
@@ -1123,7 +1130,7 @@ pub(crate) fn plan_deny_masks(
         match origin {
             Origin::User => user_canon.push(canon.clone()),
             Origin::Socket => socket_canon.push(canon.clone()),
-            Origin::Credential => {}
+            Origin::Credential | Origin::HostState => {}
         }
         // A socket under /tmp is masked anyway: a grant can bind its host
         // directory back over the private tmpfs, and the masks come last.
@@ -1148,6 +1155,7 @@ pub(crate) fn plan_deny_masks(
     // deny or socket mask below must be there to re-apply after them.
     let cred_only = |d: &PathBuf| {
         credentials.iter().any(|l| l.target == *d)
+            && !host_state.contains(d)
             && !user_canon.contains(d)
             && !socket_canon.contains(d)
     };
@@ -1273,6 +1281,7 @@ pub(crate) fn build_deny_masks(
         extra_deny,
         socket_masks,
         credentials,
+        &[],
         &[],
         scratch_dir,
         true,
@@ -3973,6 +3982,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             Some(&scratch),
             false,
         );
@@ -4011,6 +4021,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             Some(&scratch),
             false,
         );
@@ -4028,6 +4039,7 @@ mod tests {
         symlink(&victim, scratch2.join(MASK_PLACEHOLDER)).expect("planted file link");
         plan_deny_masks(
             std::slice::from_ref(&secret),
+            &[],
             &[],
             &[],
             &[],
@@ -4403,7 +4415,7 @@ mod tests {
             .collect();
         // Paths mounted after the runtime dir's tmpfs.
         let after = |user: &[PathBuf], sockets: &[PathBuf]| {
-            let masks = plan_deny_masks(user, sockets, &[], &locks, None, false);
+            let masks = plan_deny_masks(user, sockets, &[], &locks, &[], None, false);
             let args = build_bwrap_args(&rules, Overlays::default(), &masks);
             let rt = rt.to_string_lossy();
             let at = args
@@ -4618,6 +4630,36 @@ mod tests {
         assert!(
             !args.iter().any(|a| *a == s(&known_hosts)),
             "a user deny path must not be re-opened: {args:?}"
+        );
+    }
+
+    /// A host state directory is hidden whole: nothing inside is bound back,
+    /// even for a grant naming it, and it is not reported as a user deny path.
+    #[test]
+    fn a_host_state_dir_is_masked_and_grants_inside_stay_hidden() {
+        let base = non_tmp_tempdir();
+        let daemon = base.path().canonicalize().unwrap().join(".gradle/daemon");
+        std::fs::create_dir_all(daemon.join("8.14")).unwrap();
+        let registry = daemon.join("8.14/registry.bin");
+        std::fs::write(&registry, "x").unwrap();
+        let rules = [
+            writable_rule(&daemon.parent().unwrap().to_string_lossy()),
+            read_rule(&registry),
+        ];
+        let missing = daemon.join("missing");
+        let masks = plan_deny_masks(&[], &[], &[], &[], &[daemon.clone(), missing], None, true);
+        assert!(masks.covers(&registry));
+        assert_eq!((masks.mask_count(), masks.skipped.len()), (0, 0));
+
+        let args = build_bwrap_args(&rules, Overlays::default(), &masks);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let tmpfs = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == s(&daemon))
+            .expect("the directory must be masked");
+        assert!(
+            !args[tmpfs..].contains(&s(&registry)),
+            "nothing inside may be bound back: {args:?}"
         );
     }
 

@@ -4556,6 +4556,7 @@ mod tests {
         for rule in policy.fs_rules.iter().filter(|r| r.access.write) {
             for host in [
                 ".gradle/init.d",
+                ".gradle/daemon",
                 ".gradle/gradle.properties",
                 ".m2/settings.xml",
             ] {

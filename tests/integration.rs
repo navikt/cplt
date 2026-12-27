@@ -5513,6 +5513,7 @@ int main(int argc, char **argv) {
         for d in [
             ".gradle/init.d",
             ".gradle/caches",
+            ".gradle/daemon/8",
             ".gradle/wrapper",
             ".m2/repository",
             ".yarn/bin",
@@ -5533,6 +5534,8 @@ int main(int argc, char **argv) {
             (".gradle/init.gradle.kts", false),
             (".gradle/gradle.properties", false),
             (".gradle/jdks", false),
+            (".gradle/daemon/x", false),
+            (".gradle/daemon/8/registry.bin", false),
             (".m2/settings.xml", false),
             (".m2/toolchains.xml", false),
             (".m2/extensions.xml", false),
@@ -5553,6 +5556,56 @@ int main(int argc, char **argv) {
             }
         }
         fs::remove_file(&profile).ok();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// The state of Gradle daemons started outside the sandbox is not readable
+    /// or writable, also under a user grant on `~/.gradle`; the cache next to
+    /// it is.
+    #[test]
+    fn real_profile_hides_host_gradle_daemon_state() {
+        require_sandbox!();
+        let mk = |prefix| {
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .unwrap()
+        };
+        let (project_dir, home_dir) = (mk(".cplt-gdaemon-project-"), mk(".cplt-gdaemon-home-"));
+        let project = fs::canonicalize(project_dir.path()).unwrap();
+        let home = fs::canonicalize(home_dir.path()).unwrap();
+        let gradle = home.join(".gradle");
+        for d in ["daemon/8", "caches"] {
+            fs::create_dir_all(gradle.join(d)).unwrap();
+            fs::write(gradle.join(d).join("state"), "SENTINEL").unwrap();
+        }
+        let grants = [gradle.clone()];
+        let mut failures = Vec::new();
+        for granted in [false, true] {
+            let mut opts = default_opts(&project, &home);
+            if granted {
+                opts.extra_read = &grants;
+                opts.extra_write = &grants;
+            }
+            let profile = write_real_profile(&opts);
+            let g = gradle.display();
+            let (out, _) = run_sandboxed(&profile, &format!("cat '{g}/caches/state' 2>&1"));
+            if !out.contains("SENTINEL") {
+                failures.push(format!("granted={granted}: cache not readable: {out:?}"));
+            }
+            for cmd in [
+                format!("cat '{g}/daemon/8/state'"),
+                format!("ls '{g}/daemon'"),
+                format!("echo x > '{g}/daemon/8/new'"),
+                format!("mv '{g}/daemon' '{g}/moved'"),
+            ] {
+                let (out, _) = run_sandboxed(&profile, &format!("{cmd} 2>&1; echo EXIT:$?"));
+                if out.contains("EXIT:0") || out.contains("SENTINEL") {
+                    failures.push(format!("granted={granted}: {cmd}: {out:?}"));
+                }
+            }
+            fs::remove_file(&profile).ok();
+        }
         assert!(failures.is_empty(), "{failures:?}");
     }
 
