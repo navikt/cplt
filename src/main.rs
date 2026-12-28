@@ -7127,9 +7127,7 @@ fn perform_gate_effect(
     }
 }
 
-/// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
-/// only `gh` reads — the git guard always passes `None`. `host_pin` pins
-/// `GH_HOST` for cross-repo reads without a repository pin.
+/// The real binary with the inherited targeting removed.
 ///
 /// `GH_HOST` and `GH_REPO` are scrubbed on EVERY approved exec, pin or no pin.
 /// They are inherited targeting: `GH_HOST` redirects a read at whatever GHES the
@@ -7139,25 +7137,36 @@ fn perform_gate_effect(
 /// so a decision path that produces no pin — an ambiguous multi-repo scope, an
 /// audit/warn notice — cannot leak them by omission.
 #[allow(clippy::disallowed_methods)] // runs INSIDE the sandbox as cplt gh-gate/git-gate; the wrapper resolves the real binary through PATH deliberately
+fn scrubbed_command(
+    real_binary: &Path,
+    // The git guard's pinned ssh for an approved push; `None` leaves the env alone.
+    ssh_command: Option<&str>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(real_binary);
+    command.env_remove("GH_HOST");
+    command.env_remove("GH_REPO");
+    if let Some(ssh) = ssh_command {
+        command.env("GIT_SSH_COMMAND", ssh);
+    }
+    command
+}
+
+/// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
+/// only `gh` reads — the git guard always passes `None`. `host_pin` pins
+/// `GH_HOST` for cross-repo reads without a repository pin.
 fn exec_real(
     real_binary: &Path,
     name: &str,
     args: &[String],
     repo_scope: Option<&str>,
     host_pin: Option<&str>,
-    // The git guard's pinned ssh for an approved push; `None` leaves the env alone.
     ssh_command: Option<&str>,
 ) -> ExitCode {
     use std::os::unix::process::CommandExt;
 
-    let mut command = std::process::Command::new(real_binary);
-    command.env_remove("GH_HOST");
-    command.env_remove("GH_REPO");
+    let mut command = scrubbed_command(real_binary, ssh_command);
     if name == "gh" {
         gh_proxy::pin_gh_config(&mut command);
-    }
-    if let Some(ssh) = ssh_command {
-        command.env("GIT_SSH_COMMAND", ssh);
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut host_pinned = false;
@@ -7226,11 +7235,10 @@ fn exec_real(
     ExitCode::FAILURE
 }
 
-/// PID of the active `gh auth git-credential` child while `exec_credential_helper`
-/// is running; 0 when no child is alive.
+/// PID of the active child while `run_child` is running; 0 when no child is alive.
 static CREDENTIAL_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// First termination signal received by `exec_credential_helper` (0 if none).
+/// First termination signal received by `run_child` (0 if none).
 static CREDENTIAL_FORWARDED_SIGNAL: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(0);
 
@@ -7347,13 +7355,9 @@ impl Drop for CredentialSignalGuard {
 }
 
 /// Run `gh auth git-credential get`: read the blank-line-terminated stdin
-/// block, attach `GH_TOKEN` only for `github.com` / `gist.github.com`, pipe the
-/// input to `gh`, forward termination signals (`SIGTERM`, `SIGHUP`, `SIGINT`),
-/// and reap the child before exiting.
+/// block, attach `GH_TOKEN` only for `github.com` / `gist.github.com`, and pipe
+/// the input to `gh`.
 fn exec_credential_helper(mut command: std::process::Command, name: &str) -> ExitCode {
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
-
     let stdin_bytes = match gh_proxy::read_credential_stdin(std::io::stdin().lock()) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -7367,6 +7371,16 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
         command.env("GH_TOKEN", token);
     }
     command.stdin(std::process::Stdio::piped());
+    ExitCode::from(run_child(command, name, &stdin_bytes))
+}
+
+/// Run `command` as a child instead of exec'ing it, for a caller that has work
+/// left to do: write `stdin_bytes` when its stdin is piped, forward termination
+/// signals (`SIGTERM`, `SIGHUP`, `SIGINT`), and reap it. Returns the exit code
+/// a shell would report, so 0 only for a child that succeeded.
+fn run_child(mut command: std::process::Command, name: &str, stdin_bytes: &[u8]) -> u8 {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
 
     let mut sig_guard = CredentialSignalGuard::install_blocked();
     // Restore the caller's original signal mask in the child so the temporary
@@ -7392,7 +7406,7 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
         Err(err) => {
             drop(sig_guard);
             ui::error(&format!("Failed to exec {name}: {err}"));
-            return ExitCode::FAILURE;
+            return 1;
         }
     };
     let child_pid = child.id();
@@ -7452,31 +7466,31 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
 
     if let Some(err) = write_failed {
         ui::error(&format!("Failed to write stdin to {name}: {err}"));
-        return ExitCode::FAILURE;
+        return 1;
     }
 
     match wait_res {
         Ok(status) => {
             if let Some(code) = status.code() {
                 if forwarded_sig != 0 && code == 0 {
-                    ExitCode::from(u8::try_from(128 + forwarded_sig).unwrap_or(1))
+                    u8::try_from(128 + forwarded_sig).unwrap_or(1)
                 } else {
-                    ExitCode::from(u8::try_from(code).unwrap_or(1))
+                    u8::try_from(code).unwrap_or(1)
                 }
             } else {
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::ExitStatusExt;
                     if let Some(sig) = status.signal() {
-                        return ExitCode::from(u8::try_from(128 + sig).unwrap_or(1));
+                        return u8::try_from(128 + sig).unwrap_or(1);
                     }
                 }
-                ExitCode::FAILURE
+                1
             }
         }
         Err(err) => {
             ui::error(&format!("Failed to wait for {name}: {err}"));
-            ExitCode::FAILURE
+            1
         }
     }
 }
@@ -7775,29 +7789,37 @@ fn run_git_gate(
         real_git,
         repo_facts,
     );
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let ssh = prevent_push
+        .then(|| gh_proxy::push_ssh_command(&arg_refs, repo_facts, real_git))
+        .flatten();
     // Only a stripped `-u` (macOS) in a repository in session scope is
     // recorded: the parent sets the upstream after the session if the push
     // qualifies (see cplt::upstream). The variable is set only when the parent
     // will do that.
-    if let GateEffect::ExecWithout { notice, .. } = &effect
+    if let GateEffect::ExecWithout {
+        notice,
+        args: push_args,
+    } = &effect
         && notice == UPSTREAM_DROPPED_NOTICE
         && let Some(scratch) = std::env::var_os(sandbox::SCRATCH_DIR_ENV)
         && let Ok(cwd) = std::env::current_dir()
     {
+        // Resolved before the push, so a switch while it runs cannot move it.
         let (cwd, argv) = cplt::upstream::resolve_head(real_git, &cwd, args);
-        if !cplt::upstream::record(Path::new(&scratch), &cwd, &argv) {
-            // Said now, because the notice below promises an apply that
-            // cannot happen without the entry.
+        eprintln!("{notice}");
+        let mut push = scrubbed_command(real_git, ssh.as_deref());
+        push.args(push_args);
+        let code = run_child(push, "git", &[]);
+        // A failed push leaves no remote branch to track (#1143).
+        if code == 0 && !cplt::upstream::record(Path::new(&scratch), &cwd, &argv) {
             eprintln!(
                 "cplt: could not record the upstream for this push. Outside the sandbox, run: {}",
                 cplt::upstream::hint_for(&argv)
             );
         }
+        return ExitCode::from(code);
     }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ssh = prevent_push
-        .then(|| gh_proxy::push_ssh_command(&arg_refs, repo_facts, real_git))
-        .flatten();
     perform_gate_effect(real_git, "git", args, effect, ssh.as_deref())
 }
 

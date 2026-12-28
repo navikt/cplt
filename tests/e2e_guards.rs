@@ -2417,6 +2417,48 @@ fn git_gate_blocks_push_with_refspec() {
     assert_refused(&stderr, ok, "Push prevention is enabled");
 }
 
+/// The gate hands the parent an upstream to record only for a push git
+/// reported as done, and passes git's own exit status through (#1143).
+#[cfg(target_os = "macos")]
+#[test]
+fn git_gate_defers_the_upstream_only_after_a_successful_push() {
+    for (push, code) in [
+        ("exit 0", 0),
+        ("exit 1", 1),
+        ("exit 128", 128),
+        ("kill -TERM $$", 143),
+    ] {
+        let repo = temp_repo_live("navikt/cplt", "main", &["feature/my-work"]);
+        let git = fake_push_git(repo.path());
+        let script = std::fs::read_to_string(&git).unwrap();
+        std::fs::write(&git, script.replacen("exit 0", push, 1)).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let out = cplt_cmd()
+            .arg("git-gate")
+            .arg("--real-git")
+            .arg(&git)
+            .arg(format!("--repo-facts={}", launch_facts(repo.path())))
+            .args(["--mode=block", "--prevent-push=true"])
+            .args([
+                "--prevent-force-push=true",
+                "--protect-default-branch-only=true",
+            ])
+            .args(["--", "push", "-u", "origin", "feature/my-work"])
+            .env(cplt::sandbox::SCRATCH_DIR_ENV, scratch.path())
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{push}: {err}");
+        assert!(err.contains("pushing without -u"), "{push}: {err}");
+        assert_eq!(
+            scratch.path().join(cplt::upstream::FILE).exists(),
+            code == 0,
+            "{push}: {err}"
+        );
+    }
+}
+
 #[test]
 fn git_gate_blocks_push_with_set_upstream() {
     let (_, stderr, ok) =
