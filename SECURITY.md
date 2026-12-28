@@ -2172,7 +2172,7 @@ End-to-end tests using realistic project scaffolding (Node, Go, Python, Rust, Ja
 | Proxy behavior | 5 | Proxy env vars injected and absent without the flag, port filtering, allowlist blocking an unlisted domain, audit log written |
 | Go toolchain | 4 | `go build`, `go test` with the scratch dir, `GOCACHE` redirect, `go test` blocked without a scratch dir |
 | .NET and MSBuild | 3 | `dotnet build` with `--allow-msbuild`, the MSBuild Server env opt-out, the socket blocked without the flag |
-| Gradle | 4 | Build over the Gradle daemon unix socket, the daemon socket itself, macOS Gradle sandbox opt-out, host daemon state |
+| Gradle | 3 | Build over the Gradle daemon unix socket, the daemon socket itself, macOS Gradle sandbox opt-out |
 | JVM env and exec | 5 | Maven env passthrough, `JAVA_TOOL_OPTIONS` injection and append, native lib exec from the JVM tmpdir, JVM cache dir permissions |
 
 ### Smoke tests (macOS only, 6 tests, `#[ignore]`)

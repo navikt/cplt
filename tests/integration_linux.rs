@@ -880,82 +880,6 @@ echo AGENT_COMPLETED
         );
     }
 
-    /// Gradle daemon state from the host is never writable in the sandbox, and
-    /// bubblewrap hides its content, also under a user grant on `~/.gradle` and
-    /// for a relocated `GRADLE_USER_HOME`. Without bubblewrap the launch says
-    /// that it stays readable.
-    #[test]
-    fn host_gradle_daemon_state_is_hidden_under_bwrap() {
-        require_bwrap!();
-        // Not under /tmp, which bubblewrap replaces with a private tmpfs.
-        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
-        let h = home.path().canonicalize().unwrap();
-        let project = h.join("project");
-        fs::create_dir_all(&project).unwrap();
-        for (guh, grant) in [(".gradle", false), (".gradle", true), ("guh", true)] {
-            let gradle = h.join(guh);
-            for d in ["daemon/8", "caches"] {
-                fs::create_dir_all(gradle.join(d)).unwrap();
-                fs::write(gradle.join(d).join("state"), "SENTINEL").unwrap();
-            }
-            let g = gradle.to_string_lossy().into_owned();
-            let run = |bwrap: &str, script: &str| {
-                let mut cmd = cplt_cmd();
-                crate::common::with_scratch_home(&mut cmd);
-                cmd.env("HOME", &h)
-                    .env("GRADLE_USER_HOME", &gradle)
-                    .args(["--yes", "--no-validate", "--agent", "shell"])
-                    .args(["--allow-localhost-any", bwrap, "--project-dir"])
-                    .arg(&project);
-                if grant {
-                    cmd.args(["--allow-read", &g, "--allow-write", &g]);
-                }
-                let out = cmd.args(["--", "-c", script]).output().unwrap();
-                (
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                )
-            };
-            let case = format!("{guh} grant={grant}");
-            let (cache, _) = run("--use-bubblewrap", &format!("cat '{g}/caches/state'"));
-            assert!(cache.contains("SENTINEL"), "{case}: caches stay readable");
-            let (out, err) = run(
-                "--use-bubblewrap",
-                &format!(
-                    "cat '{g}/daemon/8/state' 2>&1; mv '{g}/daemon' '{g}/moved' 2>/dev/null \
-                     && echo MOVED; echo x > '{g}/daemon/new'; true"
-                ),
-            );
-            assert!(
-                !out.contains("SENTINEL") && !out.contains("MOVED"),
-                "{case}: {out}"
-            );
-            assert!(
-                !gradle.join("daemon/new").exists(),
-                "{case}: reached the host"
-            );
-            assert!(
-                !err.contains("daemons started outside cplt"),
-                "{case}: {err}"
-            );
-
-            let (_, err) = run(
-                "--no-bubblewrap",
-                &format!("echo x > '{g}/daemon/new'; true"),
-            );
-            assert!(
-                err.contains("daemons started outside cplt"),
-                "{case}: {err}"
-            );
-            if !grant {
-                assert!(
-                    !gradle.join("daemon/new").exists(),
-                    "{case}: no write grant"
-                );
-            }
-        }
-    }
-
     fn build_creds_home() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
@@ -3829,6 +3753,82 @@ print('BIND_OK')
             fs::read_to_string(h.join(".config/fish/config.fish")).unwrap(),
             "orig\n"
         );
+    }
+
+    /// Gradle daemon state from the host is never writable in the sandbox, and
+    /// bubblewrap hides its content, also under a user grant on `~/.gradle` and
+    /// for a relocated `GRADLE_USER_HOME`. Without bubblewrap the launch says
+    /// that it stays readable.
+    #[test]
+    fn host_gradle_daemon_state_is_hidden_under_bwrap() {
+        require_bwrap!();
+        // Not under /tmp, which bubblewrap replaces with a private tmpfs.
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = home.path().canonicalize().unwrap();
+        let project = h.join("project");
+        fs::create_dir_all(&project).unwrap();
+        for (guh, grant) in [(".gradle", false), (".gradle", true), ("guh", true)] {
+            let gradle = h.join(guh);
+            for d in ["daemon/8", "caches"] {
+                fs::create_dir_all(gradle.join(d)).unwrap();
+                fs::write(gradle.join(d).join("state"), "SENTINEL").unwrap();
+            }
+            let g = gradle.to_string_lossy().into_owned();
+            let run = |bwrap: &str, script: &str| {
+                let mut cmd = cplt_cmd();
+                crate::common::with_scratch_home(&mut cmd);
+                cmd.env("HOME", &h)
+                    .env("GRADLE_USER_HOME", &gradle)
+                    .args(["--yes", "--no-validate", "--agent", "shell"])
+                    .args(["--allow-localhost-any", bwrap, "--project-dir"])
+                    .arg(&project);
+                if grant {
+                    cmd.args(["--allow-read", &g, "--allow-write", &g]);
+                }
+                let out = cmd.args(["--", "-c", script]).output().unwrap();
+                (
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+            let case = format!("{guh} grant={grant}");
+            let (cache, _) = run("--use-bubblewrap", &format!("cat '{g}/caches/state'"));
+            assert!(cache.contains("SENTINEL"), "{case}: caches stay readable");
+            let (out, err) = run(
+                "--use-bubblewrap",
+                &format!(
+                    "cat '{g}/daemon/8/state' 2>&1; mv '{g}/daemon' '{g}/moved' 2>/dev/null \
+                     && echo MOVED; echo x > '{g}/daemon/new'; true"
+                ),
+            );
+            assert!(
+                !out.contains("SENTINEL") && !out.contains("MOVED"),
+                "{case}: {out}"
+            );
+            assert!(
+                !gradle.join("daemon/new").exists(),
+                "{case}: reached the host"
+            );
+            assert!(
+                !err.contains("daemons started outside cplt"),
+                "{case}: {err}"
+            );
+
+            let (_, err) = run(
+                "--no-bubblewrap",
+                &format!("echo x > '{g}/daemon/new'; true"),
+            );
+            assert!(
+                err.contains("daemons started outside cplt"),
+                "{case}: {err}"
+            );
+            if !grant {
+                assert!(
+                    !gradle.join("daemon/new").exists(),
+                    "{case}: no write grant"
+                );
+            }
+        }
     }
 
     /// An explicit grant on a login path is honoured, with a launch warning.
