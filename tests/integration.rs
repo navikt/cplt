@@ -6299,6 +6299,55 @@ int main(int argc, char **argv) {
         );
     }
 
+    /// Data-volume paths with no firmlink (`/home` resolves into one) keep the
+    /// long spelling, in every key, because that is the one macOS matches there.
+    /// Each path gets its own kernel check, with a rule-free control (#1246).
+    #[test]
+    fn data_volume_path_without_a_firmlink_is_enforced_in_its_long_spelling() {
+        require_sandbox!();
+        let (_tmp, home, project, _) = firmlink_fixture();
+        let mut checked = 0;
+        for (given, long) in [
+            ("/home", "/System/Volumes/Data/home"),
+            ("/System/Volumes/Data/home", "/System/Volumes/Data/home"),
+            (
+                "/System/Volumes/Data/usr/share",
+                "/System/Volumes/Data/usr/share",
+            ),
+        ] {
+            if fs::canonicalize(given).ok() != Some(PathBuf::from(long)) {
+                eprintln!("skipped {given}: this Mac has no such path");
+                continue;
+            }
+            checked += 1;
+            for flag in ["--allow-read", "--allow-write", "--deny-path"] {
+                let (out, err) = firmlink_profile(&home, &project, None, &[flag, given]);
+                assert!(
+                    out.contains(&format!("(subpath \"{long}\")")),
+                    "{flag} {given}:\n{err}"
+                );
+            }
+            let rule = cplt::config::canonicalize_strict(Path::new(given)).unwrap();
+            let ls = |deny: &str| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &format!("(version 1)(allow default){deny}")])
+                    .args(["/bin/ls", long])
+                    .output()
+                    .unwrap()
+            };
+            assert!(ls("").status.success(), "control: {long} must be readable");
+            let denied = ls(&format!(
+                "(deny file-read* (subpath \"{}\"))",
+                rule.display()
+            ));
+            assert!(
+                String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"),
+                "a deny given as {given} must hold for {long}"
+            );
+        }
+        assert!(checked > 0, "no unmappable data-volume path on this Mac");
+    }
+
     /// A `--deny-path` inside the project keeps its content denied when the
     /// agent renames or swaps (`renamex_np` RENAME_SWAP) a writable ancestor.
     #[test]
