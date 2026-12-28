@@ -257,19 +257,21 @@ mod tests {
         assert!(!stderr.contains("the proxy could not reach"), "{stderr}");
     }
 
+    /// Doctor resolves the probed host here before it dials the upstream. Pi adds
+    /// no hosts of its own, so the only candidate is an IP literal and the test
+    /// does not depend on what the machine's DNS answers.
     #[test]
     fn doctor_reports_unreachable_upstream_as_blocking() {
         let project = project();
+        let allowlist = project.path().join("allowed-domains.txt");
+        std::fs::write(&allowlist, "203.0.113.7\n").unwrap();
         let output = cplt_cmd()
             .current_dir(project.path())
             .env("NO_COLOR", "1")
             .env_remove("CPLT_TEST_SKIP_NET_PROBE")
-            .args([
-                "--with-proxy",
-                "--proxy-upstream",
-                &dead_upstream(),
-                "doctor",
-            ])
+            .args(["--agent", "pi", "--with-proxy", "--allowed-domains"])
+            .arg(&allowlist)
+            .args(["--proxy-upstream", &dead_upstream(), "doctor"])
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&output.stdout);
