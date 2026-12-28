@@ -1155,7 +1155,6 @@ pub(crate) fn plan_deny_masks(
     // deny or socket mask below must be there to re-apply after them.
     let cred_only = |d: &PathBuf| {
         credentials.iter().any(|l| l.target == *d)
-            && !host_state.contains(d)
             && !user_canon.contains(d)
             && !socket_canon.contains(d)
     };

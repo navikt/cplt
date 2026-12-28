@@ -4737,12 +4737,17 @@ fi
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         let caches = gradle_home.join("caches").is_dir();
         let planted = gradle_home.join("init.d/evil.gradle").exists();
+        let host_daemon_state = fs::read_dir(gradle_home.join("daemon")).map(Iterator::count);
         fs::remove_dir_all(&home).ok();
         assert!(
             stdout.contains("BUILD_OK"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(caches, "the build must fill ~/.gradle/caches");
+        assert!(
+            matches!(host_daemon_state, Ok(0)),
+            "Gradle in the sandbox keeps its daemon state elsewhere: {host_daemon_state:?}"
+        );
         assert!(
             !stdout.contains("WROTE") && !planted,
             "host-run Gradle files must stay read-only: {stdout}"

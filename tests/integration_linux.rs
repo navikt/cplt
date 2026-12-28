@@ -3767,7 +3767,11 @@ print('BIND_OK')
         let h = home.path().canonicalize().unwrap();
         let project = h.join("project");
         fs::create_dir_all(&project).unwrap();
-        for (guh, grant) in [(".gradle", false), (".gradle", true), ("guh", true)] {
+        for (guh, grant) in [
+            (".gradle", None),
+            (".gradle", Some(".gradle")),
+            ("work/sub/guh", Some("work")),
+        ] {
             let gradle = h.join(guh);
             for d in ["daemon/8", "caches"] {
                 fs::create_dir_all(gradle.join(d)).unwrap();
@@ -3782,8 +3786,9 @@ print('BIND_OK')
                     .args(["--yes", "--no-validate", "--agent", "shell"])
                     .args(["--allow-localhost-any", bwrap, "--project-dir"])
                     .arg(&project);
-                if grant {
-                    cmd.args(["--allow-read", &g, "--allow-write", &g]);
+                if let Some(tree) = grant {
+                    let tree = h.join(tree).to_string_lossy().into_owned();
+                    cmd.args(["--allow-read", &tree, "--allow-write", &tree]);
                 }
                 let out = cmd.args(["--", "-c", script]).output().unwrap();
                 (
@@ -3791,14 +3796,15 @@ print('BIND_OK')
                     String::from_utf8_lossy(&out.stderr).into_owned(),
                 )
             };
-            let case = format!("{guh} grant={grant}");
+            let case = format!("{guh} grant={grant:?}");
             let (cache, _) = run("--use-bubblewrap", &format!("cat '{g}/caches/state'"));
             assert!(cache.contains("SENTINEL"), "{case}: caches stay readable");
             let (out, err) = run(
                 "--use-bubblewrap",
                 &format!(
                     "cat '{g}/daemon/8/state' 2>&1; mv '{g}/daemon' '{g}/moved' 2>/dev/null \
-                     && echo MOVED; echo x > '{g}/daemon/new'; true"
+                     && echo MOVED; echo x > '{g}/daemon/new'; \
+                     mv \"$(dirname '{g}')\" '{g}/../../moved' 2>/dev/null && echo MOVED; true"
                 ),
             );
             assert!(
@@ -3822,7 +3828,7 @@ print('BIND_OK')
                 err.contains("daemons started outside cplt"),
                 "{case}: {err}"
             );
-            if !grant {
+            if grant.is_none() {
                 assert!(
                     !gradle.join("daemon/new").exists(),
                     "{case}: no write grant"
