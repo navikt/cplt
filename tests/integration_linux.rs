@@ -2057,17 +2057,19 @@ except OSError as e:
         }
 
         // `check exec` gives the same answer, also for a project file, which
-        // needs no grant (#1381).
+        // needs no grant (#1381). Not a project in /tmp, where nothing may run.
+        let project = tempfile::tempdir_in(tools.path()).unwrap();
         let project_exe = project.path().join("app.exe");
         fs::write(&project_exe, "MZ").unwrap();
-        for (bwrap, decision) in [
-            ("--use-bubblewrap", "blocked"),
-            ("--no-bubblewrap", "allowed"),
+        for (bwrap, decision, masked) in [
+            ("--use-bubblewrap", "blocked", true),
+            ("--no-bubblewrap", "allowed", false),
         ] {
             for program in [&exe, &project_exe] {
                 let (stdout, stderr) = check_exec(project.path(), &[bwrap], &exe, program);
                 assert!(
-                    stdout.contains(&format!("\"decision\": \"{decision}\"")),
+                    stdout.contains(&format!("\"decision\": \"{decision}\""))
+                        && stdout.contains("WSL interop socket") == masked,
                     "{program:?} {bwrap}: {stdout}\n{stderr}"
                 );
             }
