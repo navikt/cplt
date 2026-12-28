@@ -99,12 +99,32 @@ A program that starts Gradle through the Tooling API reads only
 `JAVA_TOOL_OPTIONS`. With `--pass-env JAVA_TOOL_OPTIONS`, add the property to
 your own value.
 
+**A daemon already running outside cplt:** with `allow_localhost_any` on,
+builds outside cplt are not fully kept apart from the sandbox. When cplt finds
+a running Gradle daemon at launch, it prints a warning with the Gradle version
+and starts as usual. Stop the daemon outside cplt first. `gradle --stop` only
+stops daemons of its own version, so use that project's `./gradlew --stop`, once
+for each version listed. With `proxy.netns` on (Linux), the sandbox has a
+loopback of its own and there is no warning.
+
+The warning has limits:
+
+- It is a check at launch. A daemon started later gives no warning.
+- It covers daemons that log to the two `daemon/` directories above. That
+  leaves out daemons from other cplt sessions, and also host daemons with
+  another Gradle user home or registry directory.
+- It reads at most 10,000 directory entries, and does not follow symlinks in
+  those directories. A daemon beyond that gives no warning.
+- A daemon whose directory is not named like a Gradle version is reported
+  without a version.
+- Kotlin daemons and `mvnd` are not covered.
+
 **Linux without bubblewrap:** Landlock cannot hide a directory inside
 `~/.gradle`, which builds must read, so `daemon/` is read-only there but still
-readable. When `allow_localhost_any` is on and the directory has content, cplt
-says so at launch. Install bubblewrap, or run `gradle --stop` outside cplt
-first. A host registry that you moved with `org.gradle.daemon.registry.base` is
-not covered on any platform; add that directory to `deny.paths`.
+readable. The warning above says so when it applies. Install bubblewrap to hide
+the directory. A host registry that you moved with
+`org.gradle.daemon.registry.base` is not covered on any platform; add that
+directory to `deny.paths`.
 
 ## Subscriptions and self-update ignore `~/.curlrc` (behaviour change)
 
