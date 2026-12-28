@@ -1011,6 +1011,25 @@ impl DenyMasks {
         self.dirs.iter().any(|d| path.starts_with(d)) || self.files.iter().any(|f| f == path)
     }
 
+    /// Whether cplt's own mask on `dir` hides `grant`, or the part of `grant`
+    /// inside `dir`. Not when the user denied that path too, or when pnpm's
+    /// lock dir is bound back there. Both paths canonical.
+    pub(crate) fn hides_grant(&self, dir: &Path, grant: &Path) -> bool {
+        let hidden = if grant.starts_with(dir) {
+            grant
+        } else if dir.starts_with(grant) {
+            dir
+        } else {
+            return false;
+        };
+        self.covers(dir)
+            && !self
+                .user_denied
+                .iter()
+                .chain(&self.lock_dirs)
+                .any(|p| hidden.starts_with(p))
+    }
+
     /// Number of masks that came from the user's `--deny-path` / `deny.paths`.
     pub(crate) fn mask_count(&self) -> usize {
         self.user_masks
@@ -4444,6 +4463,74 @@ mod tests {
         std::fs::remove_dir(&locks[1]).unwrap();
         std::os::unix::fs::symlink(&grant, &locks[1]).unwrap();
         assert_eq!(after(&[], &sockets), bind(&locks[0]));
+    }
+
+    /// #1383: a grant the broker's runtime dir mask hides is named, and one
+    /// that works, or that something else blocks, is not.
+    #[test]
+    fn grants_hidden_by_the_brokers_runtime_dir_mask_are_named() {
+        let base = non_tmp_tempdir();
+        let base = base.path().canonicalize().unwrap();
+        let rt = base.join("rt");
+        let lock = rt.join("lock");
+        let granted = rt.join("granted");
+        let beside = base.join("rt-beside");
+        for d in [&lock, &granted, &beside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rt_link = base.join("rt-link");
+        std::os::unix::fs::symlink(&rt, &rt_link).unwrap();
+        let run = |grant: &Path, dirs: &[PathBuf], masks: &DenyMasks, broker| {
+            super::super::broker_hidden_grants_warnings(
+                &[("allow.read", &[]), ("allow.write", &[grant.to_path_buf()])],
+                dirs,
+                masks,
+                broker,
+            )
+        };
+        let warnings =
+            |grant: &Path, dirs: &[PathBuf], masks: &DenyMasks| run(grant, dirs, masks, true);
+        let rts = std::slice::from_ref(&rt);
+        let plan = |user: &[PathBuf], locks: &[PathBuf]| {
+            plan_deny_masks(user, rts, &[], locks, &[], None, false)
+        };
+        let masks = plan(&[], std::slice::from_ref(&lock));
+
+        // Inside, the dir itself, a parent, through a symlink, not there yet.
+        for grant in [
+            granted.clone(),
+            rt.clone(),
+            base.clone(),
+            rt_link.join("granted"),
+            rt.join("missing/file"),
+        ] {
+            let w = warnings(&grant, rts, &masks);
+            assert_eq!(w.len(), 1, "{}: {w:?}", grant.display());
+            assert!(
+                w[0].contains(&format!("runtime dir {} from", rt.display()))
+                    && w[0].contains(&format!("run: allow.write {}. ", grant.display())),
+                "{w:?}"
+            );
+        }
+        // The runtime dir spelled through a symlink, and both spellings: once.
+        for dirs in [vec![rt_link.clone()], vec![rt.clone(), rt_link]] {
+            assert_eq!(warnings(&granted, &dirs, &masks).len(), 1);
+        }
+
+        let none = Vec::<String>::new();
+        assert_eq!(run(&granted, rts, &masks, false), none, "no broker");
+        assert_eq!(warnings(&beside, rts, &masks), none, "a sibling");
+        assert_eq!(warnings(&lock.join("x"), rts, &masks), none, "bound back");
+        assert_eq!(
+            warnings(&lock, rts, &plan(&[], &[])).len(),
+            1,
+            "a lock dir that is not bound back"
+        );
+        let unmasked = plan_deny_masks(&[], &[], &[], &[], &[], None, false);
+        assert_eq!(warnings(&granted, rts, &unmasked), none, "no mask");
+        let denied = plan(rts, &[]);
+        assert_eq!(warnings(&granted, rts, &denied), none, "a user deny");
+        assert_eq!(warnings(&base, rts, &denied), none, "a user deny below");
     }
 
     #[test]

@@ -1456,7 +1456,10 @@ With no spec files nothing changes. Turn the broker off with
 `--no-mcp-broker <id>`. On Linux the broker runs only under Bubblewrap with
 the D-Bus and systemd sockets masked, since without those masks the agent can
 read the server's credential from the Secret Service. Where Bubblewrap is not
-usable, cplt says so at launch and leaves the entries as configured.
+usable, cplt says so at launch and leaves the entries as configured. While the
+broker runs, the runtime dir (`$XDG_RUNTIME_DIR`) is hidden from the sandbox,
+so `allow.*` grants inside it have no effect. cplt warns and names them.
+
 ## GitHub token injection (`proxy.inject_github_token`)
 
 On for new installs, off for existing ones. `cplt config init` writes
