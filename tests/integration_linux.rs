@@ -2055,6 +2055,49 @@ except OSError as e:
                 assert!(!stdout.contains(text), "{launch:?} {bwrap}: {stdout}");
             }
         }
+
+        // `check exec` gives the same answer, also for a project file, which
+        // needs no grant (#1381). Not a project in /tmp, where nothing may run.
+        let project = tempfile::tempdir_in(tools.path()).unwrap();
+        let project_exe = project.path().join("app.exe");
+        fs::write(&project_exe, "MZ").unwrap();
+        for (bwrap, decision, masked) in [
+            ("--use-bubblewrap", "blocked", true),
+            ("--no-bubblewrap", "allowed", false),
+        ] {
+            for program in [&exe, &project_exe] {
+                let (stdout, stderr) = check_exec(project.path(), &[bwrap], &exe, program);
+                assert!(
+                    stdout.contains(&format!("\"decision\": \"{decision}\""))
+                        && stdout.contains("WSL interop socket") == masked,
+                    "{program:?} {bwrap}: {stdout}\n{stderr}"
+                );
+            }
+        }
+    }
+
+    /// `cplt check --json exec <program>` with `grant` in `allow.exec`. A
+    /// targeted query exits 0 whatever the answer.
+    fn check_exec(
+        project: &Path,
+        flags: &[&str],
+        grant: &Path,
+        program: &Path,
+    ) -> (String, String) {
+        let out = cplt_cmd()
+            .args(flags)
+            .arg("--project-dir")
+            .arg(project)
+            .arg("--allow-exec")
+            .arg(grant)
+            .args(["check", "--json", "exec"])
+            .arg(program)
+            .env("HOME", home_dir())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), stderr)
     }
 
     /// Off WSL a `.exe` grant is an ordinary file, also when a deny on `/run`
@@ -2082,6 +2125,13 @@ except OSError as e:
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
         assert!(!stderr.contains("Windows programs"), "{stderr}");
+
+        let flags = ["--use-bubblewrap", "--deny-path", "/run"];
+        let (stdout, stderr) = check_exec(project.path(), &flags, &exe, &exe);
+        assert!(
+            stdout.contains("\"decision\": \"allowed\""),
+            "{stdout}\n{stderr}"
+        );
     }
 
     /// A file deny is not a Secret Service boundary: below ABI v9 an agent

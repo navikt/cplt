@@ -764,6 +764,8 @@ pub struct ExecContext<'a> {
     /// Without one there is no shim, so the guards do not run whatever the
     /// config says — which is what the launch summary reports as `inactive`.
     scratch_dir: bool,
+    /// [`crate::sandbox::PreparedSandbox::wsl_interop_hidden`].
+    wsl_interop_hidden: bool,
 }
 
 impl<'a> ExecContext<'a> {
@@ -781,14 +783,15 @@ impl<'a> ExecContext<'a> {
     /// Every one had the same cause. The context was assembled by hand from
     /// whatever the author remembered, so each input the launch gained had to
     /// be added in two places, and the second was missed. Deriving it here from
-    /// `Resolved` plus the two things a launch knows that config does not — the
-    /// project directory and the named roots — means a new input reaches this
-    /// surface or it reaches neither (#447).
+    /// `Resolved` plus the three things a launch knows that config does not — the
+    /// project directory, the named roots and the WSL interop mask — means a new
+    /// input reaches this surface or it reaches neither (#447).
     #[must_use]
     pub fn for_launch(
         resolved: &'a crate::config::Resolved,
         project_dir: &'a Path,
         named_roots: &[&Path],
+        wsl_interop_hidden: bool,
     ) -> Self {
         let real_git = crate::git::trusted_git();
         // As the launch decides it: the remote is asked only when the policy
@@ -823,6 +826,7 @@ impl<'a> ExecContext<'a> {
             repo_facts,
             repo_scope,
             scratch_dir: resolved.scratch_dir,
+            wsl_interop_hidden,
         }
     }
 }
@@ -1005,6 +1009,22 @@ pub fn explain_exec(argv: &[String], ctx: &ExecContext) -> ExecExplain {
         && let Some(e) = explain_setuid(first)
     {
         return e;
+    }
+
+    // Not for `git` and `gh`: their shims pick the real binary, which need not
+    // be the one this name resolves to.
+    if ctx.wsl_interop_hidden && !matches!(base.as_str(), "git" | "gh") && is_windows_program(first)
+    {
+        return ExecExplain {
+            decision: Decision::Blocked,
+            reason: "Windows programs cannot start in this run: Bubblewrap hides the WSL \
+                     interop socket they need."
+                .to_string(),
+            fix: Some(
+                "run it from a terminal outside cplt. See docs/known-impacts.md.".to_string(),
+            ),
+            objection: None,
+        };
     }
 
     // ── Docker family: gated by allow_docker (socket = host RCE) ──
@@ -1341,6 +1361,27 @@ fn explain_setuid(cmd: &str) -> Option<ExecExplain> {
             objection: None,
         }
     })
+}
+
+/// Whether WSL would hand `cmd` to Windows. WSL decides by the `MZ` header, not
+/// the name, so a Linux script on `/mnt/c` is not one. The name counts only
+/// when there is no header to read.
+fn is_windows_program(cmd: &str) -> bool {
+    use std::io::Read as _;
+    let mut path = PathBuf::from(cmd);
+    if !cmd.contains('/') {
+        path = crate::sandbox::which_binary(cmd).unwrap_or(path);
+    }
+    let path = path.canonicalize().unwrap_or(path);
+    let mut magic = [0u8; 2];
+    let read = crate::untrusted::open_untrusted(&path)
+        .is_ok_and(|f| f.is_some_and(|mut f| f.read_exact(&mut magic).is_ok()));
+    if read {
+        magic == *b"MZ"
+    } else {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
 }
 
 fn looks_like_tmp_path(cmd: &str) -> bool {
@@ -2113,6 +2154,7 @@ mod tests {
             repo_facts: crate::gh_proxy::RepoFacts::default(),
             repo_scope: Vec::new(),
             scratch_dir: true,
+            wsl_interop_hidden: false,
         }
     }
 
@@ -2655,6 +2697,68 @@ mod tests {
             assert!(e.reason.contains("Seatbelt"), "unexpected reason");
         } else {
             assert!(!e.reason.contains("Seatbelt"), "unexpected reason");
+        }
+    }
+
+    /// #1381: a Windows program cannot start while bubblewrap hides the WSL
+    /// interop socket. Its header decides, so a Linux program stays allowed.
+    #[test]
+    fn windows_program_is_blocked_only_while_interop_is_hidden() {
+        let gh = GhGuardPolicy::default();
+        let git = GitGuardPolicy::default();
+        let mut ctx = exec_ctx(&gh, &git, true);
+        // Not /tmp: the tmp-exec rule would block every file here.
+        let target = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        std::fs::create_dir_all(target).unwrap();
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let file = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path.display().to_string()
+        };
+        let link = |name: &str, to: &str| {
+            let path = dir.path().join(name);
+            std::os::unix::fs::symlink(to, &path).unwrap();
+            path.display().to_string()
+        };
+        let exe = file("tool.exe", "MZ\u{0}");
+        let empty = file("EMPTY.EXE", "");
+        let windows = [
+            link("link", &exe),
+            link("empty-link", &empty),
+            // Docker being on does not make a Windows docker start.
+            link("docker", &exe),
+            file("no-extension", "MZ\u{0}"),
+            dir.path().join("not-built.exe").display().to_string(),
+            "cplt-no-such-tool.EXE".to_string(),
+            exe,
+            empty,
+        ];
+        let script = file("script.exe", "#!/bin/sh\n");
+        let linux = [
+            link("script-link.exe", &script),
+            script,
+            file("tool", "#!/bin/sh\n"),
+            // The guard's shim picks the real git.
+            link("git", &windows[0]),
+        ];
+
+        ctx.wsl_interop_hidden = true;
+        for cmd in &windows {
+            let e = explain_exec(&[cmd.clone(), "arg".into()], &ctx);
+            assert_eq!(e.decision, Decision::Blocked, "{cmd}: {}", e.reason);
+            assert!(e.reason.contains("WSL interop socket"), "{}", e.reason);
+            assert!(e.fix.unwrap().contains("outside cplt"));
+        }
+        for cmd in &linux {
+            let e = explain_exec(std::slice::from_ref(cmd), &ctx);
+            assert_eq!(e.decision, Decision::Allowed, "{cmd}: {}", e.reason);
+        }
+
+        ctx.wsl_interop_hidden = false;
+        for cmd in &windows {
+            let e = explain_exec(std::slice::from_ref(cmd), &ctx);
+            assert_eq!(e.decision, Decision::Allowed, "{cmd}: {}", e.reason);
         }
     }
 
