@@ -7242,7 +7242,8 @@ static CREDENTIAL_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::A
 static CREDENTIAL_FORWARDED_SIGNAL: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(0);
 
-const CREDENTIAL_FORWARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+const CREDENTIAL_FORWARDED_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
 
 extern "C" fn forward_credential_signal(sig: libc::c_int) {
     use std::sync::atomic::Ordering;
@@ -7259,7 +7260,7 @@ extern "C" fn forward_credential_signal(sig: libc::c_int) {
 }
 
 struct CredentialSignalGuard {
-    prev_actions: [(libc::c_int, libc::sigaction); 3],
+    prev_actions: [(libc::c_int, libc::sigaction); CREDENTIAL_FORWARDED_SIGNALS.len()],
     installed: bool,
     blocked: bool,
     prev_mask: libc::sigset_t,
@@ -7291,11 +7292,8 @@ impl CredentialSignalGuard {
             // a termination signal arrives while writing the credential block.
             new_act.sa_flags = 0;
 
-            let mut prev_actions: [(libc::c_int, libc::sigaction); 3] = [
-                (CREDENTIAL_FORWARDED_SIGNALS[0], std::mem::zeroed()),
-                (CREDENTIAL_FORWARDED_SIGNALS[1], std::mem::zeroed()),
-                (CREDENTIAL_FORWARDED_SIGNALS[2], std::mem::zeroed()),
-            ];
+            let mut prev_actions = CREDENTIAL_FORWARDED_SIGNALS
+                .map(|sig| (sig, std::mem::zeroed::<libc::sigaction>()));
             for (sig, old_act) in &mut prev_actions {
                 libc::sigaction(*sig, std::ptr::null(), old_act);
                 if old_act.sa_sigaction != libc::SIG_IGN {
@@ -7356,8 +7354,10 @@ impl Drop for CredentialSignalGuard {
 
 /// Run `gh auth git-credential get`: read the blank-line-terminated stdin
 /// block, attach `GH_TOKEN` only for `github.com` / `gist.github.com`, and pipe
-/// the input to `gh`.
+/// the input to `gh`. Exits with the code a shell would report for `gh`.
 fn exec_credential_helper(mut command: std::process::Command, name: &str) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+
     let stdin_bytes = match gh_proxy::read_credential_stdin(std::io::stdin().lock()) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -7371,14 +7371,28 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
         command.env("GH_TOKEN", token);
     }
     command.stdin(std::process::Stdio::piped());
-    ExitCode::from(run_child(command, name, &stdin_bytes))
+    let Some(status) = run_child(command, name, &stdin_bytes) else {
+        return ExitCode::FAILURE;
+    };
+    let forwarded_sig = CREDENTIAL_FORWARDED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+    let code = match (status.code(), status.signal()) {
+        (Some(0), _) if forwarded_sig != 0 => 128 + forwarded_sig,
+        (Some(code), _) => code,
+        (None, Some(sig)) => 128 + sig,
+        (None, None) => 1,
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 /// Run `command` as a child instead of exec'ing it, for a caller that has work
 /// left to do: write `stdin_bytes` when its stdin is piped, forward termination
-/// signals (`SIGTERM`, `SIGHUP`, `SIGINT`), and reap it. Returns the exit code
-/// a shell would report, so 0 only for a child that succeeded.
-fn run_child(mut command: std::process::Command, name: &str, stdin_bytes: &[u8]) -> u8 {
+/// signals (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and reap it. `None` when
+/// it could not be run, which has then been reported.
+fn run_child(
+    mut command: std::process::Command,
+    name: &str,
+    stdin_bytes: &[u8],
+) -> Option<std::process::ExitStatus> {
     use std::io::Write;
     use std::sync::atomic::Ordering;
 
@@ -7406,7 +7420,7 @@ fn run_child(mut command: std::process::Command, name: &str, stdin_bytes: &[u8])
         Err(err) => {
             drop(sig_guard);
             ui::error(&format!("Failed to exec {name}: {err}"));
-            return 1;
+            return None;
         }
     };
     let child_pid = child.id();
@@ -7461,38 +7475,33 @@ fn run_child(mut command: std::process::Command, name: &str, stdin_bytes: &[u8])
     }
 
     let wait_res = child.wait();
-    let forwarded_sig = CREDENTIAL_FORWARDED_SIGNAL.load(Ordering::SeqCst);
     drop(sig_guard);
 
     if let Some(err) = write_failed {
         ui::error(&format!("Failed to write stdin to {name}: {err}"));
-        return 1;
+        return None;
     }
 
-    match wait_res {
-        Ok(status) => {
-            if let Some(code) = status.code() {
-                if forwarded_sig != 0 && code == 0 {
-                    u8::try_from(128 + forwarded_sig).unwrap_or(1)
-                } else {
-                    u8::try_from(code).unwrap_or(1)
-                }
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    if let Some(sig) = status.signal() {
-                        return u8::try_from(128 + sig).unwrap_or(1);
-                    }
-                }
-                1
-            }
+    wait_res
+        .inspect_err(|err| ui::error(&format!("Failed to wait for {name}: {err}")))
+        .ok()
+}
+
+/// End the way an exec'd child would have: by its signal, when it died of one.
+/// After a plain exit 130 a shell goes on with its loop; after SIGINT it stops.
+fn exit_like(status: std::process::ExitStatus) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+
+    let code = status.signal().map_or(status.code(), |sig| {
+        // SAFETY: plain libc calls; no other thread relies on the disposition.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
         }
-        Err(err) => {
-            ui::error(&format!("Failed to wait for {name}: {err}"));
-            1
-        }
-    }
+        // Still here: the caller has the signal blocked.
+        Some(128 + sig)
+    });
+    ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
 }
 
 /// The token cplt cached at launch for the real `gh` (`$TMPDIR/.gh-exec-token`),
@@ -7671,9 +7680,9 @@ fn push_without_upstream(args: &[String]) -> Option<Vec<String>> {
 /// parent will record the upstream at session end (`cplt::upstream`).
 const UPSTREAM_DROPPED_NOTICE: &str = concat!(
     "cplt: pushing without -u, because .git/config is read-only in the sandbox. ",
-    "cplt records the upstream when the session ends, if the push qualifies; ",
-    "otherwise it prints the `git branch -u` line to run. Until then, name the ",
-    "branch on later pushes: `git push origin HEAD:<branch>`."
+    "If the push succeeds, cplt records the upstream when the session ends, or ",
+    "prints the `git branch -u` line to run. Until then, name the branch on ",
+    "later pushes: `git push origin HEAD:<branch>`."
 );
 
 /// The same note for a run where nothing is recorded (`--quiet`, which
@@ -7810,15 +7819,17 @@ fn run_git_gate(
         eprintln!("{notice}");
         let mut push = scrubbed_command(real_git, ssh.as_deref());
         push.args(push_args);
-        let code = run_child(push, "git", &[]);
+        let Some(status) = run_child(push, "git", &[]) else {
+            return ExitCode::FAILURE;
+        };
         // A failed push leaves no remote branch to track (#1143).
-        if code == 0 && !cplt::upstream::record(Path::new(&scratch), &cwd, &argv) {
+        if status.success() && !cplt::upstream::record(Path::new(&scratch), &cwd, &argv) {
             eprintln!(
                 "cplt: could not record the upstream for this push. Outside the sandbox, run: {}",
                 cplt::upstream::hint_for(&argv)
             );
         }
-        return ExitCode::from(code);
+        return exit_like(status);
     }
     perform_gate_effect(real_git, "git", args, effect, ssh.as_deref())
 }

@@ -282,7 +282,7 @@ The flag does nothing except write that config, so the push itself is
 unchanged, and git has no failed write to report. The one line cplt prints
 instead:
 
-``cplt: pushing without -u, because .git/config is read-only in the sandbox. cplt records the upstream when the session ends, if the push qualifies; otherwise it prints the `git branch -u` line to run. Until then, name the branch on later pushes: `git push origin HEAD:<branch>`.``
+``cplt: pushing without -u, because .git/config is read-only in the sandbox. If the push succeeds, cplt records the upstream when the session ends, or prints the `git branch -u` line to run. Until then, name the branch on later pushes: `git push origin HEAD:<branch>`.``
 
 When the session ends, cplt sets `branch.<branch>.remote` and
 `branch.<branch>.merge` itself, outside the sandbox, and prints one line per
@@ -292,7 +292,8 @@ branch. It does this only when all of these hold:
   `git push -u <remote> HEAD`, with no other flags and no `src:dst` refspec.
   `HEAD` is the branch checked out when the push ran, not at session end
 - the push succeeded (git exited 0). A failed push records nothing, and cplt
-  prints no line for it
+  prints no line for it. A push of several refs where only some were rejected
+  counts as failed
 - the repository is the launch repository or one named with `--repo-dir`, not
   a clone nested inside one
 - the branch exists locally, the remote is one `git remote` lists, and the git
@@ -305,6 +306,9 @@ For any other successful push cplt prints the line to run yourself:
 `git branch -u <remote>/<branch> <branch>`.
 
 A branch pushed with `-u` more than once gets the remote of the last push.
+
+For these pushes git runs as a child of the `git` wrapper. A SIGKILL sent only
+to the wrapper cannot be passed on: git keeps running, and nothing is recorded.
 
 Under `--quiet`, which `cplt exec` defaults to, nothing is recorded and no
 line is printed at session end. The in-session note says so instead:
