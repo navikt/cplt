@@ -651,20 +651,21 @@ pub fn write_session_brief(
 ) -> std::io::Result<std::path::PathBuf> {
     let path = scratch_dir.join(BRIEF_MD);
     let brief = generate_session_brief(facts);
-    std::fs::write(&path, &brief)?;
+    crate::scratch::write_session_file(&path, brief.as_bytes(), 0o644)?;
     // Copilot's copy, for `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` (#967).
     let copilot = scratch_dir.join(COPILOT_DIR).join(COPILOT_FILE);
     if let Some(parent) = copilot.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&copilot, &brief)?;
+    crate::scratch::write_session_file(&copilot, brief.as_bytes(), 0o644)?;
     // Written second, and its failure does NOT take the prose down with it: the
     // Markdown is already on disk by the time this runs, and the environment
     // variables are set per file that exists, so a missing JSON costs the agent
     // nothing it had. The error is still returned so the caller warns.
-    std::fs::write(
-        scratch_dir.join(BRIEF_JSON),
-        generate_session_brief_json(facts),
+    crate::scratch::write_session_file(
+        &scratch_dir.join(BRIEF_JSON),
+        generate_session_brief_json(facts).as_bytes(),
+        0o644,
     )?;
     Ok(path)
 }
@@ -2305,7 +2306,7 @@ mod tests {
     /// has; with no brief, neither; other agents never.
     #[test]
     fn delivery_env_per_agent() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let scratch = tmp.path();
         let none = |_: &str| None;
         for agent in [Agent::Copilot, Agent::OpenCode, Agent::Claude] {
@@ -2318,9 +2319,17 @@ mod tests {
 
         let resolved = base_resolved();
         let facts = BriefFacts::capture(&resolved, Agent::Copilot, home(), &[], false);
-        write_session_brief(scratch, &facts).unwrap();
         let md = scratch.join(BRIEF_MD);
         let copy = scratch.join(COPILOT_DIR).join(COPILOT_FILE);
+        // A link already at a brief's name is replaced, not written through.
+        let target = scratch.join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        for link in [&md, &copy, &scratch.join(BRIEF_JSON)] {
+            std::os::unix::fs::symlink(&target, link).unwrap();
+        }
+        write_session_brief(scratch, &facts).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&md).unwrap());
 
         let dir = scratch.join(COPILOT_DIR).display().to_string();
@@ -2376,7 +2385,7 @@ mod tests {
     /// brief was written.
     #[test]
     fn claude_brief_args_rewrite() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let scratch = tmp.path();
         let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
 

@@ -993,8 +993,6 @@ fn install_command_wrappers(
     worktree_root: Option<&Path>,
     cplt_exec_denied: Option<&Path>,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-
     // Find cplt binary (ourselves)
     let Ok(cplt_bin) = std::env::current_exe() else {
         return;
@@ -1156,10 +1154,11 @@ fn install_command_wrappers(
                     .as_deref(),
             )
         };
-        let wrapper_path = bin_dir.join("gh");
-        if std::fs::write(&wrapper_path, script).is_ok() {
-            let _ = std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755));
-            installed_any = true;
+        match crate::scratch::write_session_file(&bin_dir.join("gh"), script.as_bytes(), 0o755) {
+            Ok(()) => installed_any = true,
+            Err(e) => ui::warn(&format!(
+                "gh guard not installed: cannot write its wrapper: {e}"
+            )),
         }
     }
 
@@ -1291,10 +1290,11 @@ fn install_command_wrappers(
                 &repo_facts,
             )
         };
-        let wrapper_path = bin_dir.join("git");
-        if std::fs::write(&wrapper_path, script).is_ok() {
-            let _ = std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755));
-            installed_any = true;
+        match crate::scratch::write_session_file(&bin_dir.join("git"), script.as_bytes(), 0o755) {
+            Ok(()) => installed_any = true,
+            Err(e) => ui::warn(&format!(
+                "git guard not installed: cannot write its wrapper: {e}"
+            )),
         }
     }
 
@@ -1386,7 +1386,6 @@ fn install_push_hint_helper(
     sandbox: &crate::sandbox::PreparedSandbox,
     inherit_env: bool,
 ) {
-    use std::os::unix::fs::PermissionsExt;
     let (Some(hint), Some(scratch)) =
         (sandbox.push_hint.as_deref(), sandbox.scratch_dir.as_deref())
     else {
@@ -1395,8 +1394,12 @@ fn install_push_hint_helper(
     let dir = scratch.join("bin");
     let path = dir.join("cplt-push-hint-credential");
     if std::fs::create_dir_all(&dir).is_err()
-        || std::fs::write(&path, push_hint_helper_script(hint)).is_err()
-        || std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).is_err()
+        || crate::scratch::write_session_file(
+            &path,
+            push_hint_helper_script(hint).as_bytes(),
+            0o755,
+        )
+        .is_err()
     {
         return;
     }
@@ -1442,7 +1445,6 @@ fn install_open_url_shims(
     sandbox: &crate::sandbox::PreparedSandbox,
     inherit_env: bool,
 ) {
-    use std::os::unix::fs::PermissionsExt;
     let (Some(socket), Some(dir)) = (sandbox.mcp_socket.as_deref(), sandbox.open_url_shim_dir())
     else {
         return;
@@ -1472,9 +1474,7 @@ fn install_open_url_shims(
             )
         };
         let path = dir.join(name);
-        if std::fs::write(&path, script).is_err()
-            || std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).is_err()
-        {
+        if crate::scratch::write_session_file(&path, script.as_bytes(), 0o755).is_err() {
             return;
         }
     }
@@ -3766,13 +3766,16 @@ mod gh_config_dir_pin_tests {
     /// launch, so the gate can pin it.
     #[test]
     fn installed_gh_wrapper_bakes_in_the_launch_gh_config_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let home = tmp.path().join("home");
         let bin = tmp.path().join("path");
         let scratch = tmp.path().join("scratch");
-        for d in [&home, &bin, &scratch] {
+        for d in [&home, &bin, &scratch.join("bin")] {
             std::fs::create_dir_all(d).unwrap();
         }
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, scratch.join("bin/gh")).unwrap();
         let gh = bin.join("gh");
         std::fs::write(&gh, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3811,6 +3814,7 @@ mod gh_config_dir_pin_tests {
                 );
             },
         );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         let script = std::fs::read_to_string(scratch.join("bin/gh")).unwrap();
         assert!(
             script.contains(&format!(" --gh-config-dir '{h}/.config/gh' ")),
@@ -3837,9 +3841,12 @@ mod git_transport_env_record_tests {
     /// so the gate can compare them at push time.
     #[test]
     fn installed_git_wrapper_records_the_child_transport_env() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let scratch = tmp.path().join("scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(scratch.join("bin")).unwrap();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, scratch.join("bin/git")).unwrap();
         let gh_guard = crate::config::GhGuardPolicy {
             enabled: false,
             ..Default::default()
@@ -3867,9 +3874,11 @@ mod git_transport_env_record_tests {
             None,
             None,
         );
-        let Ok(script) = std::fs::read_to_string(scratch.join("bin/git")) else {
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        if scratch.join("bin/git").is_symlink() {
             return; // no git available
-        };
+        }
+        let script = std::fs::read_to_string(scratch.join("bin/git")).unwrap();
         assert!(
             script
                 .contains(r#""transport_env":{"GIT_SSH":"/k/ssh","GIT_SSH_COMMAND":"ssh -i key"}"#),

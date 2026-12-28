@@ -905,7 +905,7 @@ pub fn prepare(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
 ///
 /// `create_mask_placeholder` says whether `config.scratch_dir` is a real
 /// session dir the deny-mask placeholder may be created in. Inspect-only runs
-/// pass a would-be path under the agent-writable cache, so only a launch or
+/// pass a would-be path that may not exist, so only a launch or
 /// `cplt check`'s live probes set it.
 pub fn prepare_with_pnpm_shadow(
     config: &SandboxConfig,
@@ -1250,9 +1250,7 @@ fn validate_pnpm_tool_dirs(config: &SandboxConfig) -> Result<(), String> {
 ///   A linked entry's target is never created (see `prepare_impl`).
 /// - `~/.cache` itself sits in `$HOME`, which the sandbox cannot write, so
 ///   only the user can have linked it. It is refused under the same key, and
-///   otherwise its target must pass the same checks. The scratch directory,
-///   on by default, refuses a linked `~/.cache` on its own (`scratch::create`),
-///   so this only matters with `--no-scratch-dir`.
+///   otherwise its target must pass the same checks.
 ///
 /// Returns `(path as generated, canonical path)` for each grant, empty on
 /// macOS. Seatbelt matches the resolved path against rules on the literal
@@ -3007,12 +3005,12 @@ pub fn session_writable_roots(
     project_dir: &Path,
     named_roots: &[PathBuf],
     allow_write: &[PathBuf],
-    scratch_dir: Option<&Path>,
+    scratch_bases: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = vec![project_dir.to_path_buf()];
     roots.extend(named_roots.iter().cloned());
     roots.extend(allow_write.iter().cloned());
-    roots.extend(scratch_dir.map(Path::to_path_buf));
+    roots.extend(scratch_bases.iter().cloned());
     roots.extend(always_writable_roots());
     #[cfg(not(target_os = "macos"))]
     roots.push(PathBuf::from("/tmp"));

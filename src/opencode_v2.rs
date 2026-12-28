@@ -165,13 +165,12 @@ pub fn prepare(scratch: &Path, home: &Path, launch_dir: &Path) -> Result<Session
     let port = free_port().map_err(|e| format!("no free loopback port: {e}"))?;
     let password = crate::scratch::generate_session_id()?;
     let body = serde_json::json!({ "port": port, "password": password }).to_string();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(config.join("opencode/service.json"))
-        .and_then(|mut f| f.write_all(body.as_bytes()))
-        .map_err(|e| format!("cannot write service.json: {e}"))?;
+    crate::scratch::write_session_file(
+        &config.join("opencode/service.json"),
+        body.as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("cannot write service.json: {e}"))?;
     let mut env = vec![
         ("XDG_CONFIG_HOME".into(), config.display().to_string()),
         ("XDG_STATE_HOME".into(), state.display().to_string()),
@@ -307,7 +306,7 @@ fn carry_in_at(
         // back over.
         _ => return Err(()),
     };
-    std::fs::write(own.join(name), &text).map_err(|_| ())?;
+    crate::scratch::write_session_file(&own.join(name), text.as_bytes(), 0o600).map_err(|_| ())?;
     Ok(Some(text))
 }
 
@@ -1709,7 +1708,7 @@ mod tests {
     /// an overlay link; both files present keep today's links.
     #[test]
     fn global_config_is_loaded_by_its_real_path() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let oc = tmp.path().join("opencode");
         std::fs::create_dir_all(&oc).unwrap();
 
@@ -1955,7 +1954,7 @@ mod tests {
     /// where the token must not even be asked for.
     #[test]
     fn github_mcp_stays_off_without_its_preconditions() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let oc = tmp.path().join(".config/opencode");
         std::fs::create_dir_all(&oc).unwrap();
         let entry = r#"{"mcp":{"servers":{"gh":{"type":"remote","url":"https://api.githubcopilot.com/mcp"}}}}"#;
@@ -2053,7 +2052,7 @@ mod tests {
     /// turns it off at the next launch.
     #[test]
     fn github_mcp_from_writable_config_only_toggles_the_forced_proxy() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let oc = tmp.path().join(".config/opencode");
         std::fs::create_dir_all(&oc).unwrap();
         let hostile = r#"{"mcp":{"servers":{
@@ -2140,7 +2139,13 @@ mod tests {
 
     #[test]
     fn prepare_writes_a_private_service_config() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
+        // A link already at the name is replaced, not written through.
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let config = tmp.path().join("opencode-v2/config/opencode");
+        std::fs::create_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(&target, config.join("service.json")).unwrap();
         let s = temp_env::with_vars(
             [
                 ("XDG_CONFIG_HOME", None::<&str>),
@@ -2157,6 +2162,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         let port = v["port"].as_u64().unwrap();
         assert_eq!(v["password"].as_str().unwrap().len(), 32);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let env: std::collections::HashMap<_, _> = s.env.into_iter().collect();
@@ -2216,7 +2222,7 @@ mod tests {
     /// dotfiles-linked `~/.local/state`) must not reach a `nofollow` rule.
     #[test]
     fn history_grant_resolves_a_linked_state_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let real = tmp.path().join("real");
         std::fs::create_dir_all(&real).unwrap();
         let linked = tmp.path().join("linked");
@@ -2249,7 +2255,7 @@ mod tests {
     /// A hard-linked history file is never granted, like `grant_file`.
     #[test]
     fn history_grant_refuses_a_hard_link() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let state = tmp.path().join("state/opencode");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(tmp.path().join("other"), "x").unwrap();
@@ -2276,7 +2282,7 @@ mod tests {
     /// and the prompt history is a link to the host file.
     #[test]
     fn state_carries_models_and_history() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (host, own) = (tmp.path().join("host"), tmp.path().join("own"));
         std::fs::create_dir_all(&own).unwrap();
         assert_eq!(carry_in_state(&host, &own), Ok(None), "no host model.json");
@@ -2289,7 +2295,12 @@ mod tests {
         std::fs::remove_file(own.join("prompt-history.jsonl")).unwrap();
 
         std::fs::write(host.join("model.json"), r#"{"a":1}"#).unwrap();
+        // A link already at the name is replaced, not written through.
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, own.join("model.json")).unwrap();
         let before = carry_in_state(&host, &own).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         let dir = open_dir(&own).unwrap();
         assert_eq!(before.as_deref(), Some(r#"{"a":1}"#));
         assert_eq!(
@@ -2344,7 +2355,7 @@ mod tests {
     /// changed, and a refused host file is neither carried nor overwritten.
     #[test]
     fn state_carries_tui_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (oc, own) = (tmp.path().join("host"), tmp.path().join("own/tui"));
         let host = oc.join(TUI_DIR);
         std::fs::create_dir_all(&oc).unwrap();
@@ -2421,7 +2432,7 @@ mod tests {
     fn tui_copy_in_refuses_a_fifo() {
         use crate::untrusted::tests::{bounded, mkfifo};
         use std::os::unix::fs::FileTypeExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (oc, own) = (tmp.path().join("host"), tmp.path().join("own/tui"));
         let host = oc.join(TUI_DIR);
         std::fs::create_dir_all(&host).unwrap();
@@ -2446,7 +2457,7 @@ mod tests {
     #[test]
     fn tui_copy_back_refuses_a_fifo() {
         use crate::untrusted::tests::{bounded, mkfifo};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (oc, own) = (tmp.path().join("host"), tmp.path().join("own/tui"));
         let host = oc.join(TUI_DIR);
         std::fs::create_dir_all(&host).unwrap();
@@ -2543,7 +2554,7 @@ mod tests {
     /// relocated `OPENCODE_CONFIG_DIR`s.
     #[test]
     fn cli_json_is_carried_and_saved_on_atomic_rename() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let home = tmp.path().join("home");
         let cfg = home.join(".config");
         let state = home.join(".local/state");
@@ -2767,7 +2778,7 @@ mod tests {
             ),
             ("invalid JSON", r#"{"plugins":["a","#),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::scratch::canonical_tempdir();
             let host = tmp.path().join("host");
             let own = tmp.path().join("own");
             std::fs::create_dir_all(&host).unwrap();

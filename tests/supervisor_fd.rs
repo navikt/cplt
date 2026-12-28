@@ -625,6 +625,63 @@ fn caller_loss_releases_scratch_and_preserves_project_changes() {
     );
 }
 
+/// A session can write in its own scratch dir, but not replace it, and not
+/// touch another session's dir or the directory that holds them.
+#[test]
+fn a_session_cannot_change_the_scratch_base() {
+    let dir = common::home_temp_dir("scratch-base");
+    let base = cplt::scratch::ScratchDir::base(common::scratch_home());
+    let peer = base.join("0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&peer).unwrap();
+    std::fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut cmd = command(dir.path());
+    launch_args(
+        &mut cmd,
+        true,
+        r#"
+t() { if "$@" 2>/dev/null; then echo "CHANGED: $*"; fi; }
+base=${TMPDIR%/*}; peer=$base/0123456789abcdef0123456789abcdef
+echo ok > "$TMPDIR/own" && echo "own write"
+t mkdir "$peer/bin"
+t ln -s /nonexistent "$peer/git"
+t mv "$peer" "$TMPDIR/peer"
+t rmdir "$peer"
+t mkdir "$base/new"
+t mv "$TMPDIR" "$base/moved"
+t mv "$base" "$base.old"
+echo done
+"#,
+        false,
+    );
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let ctx = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("own write") && stdout.contains("done"),
+        "{ctx}"
+    );
+    assert!(!stdout.contains("CHANGED"), "{ctx}");
+    assert!(peer.is_dir(), "{ctx}");
+}
+
+/// Tools expect a writable `~/.cache`, and Landlock can only grant one that
+/// exists, so a launch in a new home creates it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_home_gets_a_writable_cache_dir() {
+    let dir = common::home_temp_dir("new-home");
+    let home = common::home_temp_dir("new-home-home");
+    let mut cmd = command(dir.path());
+    cmd.env("HOME", home.path());
+    launch_args(&mut cmd, true, "echo ok > ~/.cache/probe", false);
+    let out = cmd.output().unwrap();
+    assert!(
+        home.path().join(".cache/probe").is_file(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn check_supervisor_reader_identity(bwrap: bool) {
     use std::os::unix::fs::MetadataExt;
     let dir = common::home_temp_dir("supervisor");

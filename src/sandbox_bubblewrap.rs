@@ -1106,7 +1106,7 @@ impl DenyMasks {
 /// inspect-only runs write nothing to the host (#1198), and
 /// [`test_functionality`] probes without it. The caller decides, because only
 /// it knows whether `scratch_dir` is a real session dir (a launch, or `cplt
-/// check`'s live probes) or the would-be path under the agent-writable cache,
+/// check`'s live probes) or a would-be path that may not exist,
 /// where whatever already sits there must not be followed.
 pub(crate) fn plan_deny_masks(
     extra_deny: &[PathBuf],
