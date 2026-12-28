@@ -1629,6 +1629,34 @@ Grant read access to the directory for your version, for example JDK 17:
 cplt config set allow.read /etc/java-17-openjdk
 ```
 
+## Gradle 8.14.8 and 9.9.2: "Mount point not found" (Linux without bubblewrap)
+
+These two Gradle releases fail at startup inside cplt when bubblewrap is not
+active:
+
+```
+Could not create service of type DaemonDir using DaemonRegistryServices.createDaemonDir().
+Caused by: java.io.IOException: Mount point not found
+```
+
+They ask Java which file system a directory is on. On Linux, Java reads the
+mount list under `/proc/self` for that, and without bubblewrap only the agent's
+first process can read its own `/proc/self`
+([why](#docker-and-testcontainers)). The Gradle daemon is always a later
+process. The file system and the JDK version make no difference.
+
+Upgrade the project to Gradle 8.14.9 or 9.9.3, which carry on when the lookup
+fails ([gradle/gradle#39938](https://github.com/gradle/gradle/pull/39938)). Run
+this outside cplt:
+
+```bash
+./gradlew :wrapper --gradle-version=8.14.9 && ./gradlew :wrapper
+```
+
+If you cannot upgrade, install bubblewrap. `--allow-read /proc` also works, but
+lets the agent read the command line of every process on the host. Other Java
+programs that call `Files.getFileStore` fail the same way.
+
 ## Kotlin/Native toolchain
 
 `~/.konan` is a store like `~/.gradle`: writable, `file-map-executable`, no `process-exec`. Kotlin/Native downloads an LLVM toolchain into `~/.konan/dependencies` on first use and a native link execs `clang++` from it, so on macOS every `link*Executable*` task failed with `Cannot run program ".../.konan/dependencies/llvm-.../bin/clang++": Exec failed, error: 1 (Operation not permitted)` ([#323](https://github.com/navikt/cplt/issues/323)).
