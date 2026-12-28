@@ -81,6 +81,8 @@ const JVM_NON_PROXY_HOSTS: &str = "localhost|*.localhost|127.*|[::1]|::1|0.0.0.0
 /// - `java.rmi.server.hostname` — forces RMI (used by the Kotlin daemon) to
 ///   localhost; otherwise `InetAddress.getLocalHost()` can resolve to a
 ///   non-loopback IP via mDNS, which the sandbox blocks on non-443 ports.
+/// - `org.gradle.daemon.registry.base` — see [`gradle_registry_dir`]; here for
+///   Tooling API clients, which do not read `GRADLE_OPTS`.
 /// - `java.net.preferIPv4Stack` (macOS only) — keeps localhost connections on
 ///   AF_INET so SBPL's `localhost:*` filter matches; it cannot match the
 ///   IPv4-mapped `::ffff:127.0.0.1` a dual-stack socket produces. Linux Landlock
@@ -99,6 +101,7 @@ fn java_tool_options(scratch_dir: Option<&Path>, proxy_port: Option<u16>) -> Opt
         flags.push(format!("-Djava.io.tmpdir={s}"));
         flags.push(format!("-Djansi.tmpdir={s}"));
         flags.push("-Djava.rmi.server.hostname=localhost".to_string());
+        flags.push(format!("-D{GRADLE_REGISTRY_PROPERTY}={s}/gradle-daemon"));
         #[cfg(target_os = "macos")]
         flags.push("-Djava.net.preferIPv4Stack=true".to_string());
     }
@@ -117,6 +120,26 @@ fn java_tool_options(scratch_dir: Option<&Path>, proxy_port: Option<u16>) -> Opt
     }
 
     (!flags.is_empty()).then(|| flags.join(" "))
+}
+
+const GRADLE_REGISTRY_PROPERTY: &str = "org.gradle.daemon.registry.base";
+
+/// Where Gradle in the sandbox registers its daemons. The default, `daemon/`
+/// in the Gradle user home, belongs to the host
+/// (`sandbox_policy::gradle_daemon_dirs`). With no scratch dir it goes in
+/// Gradle's own temp dir, which every build can already write; the pid keeps
+/// sessions apart.
+fn gradle_registry_dir(vars: &[(String, String)], scratch_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(scratch) = scratch_dir {
+        return Some(scratch.join("gradle-daemon"));
+    }
+    let var = |name: &str| {
+        vars.iter()
+            .find(|(k, v)| k == name && !v.is_empty())
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    let user_home = var("GRADLE_USER_HOME").or_else(|| var("HOME").map(|h| h.join(".gradle")))?;
+    Some(user_home.join(format!(".tmp/cplt-daemon-{}", std::process::id())))
 }
 
 /// Build the environment variable map for the sandboxed process.
@@ -313,6 +336,21 @@ pub fn build_sandbox_env(
             }
         } else {
             env.vars.push(("JAVA_TOOL_OPTIONS".to_string(), jvm_flags));
+        }
+    }
+
+    // The launcher scripts read GRADLE_OPTS, so a build keeps working when the
+    // project or the user sets JAVA_TOOL_OPTIONS and drops the flags above.
+    if let Some(dir) = gradle_registry_dir(&env.vars, scratch_dir) {
+        let mut flag = format!("-D{GRADLE_REGISTRY_PROPERTY}={}", dir.display());
+        if flag.contains(char::is_whitespace) {
+            flag = format!("\"{flag}\"");
+        }
+        match env.vars.iter_mut().find(|(k, _)| k == "GRADLE_OPTS") {
+            Some((_, v)) if v.contains(GRADLE_REGISTRY_PROPERTY) => {}
+            Some((_, v)) if !v.is_empty() => *v = format!("{v} {flag}"),
+            Some((_, v)) => *v = flag,
+            None => env.vars.push(("GRADLE_OPTS".to_string(), flag)),
         }
     }
 

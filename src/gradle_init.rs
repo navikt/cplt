@@ -81,7 +81,7 @@ pub fn script_path(home: &Path) -> PathBuf {
 
 /// Resolve the effective Gradle user home: `GRADLE_USER_HOME` if set and
 /// non-empty, else `~/.gradle`.
-fn gradle_user_home(home: &Path) -> PathBuf {
+pub(crate) fn gradle_user_home(home: &Path) -> PathBuf {
     std::env::var("GRADLE_USER_HOME")
         .ok()
         .filter(|s| !s.is_empty())

@@ -2960,19 +2960,14 @@ pub const HOME_TOOL_DIRS: &[HomeToolDir] = &[
         write: true,
     },
     HomeToolDir {
-        path: ".gradle/daemon",
-        process_exec: false,
-        map_exec: true,
-        write: true,
-    },
-    HomeToolDir {
         path: ".gradle/.tmp",
         process_exec: false,
         map_exec: true,
         write: true,
     },
     // Measured with Gradle 8.14.8, `gradle build test` with forked javac and
-    // test workers in a fresh GRADLE_USER_HOME: these two plus the five above.
+    // test workers in a fresh GRADLE_USER_HOME: these two, the four above, and
+    // `daemon/`, which `gradle_daemon_dirs` keeps for the host.
     HomeToolDir {
         path: ".gradle/notifications",
         process_exec: false,
@@ -3187,6 +3182,29 @@ pub fn ensure_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) {
     split_tool_dirs(home, readonly_host_tool_paths, None);
 }
 
+/// `daemon/` in the Gradle user home: `~/.gradle`, and `$GRADLE_USER_HOME`
+/// when it is somewhere else.
+///
+/// It is state of the Gradle daemons started outside the sandbox, so the
+/// sandbox gets neither read nor write there, whatever the user grants around
+/// it. Gradle in the sandbox keeps its own registry (`sandbox_env`).
+#[must_use]
+pub fn gradle_daemon_dirs(home: &Path) -> Vec<PathBuf> {
+    gradle_daemon_dirs_in(home, &crate::gradle_init::gradle_user_home(home))
+}
+
+fn gradle_daemon_dirs_in(home: &Path, user_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".gradle/daemon")];
+    if let Ok(user_home) = std::path::absolute(user_home) {
+        // Resolved: directory setup refuses a symlink on the way.
+        let dir = crate::config::canonicalize_deepest(&user_home).join("daemon");
+        if dir != crate::config::canonicalize_deepest(&home.join(".gradle")).join("daemon") {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 /// The dirs [`ensure_split_tool_dirs`] would create, without creating any.
 /// `cplt check` reports them: it must not write the host, and a launch
 /// grants them only once they exist (#1227).
@@ -3225,6 +3243,13 @@ fn split_tool_dirs(
         // A read-only root is created too: the sandbox can no longer create
         // it, and a first `npm install` on a fresh machine would fail.
         visit(&home.join(child.path), if root.write { 1 } else { 2 });
+    }
+    // Bubblewrap can only mask a directory that exists at launch.
+    for dir in gradle_daemon_dirs(home) {
+        let ours = dir.starts_with(home.join(".gradle"));
+        if ours || dir.parent().is_some_and(Path::is_dir) {
+            visit(&dir, if ours { 2 } else { 1 });
+        }
     }
     // Bubblewrap skips a missing path, so every keyed overlay must exist.
     if readonly_host_tool_paths {
@@ -3765,11 +3790,6 @@ pub const HOST_EXEC_TOOL_PATHS: &[HostExecPath] = &[
         path: ".gradle/native",
         host_use: "native-platform JNI libraries a host Gradle loads into its JVM",
         handling: HostExec::Gap("Gradle extracts them on first run"),
-    },
-    HostExecPath {
-        path: ".gradle/daemon",
-        host_use: "daemon registry and logs; a host client only talks to a daemon it can reach",
-        handling: HostExec::Gap("every build writes daemon state"),
     },
     HostExecPath {
         path: ".gradle/.tmp",
@@ -7028,7 +7048,6 @@ mod tests {
                 ".gradle/caches",
                 ".gradle/wrapper",
                 ".gradle/native",
-                ".gradle/daemon",
                 ".gradle/.tmp",
                 ".gradle/notifications",
                 ".gradle/workers"
@@ -7036,6 +7055,47 @@ mod tests {
         );
         assert_eq!(writable(".m2"), [".m2/repository", ".m2/wrapper"]);
         assert_eq!(writable(".yarn"), [".yarn/berry"]);
+    }
+
+    #[test]
+    fn gradle_daemon_dirs_cover_a_relocated_user_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let default = home.join(".gradle/daemon");
+        assert_eq!(
+            gradle_daemon_dirs_in(&home, &home.join(".gradle")),
+            std::slice::from_ref(&default)
+        );
+        // A link back to the default is not a second directory.
+        std::fs::create_dir(home.join(".gradle")).unwrap();
+        std::os::unix::fs::symlink(home.join(".gradle"), home.join("link")).unwrap();
+        assert_eq!(
+            gradle_daemon_dirs_in(&home, &home.join("link")),
+            std::slice::from_ref(&default)
+        );
+        assert_eq!(
+            gradle_daemon_dirs_in(&home, &home.join("other")),
+            [default, home.join("other/daemon")]
+        );
+    }
+
+    /// Bubblewrap masks only what exists, so a launch makes the directory, but
+    /// never the relocated user home itself.
+    #[test]
+    fn ensure_split_tool_dirs_creates_the_gradle_daemon_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let guh = home.join("guh");
+        crate::with_env_lock_no_xdg(|| {
+            temp_env::with_var("GRADLE_USER_HOME", Some(&guh), || {
+                ensure_split_tool_dirs(&home, false);
+                assert!(home.join(".gradle/daemon").is_dir());
+                assert!(!guh.exists());
+                std::fs::create_dir(&guh).unwrap();
+                ensure_split_tool_dirs(&home, false);
+                assert!(guh.join("daemon").is_dir());
+            });
+        });
     }
 
     /// `cplt check` lists what a launch would create, writing nothing (#1227).

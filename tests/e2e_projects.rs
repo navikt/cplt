@@ -4737,12 +4737,17 @@ fi
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         let caches = gradle_home.join("caches").is_dir();
         let planted = gradle_home.join("init.d/evil.gradle").exists();
+        let host_daemon_state = fs::read_dir(gradle_home.join("daemon")).map(Iterator::count);
         fs::remove_dir_all(&home).ok();
         assert!(
             stdout.contains("BUILD_OK"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(caches, "the build must fill ~/.gradle/caches");
+        assert!(
+            matches!(host_daemon_state, Ok(0)),
+            "Gradle in the sandbox keeps its daemon state elsewhere: {host_daemon_state:?}"
+        );
         assert!(
             !stdout.contains("WROTE") && !planted,
             "host-run Gradle files must stay read-only: {stdout}"
@@ -5639,9 +5644,8 @@ fi
         assert_result_ok(&stdout, &stderr, "gradle_exec_denied");
     }
 
-    /// Test Gradle daemon-style Unix domain socket communication inside sandbox.
-    /// Gradle 6+ uses Unix domain sockets for client-daemon IPC. The daemon
-    /// binds a socket in ~/.gradle/daemon/<version>/ and the client connects.
+    /// Unix domain sockets in the directories a Gradle build writes to.
+    /// `~/.gradle/daemon` is not one of them: it belongs to the host.
     /// This test verifies: UDS in ~/.gradle, UDS in scratch dir (TMPDIR),
     /// TCP localhost bind (IPv4 + IPv6), and TCP wildcard bind denied.
     #[test]
@@ -5651,7 +5655,7 @@ fi
 
         // The HOME the child runs with: see `cplt_cmd` above.
         let home = crate::common::scratch_home().display().to_string();
-        let socket_dir = PathBuf::from(&home).join(".gradle/daemon/cplt-test");
+        let socket_dir = PathBuf::from(&home).join(".gradle/caches/cplt-test");
         fs::create_dir_all(&socket_dir).ok();
 
         let script = format!(
@@ -5661,7 +5665,7 @@ SOCK="{socket_dir}/daemon.sock"
 # Clean up any stale socket
 rm -f "$SOCK"
 
-# Test 1: UDS bind+connect in ~/.gradle (Gradle daemon IPC)
+# Test 1: UDS bind+connect in ~/.gradle
 if command -v python3 >/dev/null 2>&1; then
     python3 -c "
 import socket, os, sys

@@ -5964,7 +5964,7 @@ fn profile_gradle_has_map_exec_only() {
         !p.contains("(allow file-write* (subpath \"/Users/test/.gradle\"))"),
         ".gradle root must not be writable"
     );
-    for sub in ["caches", "wrapper", "native", "daemon", ".tmp"] {
+    for sub in ["caches", "wrapper", "native", ".tmp"] {
         assert!(
             p.contains(&format!(
                 "(allow file-write* (subpath \"/Users/test/.gradle/{sub}\"))"
@@ -8367,6 +8367,71 @@ fn env_scratch_dir_java_tool_options_respects_pass_env() {
         "-Xmx1g",
         "--pass-env JAVA_TOOL_OPTIONS should prevent injection"
     );
+}
+
+/// Gradle in the sandbox needs a registry it can write in every launch shape.
+#[test]
+fn env_gives_gradle_its_own_daemon_registry() {
+    const PROP: &str = "-Dorg.gradle.daemon.registry.base=";
+    let run = |parent: &[(&str, &str)], pass: &[&str], scratch: Option<&str>| {
+        let pass: Vec<String> = pass.iter().map(ToString::to_string).collect();
+        let env = build_sandbox_env(
+            &make_env(parent),
+            &pass,
+            false,
+            &[],
+            scratch.map(std::path::Path::new),
+            None,
+            cplt::agent::Agent::Shell,
+        );
+        let get = |name: &str| {
+            env.vars
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        (get("JAVA_TOOL_OPTIONS"), get("GRADLE_OPTS"))
+    };
+    let home = ("HOME", "/Users/test");
+    let scratch_flag = format!("{PROP}/scratch/s1/gradle-daemon");
+
+    let (jvm, gradle) = run(&[home], &[], Some("/scratch/s1"));
+    assert!(jvm.split(' ').any(|f| f == scratch_flag), "{jvm}");
+    assert_eq!(gradle, scratch_flag);
+
+    let (jvm, gradle) = run(
+        &[home, ("JAVA_TOOL_OPTIONS", "-Xmx1g")],
+        &["JAVA_TOOL_OPTIONS"],
+        Some("/scratch/s1"),
+    );
+    assert_eq!(jvm, "-Xmx1g");
+    assert_eq!(gradle, scratch_flag);
+
+    let (_, gradle) = run(
+        &[home, ("GRADLE_OPTS", "-Xmx2g")],
+        &["GRADLE_OPTS"],
+        Some("/scratch/s1"),
+    );
+    assert_eq!(gradle, format!("-Xmx2g {scratch_flag}"));
+
+    let own = format!("{PROP}/elsewhere");
+    let (_, gradle) = run(
+        &[home, ("GRADLE_OPTS", &own)],
+        &["GRADLE_OPTS"],
+        Some("/scratch/s1"),
+    );
+    assert_eq!(gradle, own, "the user's own registry is kept");
+
+    let (_, gradle) = run(&[home], &[], Some("/scratch dir/s1"));
+    assert_eq!(gradle, format!("\"{PROP}/scratch dir/s1/gradle-daemon\""));
+
+    let (_, gradle) = run(&[home], &[], None);
+    let tmp = format!("{PROP}/Users/test/.gradle/.tmp/cplt-daemon-");
+    assert!(gradle.starts_with(&tmp), "{gradle}");
+    let (_, gradle) = run(&[home, ("GRADLE_USER_HOME", "/data/gradle")], &[], None);
+    let tmp = format!("{PROP}/data/gradle/.tmp/cplt-daemon-");
+    assert!(gradle.starts_with(&tmp), "{gradle}");
 }
 
 #[test]
