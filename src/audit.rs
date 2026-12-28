@@ -1917,7 +1917,8 @@ impl SnapshotStores {
     }
 
     /// Entries with findings, and stores gone since capture. Capture moved aside
-    /// what had findings then, so these are new or changed.
+    /// what had findings then, so these are new or changed, unless that move
+    /// failed.
     fn flagged(&self) -> (Vec<StoreEntry>, Vec<PathBuf>) {
         let now = self.scan();
         let gone = self
