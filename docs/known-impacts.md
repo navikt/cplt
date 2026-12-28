@@ -102,7 +102,8 @@ your own value.
 **Set `GRADLE_USER_HOME` to an absolute path.** cplt resolves a relative value,
 such as `.gradle`, from the directory you start it in, while Gradle resolves it
 from the directory Gradle runs in. When the two differ, the settings above apply
-to the wrong directory. In `.envrc`, write `export GRADLE_USER_HOME="$PWD/.gradle"`.
+to the wrong directory. Keep it outside the project, because the agent can write
+to everything in there.
 
 **A daemon already running outside cplt:** with `allow_localhost_any` on,
 builds outside cplt are not fully kept apart from the sandbox. When cplt finds
@@ -1616,7 +1617,7 @@ Two limits are worth knowing. Both rules match the *resolved* path, so if `~/.gr
 
 ## Debian's packaged JDK (Linux)
 
-Debian keeps the configuration of its JDK packages in `/etc/java-<version>-openjdk`, and the files under `/usr/lib/jvm` are symlinks to it. cplt does not grant that directory, so `java` and `javac` fail:
+Debian keeps the configuration of its JDK packages in `/etc/java-<version>-openjdk`, and the configuration files under `/usr/lib/jvm` are symlinks to it. cplt does not grant that directory, so `java` and `javac` fail:
 
 ```
 java.lang.InternalError: Error loading java.security file
