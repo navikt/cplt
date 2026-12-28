@@ -21,7 +21,7 @@ git init -b main >/dev/null 2>&1
 echo '{}' > package.json
 git add . && git commit -m init --allow-empty >/dev/null 2>&1
 
-SOCK_DIR="$HOME/.gradle/daemon/cplt-socket-test"
+SOCK_DIR="$HOME/.gradle/caches/cplt-socket-test"
 mkdir -p "$SOCK_DIR"
 
 cat > test-agent.sh << 'SCRIPT'
@@ -31,12 +31,12 @@ echo "=== Gradle Socket Test ==="
 echo "JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS:-unset}"
 echo ""
 
-# Test 1: Unix domain socket in ~/.gradle/daemon (Gradle daemon IPC)
-SOCK_DIR="$HOME/.gradle/daemon/cplt-socket-test"
+# Test 1: Unix domain socket in ~/.gradle/caches
+SOCK_DIR="$HOME/.gradle/caches/cplt-socket-test"
 SOCK="$SOCK_DIR/test-daemon.sock"
 rm -f "$SOCK"
 
-echo "--- Test 1: UDS bind+connect in ~/.gradle/daemon ---"
+echo "--- Test 1: UDS bind+connect in ~/.gradle/caches ---"
 python3 -c "
 import socket, os, sys, threading, time
 

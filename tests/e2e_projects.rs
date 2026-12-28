@@ -5644,9 +5644,8 @@ fi
         assert_result_ok(&stdout, &stderr, "gradle_exec_denied");
     }
 
-    /// Test Gradle daemon-style Unix domain socket communication inside sandbox.
-    /// Gradle 6+ uses Unix domain sockets for client-daemon IPC. The daemon
-    /// binds a socket in ~/.gradle/daemon/<version>/ and the client connects.
+    /// Unix domain sockets in the directories a Gradle build writes to.
+    /// `~/.gradle/daemon` is not one of them: it belongs to the host.
     /// This test verifies: UDS in ~/.gradle, UDS in scratch dir (TMPDIR),
     /// TCP localhost bind (IPv4 + IPv6), and TCP wildcard bind denied.
     #[test]
@@ -5656,7 +5655,7 @@ fi
 
         // The HOME the child runs with: see `cplt_cmd` above.
         let home = crate::common::scratch_home().display().to_string();
-        let socket_dir = PathBuf::from(&home).join(".gradle/daemon/cplt-test");
+        let socket_dir = PathBuf::from(&home).join(".gradle/caches/cplt-test");
         fs::create_dir_all(&socket_dir).ok();
 
         let script = format!(
@@ -5666,7 +5665,7 @@ SOCK="{socket_dir}/daemon.sock"
 # Clean up any stale socket
 rm -f "$SOCK"
 
-# Test 1: UDS bind+connect in ~/.gradle (Gradle daemon IPC)
+# Test 1: UDS bind+connect in ~/.gradle
 if command -v python3 >/dev/null 2>&1; then
     python3 -c "
 import socket, os, sys
