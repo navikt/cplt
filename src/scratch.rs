@@ -326,21 +326,28 @@ pub fn ensure_pnpm_package_manager_stores(
             }
         }
         let store = canonical_root.join("package-manager-store");
-        match store.symlink_metadata() {
+        let metadata = match store.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&store) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                        return Err(format!(
+                            "Cannot create pnpm package-manager-store {}: {e}",
+                            store.display()
+                        ));
+                    }
+                    // Inspected again: another launch may have made it first.
+                    _ => store.symlink_metadata(),
+                }
+            }
+            inspected => inspected,
+        };
+        match metadata {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => {
                 return Err(format!(
                     "pnpm package-manager-store {} must be a real directory",
                     store.display()
                 ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&store).map_err(|e| {
-                    format!(
-                        "Cannot create pnpm package-manager-store {}: {e}",
-                        store.display()
-                    )
-                })?;
             }
             Err(error) => {
                 return Err(format!(
@@ -2433,6 +2440,25 @@ mod tests {
         ensure_pnpm_package_manager_stores(home.path(), None).unwrap();
 
         assert!(pnpm_home.join("package-manager-store").is_dir());
+    }
+
+    /// Launches that start at once in a new home all find the store missing;
+    /// the ones that lose the race to create it must still start.
+    #[test]
+    fn concurrent_launches_create_one_pnpm_package_manager_store() {
+        for _ in 0..200 {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(".local/share/pnpm")).unwrap();
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        ensure_pnpm_package_manager_stores(home.path(), None).unwrap();
+                    });
+                }
+            });
+        }
     }
 
     #[test]

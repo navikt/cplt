@@ -235,14 +235,16 @@ mod tests {
         assert!(stderr.contains("Little Snitch"), "{stderr}");
     }
 
-    /// Three requests to one dead upstream through a session's proxy.
+    /// Three requests to one dead upstream through a session's proxy. The proxy
+    /// resolves the target before it dials the upstream, so the target is an IP
+    /// literal: the result must not depend on what the machine's DNS answers.
     fn unreachable_upstream_session(quiet: &str) -> String {
         let project = project();
         let output = command(&project)
             .args([quiet, "--with-proxy", "--proxy-upstream", &dead_upstream()])
             .args([
                 "exec", "--", "/bin/sh", "-c",
-                "for i in 1 2 3; do /usr/bin/curl --silent --show-error --max-time 5 --proxy \"$HTTPS_PROXY\" --noproxy '' https://example.com/; done",
+                "for i in 1 2 3; do /usr/bin/curl --silent --show-error --max-time 5 --proxy \"$HTTPS_PROXY\" --noproxy '' https://203.0.113.7/; done",
             ])
             .output()
             .unwrap();

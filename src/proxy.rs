@@ -7091,39 +7091,44 @@ pub(crate) mod tests {
             "loopback carve-out must bypass the upstream"
         );
 
-        // A no_proxy host skips the upstream: it fails DNS locally instead of
-        // failing on the dead upstream.
-        let policy = NetPolicy::default();
-        let no_proxy = vec!["probe.invalid".to_string()];
-        let err = probe_dial(
-            &policy,
-            "probe.invalid",
-            443,
-            Some(&dead_upstream),
-            &no_proxy,
-            budget,
-        )
-        .unwrap_err();
-        assert!(!err.1, "DNS failure is not network-level");
-        let err = err.0;
+        // A no_proxy host skips the upstream. The target is the listener's own
+        // address, allowed as a private domain, so no DNS answer is involved.
+        let policy = NetPolicy {
+            private_domains: vec!["127.0.0.1".to_string()],
+            ..Default::default()
+        };
+        let probe = |no_proxy: &[String]| {
+            probe_dial(
+                &policy,
+                "127.0.0.1",
+                port,
+                Some(&dead_upstream),
+                no_proxy,
+                budget,
+            )
+        };
         assert!(
-            err.contains("did not resolve"),
+            probe(&["127.0.0.1".to_string()]).is_ok(),
             "no_proxy host must go direct"
         );
+        assert!(
+            probe(&[]).unwrap_err().0.contains("connection refused"),
+            "other hosts use the upstream"
+        );
+
+        // A label over 63 bytes cannot go in a DNS query, so the lookup fails
+        // on the machine itself.
         let err = probe_dial(
-            &policy,
-            "probe.invalid",
+            &NetPolicy::default(),
+            &"x".repeat(64),
             443,
-            Some(&dead_upstream),
+            None,
             &[],
             budget,
         )
-        .unwrap_err()
-        .0;
-        assert!(
-            err.contains("connection refused"),
-            "other hosts use the upstream"
-        );
+        .unwrap_err();
+        assert!(err.0.contains("did not resolve"), "{}", err.0);
+        assert!(!err.1, "DNS failure is not network-level");
     }
 
     #[test]

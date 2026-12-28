@@ -192,6 +192,17 @@ pub(crate) mod tests {
         assert!(read_untrusted(&d.path().join("nope"), 1).is_err());
     }
 
+    /// `detect` resolves the project directory, then opens it: a link swapped in
+    /// between must not be followed.
+    #[test]
+    fn open_dir_refuses_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", d.path().join("link")).unwrap();
+        assert!(open_dir(&d.path().join("real")).is_ok());
+        assert!(open_dir(&d.path().join("link")).is_err());
+    }
+
     /// The walk goes down only: no link, `..` or absolute path.
     #[test]
     fn open_dir_beneath_stays_beneath() {
