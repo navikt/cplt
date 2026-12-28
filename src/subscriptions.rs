@@ -282,7 +282,7 @@ fn curl_fetch_inner(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
 }
 
 /// Compute the lowercase-hex SHA256 of `bytes`.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher

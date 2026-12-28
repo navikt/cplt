@@ -1762,96 +1762,69 @@ impl NestedGit {
 ///
 /// # Fast on a warm launch
 ///
-/// A store is compared by `lstat` of its files, not their content, and git
-/// parses a config only when its `lstat` (device, inode, size, mtime, ctime)
-/// is not in the clean-verdict cache in cplt's state dir, which the sandbox
-/// denies. Only clean verdicts are cached, and only for a file last changed
-/// more than [`SETTLED_SECS`] ago: two changes within one tick of the file
-/// system's clock leave the same ctime. The template dirs are looked up at
-/// most once, and only when a store has a hook that is not a `.sample`.
+/// Every scan reads the configs, and git parses only a text whose digest is
+/// not in the clean-verdict cache in cplt's state dir, which the sandbox
+/// denies. The text parsed is the text digested, from one read. Only clean
+/// verdicts are cached. The template dirs are looked up at most once, and only
+/// when a store has a hook that is not a `.sample`.
 pub struct SnapshotStores {
     root: PathBuf,
     /// The user's git template dirs: `git init` copies their hooks into every
     /// new store, so a hook identical to one of them is not a plant.
     templates: std::cell::OnceCell<Vec<PathBuf>>,
-    before: std::collections::BTreeMap<PathBuf, String>,
+    /// Hooks (name, executable, content) found identical to a template's, so
+    /// a template updated during the session does not turn them into findings.
+    template_hooks: std::cell::RefCell<BTreeSet<(std::ffi::OsString, bool, Vec<u8>)>>,
+    /// The clean stores at capture.
+    before: Vec<PathBuf>,
     cache_file: Option<PathBuf>,
-    /// Config path -> `lstat` key, for configs git found clean.
-    cache: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
-    /// The clean verdicts the latest scan confirmed: what gets saved.
-    seen: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
-    /// What the cache file holds now, so an unchanged cache is not rewritten.
-    loaded: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
-    /// The time in Unix seconds; tests move it instead of sleeping.
-    now: fn() -> i64,
-}
-
-/// How long a file must be unchanged before its `lstat` identifies its
-/// content, as git treats recently changed index entries. Covers file systems
-/// that store times in steps of up to two seconds.
-const SETTLED_SECS: i64 = 2;
-
-/// False also for a ctime in the future: the clock was set back.
-fn settled(now: i64, ctime: i64) -> bool {
-    now.saturating_sub(ctime) > SETTLED_SECS
-}
-
-/// 0 on a clock before 1970, so nothing counts as settled.
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    /// Digests of config texts git found clean: what the cache file holds.
+    clean: std::cell::RefCell<BTreeSet<String>>,
+    /// The clean digests the latest scan met: what gets saved.
+    seen: std::cell::RefCell<BTreeSet<String>>,
 }
 
 /// First line of the clean-verdict cache. Bump the number whenever
-/// `risky_config_keys`, the hook checks or [`SETTLED_SECS`] change what may be
-/// cached as clean.
-const CLEAN_CACHE_HEADER: &str = "cplt-clean-cache 3\n";
+/// `risky_config_keys` changes what is clean, or the lines change meaning.
+const CLEAN_CACHE_HEADER: &str = "cplt-clean-cache 4\n";
 
 /// One entry below the snapshot root: a store, or something where a store
 /// would be.
 struct StoreEntry {
     path: PathBuf,
-    state: String,
     findings: Vec<String>,
 }
 
 impl SnapshotStores {
     /// `cache_file`: where clean verdicts are kept between launches.
     pub fn capture(root: PathBuf, cache_file: PathBuf) -> Self {
-        Self::capture_with(root, None, Some(cache_file), unix_now)
+        Self::capture_with(root, None, Some(cache_file))
     }
 
     fn capture_with(
         root: PathBuf,
         templates: Option<Vec<PathBuf>>,
         cache_file: Option<PathBuf>,
-        now: fn() -> i64,
     ) -> Self {
-        // Missing or unreadable: everything is parsed again. A line that does
-        // not parse is just not a cache hit.
+        // Missing or unreadable: everything is parsed again.
         // A cache from another classifier policy (or from before the header)
         // is dropped whole: its clean verdicts used older rules.
-        let cache: std::collections::HashMap<PathBuf, String> = cache_file
+        let clean = cache_file
             .as_deref()
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|b| Some(b.strip_prefix(CLEAN_CACHE_HEADER)?.to_string()))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| {
-                let (k, p) = l.split_once('\t')?;
-                Some((PathBuf::from(p), k.to_string()))
+            .and_then(|b| {
+                let digests = b.strip_prefix(CLEAN_CACHE_HEADER)?;
+                Some(digests.lines().map(String::from).collect())
             })
-            .collect();
+            .unwrap_or_default();
         let mut s = Self {
             root,
             templates: templates.map(std::cell::OnceCell::from).unwrap_or_default(),
-            before: std::collections::BTreeMap::new(),
+            template_hooks: std::cell::RefCell::default(),
+            before: Vec::new(),
             cache_file,
-            loaded: std::cell::RefCell::new(cache.clone()),
-            cache: std::cell::RefCell::new(cache),
+            clean: std::cell::RefCell::new(clean),
             seen: std::cell::RefCell::default(),
-            now,
         };
         // Left by a session that was killed before its check, or from before
         // this check existed: moved aside before the agent starts.
@@ -1865,36 +1838,33 @@ impl SnapshotStores {
         );
         // What was moved is gone; the rest is the baseline, without a second
         // walk.
-        s.before = clean.into_iter().map(|e| (e.path, e.state)).collect();
+        s.before = clean.into_iter().map(|e| e.path).collect();
         s.save_cache();
         s
     }
 
     /// Replace the cache with what the latest scan found clean, atomically.
     fn save_cache(&self) {
-        let Some(file) = &self.cache_file else { return };
-        if *self.seen.borrow() == *self.loaded.borrow() {
+        let seen = self.seen.borrow().clone();
+        if seen == *self.clean.borrow() {
             return;
         }
-        let mut body = String::from(CLEAN_CACHE_HEADER);
-        for (p, k) in self.seen.borrow().iter() {
-            // A name with a tab or newline is just never cached.
-            if let Some(p) = p.to_str().filter(|p| !p.contains(['\t', '\n'])) {
-                body += &[k.as_str(), "\t", p, "\n"].concat();
+        if let Some(file) = &self.cache_file {
+            let mut body = String::from(CLEAN_CACHE_HEADER);
+            for digest in &seen {
+                body += &[digest, "\n"].concat();
+            }
+            let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+            let ok = file
+                .parent()
+                .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                && std::fs::write(&tmp, body).is_ok()
+                && std::fs::rename(&tmp, file).is_ok();
+            if !ok {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
-        let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
-        let ok = file
-            .parent()
-            .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
-            && std::fs::write(&tmp, body).is_ok()
-            && std::fs::rename(&tmp, file).is_ok();
-        if ok {
-            self.loaded.replace(self.seen.borrow().clone());
-        }
-        if !ok {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        self.clean.replace(seen);
     }
 
     /// Every store, and every symlink where a store would be. Both levels,
@@ -1905,13 +1875,11 @@ impl SnapshotStores {
         self.seen.borrow_mut().clear();
         let link = |path: PathBuf| StoreEntry {
             path,
-            state: "link".into(),
             findings: vec!["a symlink".into()],
         };
         let mut out = Vec::new();
         let unlistable = |path: &Path, e: io::Error| StoreEntry {
             path: path.to_path_buf(),
-            state: "unlistable".into(),
             findings: vec![format!("could not be listed ({e})")],
         };
         let top = match lstat_entries(&self.root) {
@@ -1948,21 +1916,19 @@ impl SnapshotStores {
         out
     }
 
-    /// New or changed entries with findings, and stores gone since capture.
+    /// Entries with findings, and stores gone since capture. Capture moved aside
+    /// what had findings then, so these are new or changed.
     fn flagged(&self) -> (Vec<StoreEntry>, Vec<PathBuf>) {
         let now = self.scan();
         let gone = self
             .before
-            .keys()
+            .iter()
             .filter(|p| !now.iter().any(|e| &e.path == *p))
             // OpenCode builds a store as `<hash>.init-*` and renames it.
             .filter(|p| !p.to_string_lossy().contains(".init-"))
             .cloned()
             .collect();
-        let flagged = now
-            .into_iter()
-            .filter(|e| !e.findings.is_empty() && self.before.get(&e.path) != Some(&e.state))
-            .collect();
+        let flagged = now.into_iter().filter(|e| !e.findings.is_empty()).collect();
         (flagged, gone)
     }
 
@@ -2013,94 +1979,46 @@ impl SnapshotStores {
     }
 
     fn store_entry(&self, path: PathBuf) -> StoreEntry {
-        let (state, findings) = self.store_state(&path);
-        StoreEntry {
-            path,
-            state,
-            findings,
-        }
+        let findings = self.store_findings(&path);
+        StoreEntry { path, findings }
     }
 
-    /// A store's config files and hooks, as one comparable string, and what
-    /// in them could run a program.
-    fn store_state(&self, store: &Path) -> (String, Vec<String>) {
-        use std::os::unix::fs::MetadataExt;
-        let mut state = String::new();
+    /// Whether git finds no risky key in `text`, or which ones; `None` when it
+    /// cannot tell.
+    fn config_keys(&self, text: &str) -> Option<Vec<String>> {
+        let digest = crate::subscriptions::sha256_hex(text.as_bytes());
+        let known = self.clean.borrow().contains(&digest) || self.seen.borrow().contains(&digest);
+        let keys = if known {
+            Vec::new()
+        } else {
+            risky_config_keys(text)?
+        };
+        if keys.is_empty() {
+            self.seen.borrow_mut().insert(digest);
+        }
+        Some(keys)
+    }
+
+    /// What in a store's config files and hooks could run a program.
+    fn store_findings(&self, store: &Path) -> Vec<String> {
         let mut findings = Vec::new();
-        // Read before any `lstat`: a change after that is newer than `now`.
-        let now = (self.now)();
-        let settled = |m: &std::fs::Metadata| settled(now, m.ctime());
-        for name in [
-            "config",
-            "opencode.gitconfig",
-            "config.worktree",
-            "commondir",
-        ] {
-            let path = store.join(name);
-            let stat_key = |m: &std::fs::Metadata| {
-                format!(
-                    "{} {} {} {}.{} {}.{}",
-                    m.dev(),
-                    m.ino(),
-                    m.size(),
-                    m.mtime(),
-                    m.mtime_nsec(),
-                    m.ctime(),
-                    m.ctime_nsec()
-                )
-            };
-            let meta = match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Ok(m) if m.is_file() => m,
-                _ => {
-                    findings.push(format!("{name}: not a plain readable file"));
-                    state += &[name, "\0?\0"].concat();
-                    continue;
-                }
-            };
-            let lkey = stat_key(&meta);
-            state += &[name, "\0", &lkey, "\0"].concat();
-            if !settled(&meta) {
-                // Its `lstat` proves nothing yet: never equal to a later scan.
-                state += &[format!("{:?}", Instant::now()).as_str(), "\0"].concat();
-            }
-            if name == "commondir" {
-                findings.push("commondir".to_string());
-                continue;
-            }
-            // A hit names an inode whose content was parsed clean before.
-            if settled(&meta) && self.cache.borrow().get(&path) == Some(&lkey) {
-                self.seen.borrow_mut().insert(path, lkey);
-                continue;
-            }
-            // A miss is parsed, and its verdict keyed, from one descriptor:
-            // the path, looked up twice, could be swapped in between and a
-            // hostile config cached as clean.
-            let mut text = String::new();
-            let parsed = crate::untrusted::open_untrusted(&path)
-                .ok()
-                .flatten()
-                .and_then(|f| {
-                    let m = f.metadata().ok()?;
-                    // Larger: never parsed in part, so never cached clean.
-                    if m.len() > 1 << 20 {
-                        return None;
+        for name in ["config", "opencode.gitconfig", "config.worktree"] {
+            // Larger: never parsed in part, so never cached clean.
+            match crate::untrusted::read_untrusted(&store.join(name), 1 << 20) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(None) => findings.push(format!("{name}: not a plain readable file")),
+                read => match read.ok().flatten().and_then(|text| self.config_keys(&text)) {
+                    Some(keys) => {
+                        findings.extend(keys.into_iter().map(|k| format!("{name}: {k}")));
                     }
-                    f.take(1 << 20).read_to_string(&mut text).ok()?;
-                    Some(m)
-                });
-            let keys = parsed.as_ref().and_then(|_| risky_config_keys(&text));
-            match keys {
-                Some(keys) if keys.is_empty() => {
-                    if let Some(m) = parsed.filter(settled) {
-                        let key = stat_key(&m);
-                        self.cache.borrow_mut().insert(path.clone(), key.clone());
-                        self.seen.borrow_mut().insert(path, key);
-                    }
-                }
-                Some(keys) => findings.extend(keys.into_iter().map(|k| format!("{name}: {k}"))),
-                None => findings.push(format!("{name}: git could not read it")),
+                    None => findings.push(format!("{name}: git could not read it")),
+                },
             }
+        }
+        if !matches!(std::fs::symlink_metadata(store.join("commondir")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            findings.push("commondir".to_string());
         }
         let hooks = store.join("hooks");
         if std::fs::symlink_metadata(&hooks).is_ok_and(|m| !m.is_dir()) {
@@ -2113,53 +2031,37 @@ impl SnapshotStores {
         }) {
             Ok(v) => names = v,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                findings.push(format!("hooks: could not be listed ({e})"));
-                state += "hooks\0?\0";
-            }
+            Err(e) => findings.push(format!("hooks: could not be listed ({e})")),
         }
         names.sort();
-        for n in &names {
-            let shown = n.to_string_lossy();
-            state += &["hook\0", &shown, "\0"].concat();
+        for n in names {
+            let shown = n.to_string_lossy().into_owned();
             // Git runs a hook by its exact name; the `.sample`s never run.
-            if shown.ends_with(".sample") {
-                continue;
-            }
-            // Type, mode and link target, none followed, and bounded content
-            // below: a hook rewritten, re-aimed or made executable under the
-            // same name is a change.
-            let path = hooks.join(n);
-            let meta = std::fs::symlink_metadata(&path).ok().map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                (m.mode(), m.size(), m.ino(), m.ctime(), m.ctime_nsec())
-            });
-            state += &[
-                format!("{meta:?}{:?}", std::fs::read_link(&path).ok()).as_str(),
-                "\0",
-            ]
-            .concat();
-            // A byte-identical copy of a template hook is what `git init`
-            // put there, with the same exec bit (git skips a non-executable
-            // hook, so `chmod +x` alone arms one).
-            let body = read_bytes_untrusted(&path);
-            let exec = |m: (u32, u64, u64, i64, i64)| m.0 & 0o111 != 0;
-            let from_template = body.as_ref().is_some_and(|b| {
-                self.templates.get_or_init(template_dirs).iter().any(|t| {
-                    let tp = t.join("hooks").join(n);
-                    std::fs::read(&tp).is_ok_and(|tb| &tb == b)
-                        && std::fs::metadata(&tp).ok().map(|m| {
-                            use std::os::unix::fs::PermissionsExt;
-                            m.permissions().mode() & 0o111 != 0
-                        }) == meta.map(exec)
-                })
-            });
-            if !from_template {
+            if !shown.ends_with(".sample") && !self.is_template_hook(&hooks, n) {
                 findings.push(format!("hook {shown}"));
             }
-            state += &[format!("{body:?}").as_str(), "\0"].concat();
         }
-        (state, findings)
+        findings
+    }
+
+    /// Whether hook `name` is a byte-identical copy of a template hook, which
+    /// is what `git init` put there, with the same exec bit (git skips a
+    /// non-executable hook, so `chmod +x` alone arms one).
+    fn is_template_hook(&self, hooks: &Path, name: std::ffi::OsString) -> bool {
+        let Some((exec, body)) = read_hook(&hooks.join(&name)) else {
+            return false;
+        };
+        let known = self.templates.get_or_init(template_dirs).iter().any(|t| {
+            let t = t.join("hooks").join(&name);
+            std::fs::read(&t).is_ok_and(|b| b == body)
+                && std::fs::metadata(&t).is_ok_and(|m| is_exec(&m) == exec)
+        });
+        let hook = (name, exec, body);
+        if known {
+            self.template_hooks.borrow_mut().insert(hook);
+            return true;
+        }
+        self.template_hooks.borrow().contains(&hook)
     }
 }
 
@@ -2240,12 +2142,19 @@ fn template_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// A file's bytes, up to 1 MiB, without following a link at the last step.
-fn read_bytes_untrusted(path: &Path) -> Option<Vec<u8>> {
+/// A hook's exec bit and content, from one descriptor. `None` for a link,
+/// anything but a regular file, or more than 1 MiB.
+fn read_hook(path: &Path) -> Option<(bool, Vec<u8>)> {
     let f = crate::untrusted::open_untrusted(path).ok()??;
+    let exec = is_exec(&f.metadata().ok()?);
     let mut buf = Vec::new();
-    f.take(1 << 20).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    f.take((1 << 20) + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() <= 1 << 20).then_some((exec, buf))
+}
+
+fn is_exec(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o111 != 0
 }
 
 /// Config keys that make git run a program or read config from elsewhere,
@@ -4359,33 +4268,7 @@ mod tests {
     }
 
     fn cap(root: &Path) -> SnapshotStores {
-        SnapshotStores::capture_with(root.to_path_buf(), Some(vec![]), None, unix_now)
-    }
-
-    /// A clock on which files the test wrote just now are long settled.
-    fn later() -> i64 {
-        unix_now() + 60
-    }
-
-    /// A clock on which nothing the test wrote is settled, however slow the run.
-    fn just_now() -> i64 {
-        unix_now() - 60
-    }
-
-    /// The `lstat` key of `path`, as the cache file holds it.
-    fn cache_key(path: &Path) -> String {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).unwrap();
-        format!(
-            "{} {} {} {}.{} {}.{}",
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec()
-        )
+        SnapshotStores::capture_with(root.to_path_buf(), Some(vec![]), None)
     }
 
     /// Rewrite `cfg` so it is no longer clean, keeping its size and mtime.
@@ -4520,7 +4403,6 @@ mod tests {
             root.path().to_path_buf(),
             Some(vec![tpl.path().to_path_buf()]),
             None,
-            unix_now,
         );
         let (a, b) = (root.path().join("p/a"), root.path().join("p/b"));
         opencode_store(&a);
@@ -4647,83 +4529,24 @@ mod tests {
         let cache = state.path().join("c/clean");
         let s = root.path().join("p/s");
         opencode_store(&s);
-        let cap_cached = |now| {
-            SnapshotStores::capture_with(
-                root.path().to_path_buf(),
-                Some(vec![]),
-                Some(cache.clone()),
-                now,
-            )
+        let cap_cached = || {
+            let root = root.path().to_path_buf();
+            SnapshotStores::capture_with(root, Some(vec![]), Some(cache.clone()))
         };
-        cap_cached(later);
+        let stores = cap_cached();
         let body = std::fs::read_to_string(&cache).unwrap();
         assert_eq!(body.lines().count(), 3, "{body}");
-        // Same size, same mtime: only the ctime and content differ.
-        let cfg = s.join("config");
-        let key = cache_key(&cfg);
-        edit_same_size_and_mtime(&cfg);
-        // The whole test can fit in one tick of the file system's clock.
-        let mode = std::fs::metadata(&cfg).unwrap().permissions();
-        while cache_key(&cfg) == key {
-            std::fs::set_permissions(&cfg, mode.clone()).unwrap();
-        }
-        cap_cached(later);
-        assert!(!s.exists(), "the plant must be parsed and quarantined");
-    }
-
-    #[test]
-    fn a_file_is_settled_after_more_than_two_seconds() {
-        assert!(settled(103, 100));
-        for now in [102, 101, 100, 99, 0, i64::MIN] {
-            assert!(!settled(now, 100), "{now}");
-        }
-    }
-
-    #[test]
-    fn a_verdict_for_a_file_that_was_just_changed_is_not_cached() {
-        let root = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let cache = state.path().join("clean");
-        let capture = |now| {
-            let root = root.path().to_path_buf();
-            SnapshotStores::capture_with(root, Some(vec![]), Some(cache.clone()), now)
-        };
-        let s = root.path().join("p/s");
-        let stores = capture(just_now);
-        opencode_store(&s);
-        stores.report(false);
-        assert!(!cache.exists(), "cached after the session");
-        capture(just_now);
-        // As if the edit left the ctime too: any entry now matches the file.
-        let cfg = s.join("config");
-        let key = cache_key(&cfg);
-        edit_same_size_and_mtime(&cfg);
-        let body = std::fs::read_to_string(&cache).unwrap_or_default();
-        std::fs::write(&cache, body.replace(&key, &cache_key(&cfg))).unwrap();
-        capture(later);
+        edit_same_size_and_mtime(&s.join("config"));
+        assert_eq!(flagged_lines(&stores).len(), 1, "after the session");
+        // Saves what that scan found clean, and only that.
+        stores.save_cache();
+        cap_cached();
         assert!(!s.exists(), "the edited config must be parsed");
     }
 
+    /// A cached digest is used, so a warm launch does not start git.
     #[test]
-    fn a_file_that_was_just_changed_is_checked_again_after_the_session() {
-        let root = tempfile::tempdir().unwrap();
-        let s = root.path().join("p/s");
-        opencode_store(&s);
-        let mut stores =
-            SnapshotStores::capture_with(root.path().to_path_buf(), Some(vec![]), None, just_now);
-        let cfg = s.join("config");
-        let key = cache_key(&cfg);
-        edit_same_size_and_mtime(&cfg);
-        // As if the edit left the ctime too.
-        for v in stores.before.values_mut() {
-            assert!(v.contains(&key));
-            *v = v.replace(&key, &cache_key(&cfg));
-        }
-        assert_eq!(flagged_lines(&stores).len(), 1);
-    }
-
-    #[test]
-    fn a_cached_verdict_is_used_only_for_a_settled_file() {
+    fn a_cached_config_is_not_parsed_again() {
         let root = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let cache = state.path().join("clean");
@@ -4731,19 +4554,103 @@ mod tests {
         opencode_store(&s);
         let cfg = s.join("config");
         edit_same_size_and_mtime(&cfg);
-        let entry = format!("{}\t{}\n", cache_key(&cfg), cfg.display());
-        for (now, used) in [(later as fn() -> i64, true), (just_now, false)] {
-            std::fs::write(&cache, [CLEAN_CACHE_HEADER, &entry].concat()).unwrap();
-            let root = root.path().to_path_buf();
-            SnapshotStores::capture_with(root, Some(vec![]), Some(cache.clone()), now);
-            assert_eq!(s.exists(), used);
+        let digest = crate::subscriptions::sha256_hex(&std::fs::read(&cfg).unwrap());
+        std::fs::write(&cache, [CLEAN_CACHE_HEADER, &digest, "\n"].concat()).unwrap();
+        SnapshotStores::capture_with(root.path().to_path_buf(), Some(vec![]), Some(cache));
+        assert!(s.exists());
+    }
+
+    #[test]
+    fn a_hooks_link_to_a_directory_is_a_finding() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let s = root.path().join("p/s");
+        opencode_store(&s);
+        let stores = cap(root.path());
+        // The same names behind the link.
+        std::fs::rename(s.join("hooks"), other.path().join("hooks")).unwrap();
+        std::os::unix::fs::symlink(other.path().join("hooks"), s.join("hooks")).unwrap();
+        let lines = flagged_lines(&stores);
+        assert!(
+            lines.len() == 1 && lines[0].ends_with("s: hooks: not a directory"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_template_updated_during_the_session_is_not_a_finding() {
+        let root = tempfile::tempdir().unwrap();
+        let tpl = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tpl.path().join("hooks")).unwrap();
+        let t = tpl.path().join("hooks/pre-commit");
+        std::fs::write(&t, "#!/bin/sh\nold\n").unwrap();
+        let (a, b) = (root.path().join("p/a"), root.path().join("p/b"));
+        for s in [&a, &b] {
+            opencode_store(s);
+            std::fs::copy(&t, s.join("hooks/pre-commit")).unwrap();
         }
+        let stores = SnapshotStores::capture_with(
+            root.path().to_path_buf(),
+            Some(vec![tpl.path().to_path_buf()]),
+            None,
+        );
+        std::fs::write(&t, "#!/bin/sh\nnew\n").unwrap();
+        assert!(flagged_lines(&stores).is_empty());
+        chmod(&b.join("hooks/pre-commit"), 0o755);
+        assert_eq!(flagged_lines(&stores).len(), 1);
+    }
+
+    /// A file over the read limit is a finding, never judged by its start.
+    #[test]
+    fn files_over_the_read_limit_are_findings() {
+        let root = tempfile::tempdir().unwrap();
+        let tpl = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tpl.path().join("hooks")).unwrap();
+        let full = "#".repeat(1 << 20);
+        std::fs::write(tpl.path().join("hooks/pre-commit"), &full).unwrap();
+        let stores = SnapshotStores::capture_with(
+            root.path().to_path_buf(),
+            Some(vec![tpl.path().to_path_buf()]),
+            None,
+        );
+        let s = root.path().join("p/s");
+        opencode_store(&s);
+        std::fs::write(s.join("config"), &full).unwrap();
+        std::fs::write(s.join("hooks/pre-commit"), &full).unwrap();
+        assert!(flagged_lines(&stores).is_empty(), "at the limit");
+        append(&s.join("config"), "\n");
+        append(&s.join("hooks/pre-commit"), "\n");
+        let lines = flagged_lines(&stores);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("config: not a plain readable file")
+                && lines[0].contains("hook pre-commit"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_commondir_or_an_unparsable_config_is_a_finding() {
+        let root = tempfile::tempdir().unwrap();
+        let stores = cap(root.path());
+        let (a, b) = (root.path().join("p/a"), root.path().join("p/b"));
+        opencode_store(&a);
+        opencode_store(&b);
+        std::fs::write(a.join("commondir"), "../b\n").unwrap();
+        append(&b.join("config"), "[core\n");
+        let lines = flagged_lines(&stores);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with("a: commondir"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("b: config: git could not read it"),
+            "{lines:?}"
+        );
     }
 
     #[test]
     fn a_legacy_cache_is_not_trusted_after_a_rule_change() {
-        // The headerless format, and one that kept just-changed files.
-        for header in ["", "cplt-clean-cache 2\n"] {
+        // The headerless format, and the ones from before this version.
+        for header in ["", "cplt-clean-cache 2\n", "cplt-clean-cache 3\n"] {
             let root = tempfile::tempdir().unwrap();
             let state = tempfile::tempdir().unwrap();
             let cache = state.path().join("clean");
@@ -4751,11 +4658,10 @@ mod tests {
             opencode_store(&s);
             let cfg = s.join("config");
             append(&cfg, "[gpg]\n\tprogram = /x\n");
-            // An old cplt cached this inode clean.
-            let entry = format!("{header}{}\t{}\n", cache_key(&cfg), cfg.display());
-            std::fs::write(&cache, entry).unwrap();
+            let digest = crate::subscriptions::sha256_hex(&std::fs::read(&cfg).unwrap());
+            std::fs::write(&cache, [header, &digest, "\n"].concat()).unwrap();
             let root = root.path().to_path_buf();
-            SnapshotStores::capture_with(root, Some(vec![]), Some(cache), later);
+            SnapshotStores::capture_with(root, Some(vec![]), Some(cache));
             assert!(!s.exists(), "a stale clean verdict must not hide the plant");
         }
     }
@@ -4782,12 +4688,7 @@ mod tests {
             format!("garbage\n1 2\t{}\n\0\0", s.join("config").display()),
         )
         .unwrap();
-        SnapshotStores::capture_with(
-            root.path().to_path_buf(),
-            Some(vec![]),
-            Some(cache.clone()),
-            later,
-        );
+        SnapshotStores::capture_with(root.path().to_path_buf(), Some(vec![]), Some(cache.clone()));
         assert!(!s.exists());
     }
 
@@ -4806,16 +4707,13 @@ mod tests {
             if to != first {
                 std::fs::create_dir_all(to.parent().unwrap()).unwrap();
                 copy_dir(&first, &to);
+                // Every store its own config, or git would parse one text.
+                append(&to.join("config"), &format!("# {i}\n"));
             }
         }
         let time = || {
             let t = Instant::now();
-            SnapshotStores::capture_with(
-                root.path().to_path_buf(),
-                None,
-                Some(cache.clone()),
-                later,
-            );
+            SnapshotStores::capture_with(root.path().to_path_buf(), None, Some(cache.clone()));
             t.elapsed()
         };
         let cold = time();
@@ -4887,7 +4785,6 @@ mod tests {
             root.path().to_path_buf(),
             Some(vec![tpl.path().to_path_buf()]),
             None,
-            unix_now,
         );
         assert!(
             a.exists() && b.exists() && c.exists(),
