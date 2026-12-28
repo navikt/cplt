@@ -3880,11 +3880,24 @@ fn host_gradle_warning(
     if running.is_empty() {
         return None;
     }
-    let versions = running.into_iter().collect::<Vec<_>>().join(", ");
+    let mut versions: Vec<_> = running.into_iter().flatten().collect();
+    let which = match versions.len() {
+        0 => "",
+        1 => " with that version",
+        _ => " with each of those versions",
+    };
+    if versions.len() > 5 {
+        versions.truncate(5);
+        versions.push("...".into());
+    }
+    let versions = match versions.join(", ") {
+        v if v.is_empty() => v,
+        v => format!(" (Gradle {v})"),
+    };
     Some(format!(
-        "A Gradle daemon started outside cplt is running (Gradle {versions}). With \
+        "A Gradle daemon started outside cplt is running{versions}. With \
          allow_localhost_any on, builds outside cplt are not fully kept apart from the \
-         sandbox. Run `gradle --stop` with that version outside cplt first.{}",
+         sandbox. Run `gradle --stop`{which} outside cplt first.{}",
         note()
     ))
 }
@@ -6635,14 +6648,10 @@ mod tests {
         let home = base.path().canonicalize().unwrap();
         let dirs = [home.join(".gradle/daemon")];
         std::fs::create_dir_all(dirs[0].join("8.14.8")).unwrap();
-        #[allow(clippy::disallowed_methods)] // absolute path
-        let mut daemon = std::process::Command::new("/bin/sh")
-            .args(["-c", "read x"])
-            .arg("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let log = format!("8.14.8/daemon-{}.out.log", daemon.id());
+        let daemon = crate::gradle_init::tests::Process::start(&[
+            "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+        ]);
+        let log = format!("8.14.8/daemon-{}.out.log", daemon.0.id());
         std::fs::write(dirs[0].join(log), "").unwrap();
 
         let mut config = test_config(&home, &[]);
@@ -6653,15 +6662,36 @@ mod tests {
         config.netns = true;
         let netns = warning(&config);
         config.netns = false;
-        daemon.kill().unwrap();
-        daemon.wait().unwrap();
+        let add = |version: &str| {
+            let dir = dirs[0].join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("daemon-{}.out.log", daemon.0.id())), "").unwrap();
+        };
+        add("9.2.1");
+        let two = warning(&config).unwrap();
+        ["7.1", "7.2", "7.3", "7.4"].into_iter().for_each(add);
+        let many = warning(&config).unwrap();
+        std::fs::remove_dir_all(&dirs[0]).unwrap();
+        add("a name in words");
+        let unnamed = warning(&config).unwrap();
+        drop(daemon);
         let ended = warning(&config);
 
         assert_eq!(off, None, "allow_localhost_any is off");
         let on = on.expect("a daemon is running");
         assert!(
-            on.contains("Gradle 8.14.8") && on.ends_with(" NOTE"),
+            on.contains("(Gradle 8.14.8)") && on.ends_with(" NOTE"),
             "{on}"
+        );
+        assert!(on.contains("`gradle --stop` with that version"), "{on}");
+        assert!(
+            two.contains("(Gradle 8.14.8, 9.2.1)") && two.contains("with each of those versions"),
+            "{two}"
+        );
+        assert!(many.contains("7.4, 8.14.8, ...)"), "{many}");
+        assert!(
+            unnamed.contains("is running. With") && unnamed.contains("`gradle --stop` outside"),
+            "{unnamed}"
         );
         assert_eq!(netns.is_none(), cfg!(target_os = "linux"), "{netns:?}");
         assert_eq!(ended, None, "only files left behind");

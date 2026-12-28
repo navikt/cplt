@@ -103,7 +103,9 @@ your own value.
 builds outside cplt are not fully kept apart from the sandbox. When cplt finds
 a running Gradle daemon at launch, it prints a warning with the Gradle version
 and starts as usual. Stop the daemon outside cplt first. `gradle --stop` only
-stops daemons of its own version, so use that project's `./gradlew --stop`.
+stops daemons of its own version, so use that project's `./gradlew --stop`, once
+for each version listed. With `proxy.netns` on (Linux), the sandbox has a
+loopback of its own and there is no warning.
 
 The warning has limits:
 
@@ -111,6 +113,10 @@ The warning has limits:
 - It covers daemons that log to the two `daemon/` directories above. That
   leaves out daemons from other cplt sessions, and also host daemons with
   another Gradle user home or registry directory.
+- It reads at most 10,000 directory entries, and does not follow symlinks in
+  those directories. A daemon beyond that gives no warning.
+- A daemon whose directory is not named like a Gradle version is reported
+  without a version.
 - Kotlin daemons and `mvnd` are not covered.
 
 **Linux without bubblewrap:** Landlock cannot hide a directory inside

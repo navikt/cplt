@@ -25,6 +25,7 @@
 //! hook — those still require the plugin to propagate the environment (see
 //! JLLeitschuh/ktlint-gradle#1110).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Init script file name inside `~/.gradle/init.d/`.
@@ -88,27 +89,65 @@ pub(crate) fn gradle_user_home(home: &Path) -> PathBuf {
         .map_or_else(|| home.join(".gradle"), PathBuf::from)
 }
 
+/// Most directory entries one scan for running daemons reads.
+const MAX_DAEMON_ENTRIES: usize = 10_000;
+
+/// Most bytes of a process's arguments that are read (`ARG_MAX` on macOS).
+const MAX_ARGS: usize = 1024 * 1024;
+
 /// Versions of the Gradle daemons running now that log to one of `dirs`, the
-/// host's `daemon/` directories. A daemon started in cplt logs elsewhere
+/// host's `daemon/` directories; `None` for a daemon whose directory is not
+/// named like a version. A daemon started in cplt logs elsewhere
 /// (`sandbox_env::gradle_registry_dir`), so it is not counted.
 ///
 /// Gradle names the log after the daemon's pid and leaves it behind, so only a
 /// live process that is a Gradle daemon counts. Anything unreadable is skipped.
-pub(crate) fn running_daemons(dirs: &[PathBuf]) -> std::collections::BTreeSet<String> {
-    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+pub(crate) fn running_daemons(dirs: &[PathBuf]) -> BTreeSet<Option<String>> {
+    find_daemons(dirs, MAX_DAEMON_ENTRIES)
+}
+
+/// `running_daemons`, reading at most `limit` directory entries in total.
+/// `file_type()` does not follow symlinks.
+fn find_daemons(dirs: &[PathBuf], limit: usize) -> BTreeSet<Option<String>> {
+    let left = std::cell::Cell::new(limit);
+    let entries = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .take_while(|_| left.replace(left.get().saturating_sub(1)) > 0)
+            .flatten()
+    };
     dirs.iter()
         .flat_map(|dir| entries(dir))
+        .filter(|version| version.file_type().is_ok_and(|t| t.is_dir()))
         .filter(|version| {
             entries(&version.path()).any(|log| {
-                log.file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_prefix("daemon-")?.strip_suffix(".out.log"))
-                    .and_then(|pid| pid.parse().ok())
-                    .is_some_and(is_gradle_daemon)
+                log.file_type().is_ok_and(|t| t.is_file())
+                    && log
+                        .file_name()
+                        .to_str()
+                        .and_then(|n| n.strip_prefix("daemon-")?.strip_suffix(".out.log"))
+                        .and_then(|pid| pid.parse().ok())
+                        .is_some_and(is_gradle_daemon)
             })
         })
-        .map(|version| crate::audit::escape_path(&version.file_name().to_string_lossy()))
+        .map(|version| {
+            version
+                .file_name()
+                .into_string()
+                .ok()
+                .filter(|n| is_version(n))
+        })
         .collect()
+}
+
+/// Whether a directory name can be printed as a Gradle version.
+fn is_version(name: &str) -> bool {
+    name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
 }
 
 fn is_gradle_daemon(pid: i32) -> bool {
@@ -122,15 +161,18 @@ fn is_gradle_daemon(pid: i32) -> bool {
 /// The NUL-separated arguments of `pid`; `None` when it is gone or not ours.
 #[cfg(target_os = "linux")]
 fn process_args(pid: i32) -> Option<Vec<u8>> {
-    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+    use std::io::Read as _;
+    let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut args = Vec::new();
+    file.take(MAX_ARGS as u64).read_to_end(&mut args).ok()?;
+    Some(args)
 }
 
 /// The NUL-separated arguments of `pid`; `None` when it is gone or not ours.
 #[cfg(target_os = "macos")]
 fn process_args(pid: i32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    // ARG_MAX: no argument list with its environment is larger.
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut buf = vec![0u8; MAX_ARGS];
     let mut len = buf.len();
     // SAFETY: `buf` is a live buffer of `len` bytes, and `mib` has 3 entries.
     let rc = unsafe {
@@ -197,20 +239,26 @@ pub fn ensure_init_script(home: &Path) -> std::io::Result<Option<PathBuf>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A live process with `args`, which ends when the value is dropped.
-    struct Process(std::process::Child);
+    pub(crate) struct Process(pub(crate) std::process::Child);
     impl Process {
-        fn start(args: &[&str]) -> Self {
+        pub(crate) fn start(args: &[&str]) -> Self {
             #[allow(clippy::disallowed_methods)] // absolute path
-            let child = std::process::Command::new("/bin/sh")
-                .args(["-c", "read x"])
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "echo; read x"])
                 .args(args)
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            // Linux shows no arguments until the program has been loaded, which
+            // can be after `spawn` returns.
+            let mut ready = [0];
+            let stdout = child.stdout.as_mut().unwrap();
+            std::io::Read::read_exact(stdout, &mut ready).unwrap();
             Self(child)
         }
     }
@@ -250,7 +298,69 @@ mod tests {
 
         let daemon = Process::start(&[MAIN, "8.14.8"]);
         log(&dirs[1], "8.14.8", daemon.0.id());
-        assert!(running_daemons(&dirs).into_iter().eq(["8.14.8"]));
+        assert!(
+            running_daemons(&dirs)
+                .into_iter()
+                .eq([Some("8.14.8".into())])
+        );
+
+        for (version, printed) in [
+            ("8.6-20231128232712+0000", true),
+            ("9.0-milestone-1", true),
+            ("8 is done, now run this", false),
+            ("next-8.6", false),
+            ("8.6\u{1b}[2J", false),
+            (&"8".repeat(41), false),
+        ] {
+            let dir = [base.path().join(version)];
+            log(&dir[0], version, daemon.0.id());
+            let expected = printed.then(|| version.to_string());
+            assert!(
+                running_daemons(&dir).into_iter().eq([expected]),
+                "{version}"
+            );
+        }
+    }
+
+    /// `daemon/` can hold anything, so links and special files are skipped and
+    /// the number of entries read is bounded.
+    #[test]
+    fn find_daemons_follows_no_links_and_stops_at_the_limit() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let at = |p: &str| base.path().join(p);
+        let daemon = Process::start(&["org.gradle.launcher.daemon.bootstrap.GradleDaemon"]);
+        let log = format!("daemon-{}.out.log", daemon.0.id());
+        for dir in ["real/8.0", "link/", "file/8.0", "fifo/8.0", "other/7.0"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        std::fs::write(at("real/8.0").join(&log), "").unwrap();
+        std::fs::write(at("other/7.0/registry.bin"), "").unwrap();
+        symlink(at("real/8.0"), at("link/8.0")).unwrap();
+        symlink(at("real/8.0").join(&log), at("file/8.0").join(&log)).unwrap();
+        crate::untrusted::tests::mkfifo(&at("fifo/8.1"));
+        crate::untrusted::tests::mkfifo(&at("fifo/8.0").join(&log));
+
+        assert!(running_daemons(&[at("link")]).is_empty(), "linked version");
+        assert!(running_daemons(&[at("file")]).is_empty(), "linked log");
+        assert!(running_daemons(&[at("fifo")]).is_empty(), "FIFO");
+
+        // Two entries in each: the version and one file.
+        let dirs = [at("other"), at("real")];
+        assert_eq!(find_daemons(&dirs, 4).len(), 1);
+        assert!(
+            find_daemons(&dirs, 3).is_empty(),
+            "the limit is for all dirs"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_args_are_read_up_to_a_limit() {
+        let long = "x".repeat(120_000);
+        let process = Process::start(&[long.as_str(); 10]);
+        let args = process_args(process.0.id().cast_signed()).unwrap();
+        assert_eq!(args.len(), MAX_ARGS);
     }
 
     /// The environment follows the arguments in the kernel's buffer.
