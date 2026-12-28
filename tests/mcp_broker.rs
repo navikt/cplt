@@ -240,7 +240,7 @@ if sys.platform.startswith("linux"):
         std::fs::create_dir(d).unwrap();
         std::fs::write(d.join("host-file"), "").unwrap();
     }
-    let user_config = home_path.join("cplt.toml");
+    let user_config = home_path.join(".config/cplt/config.toml");
     std::fs::write(
         &user_config,
         format!("[allow]\nwrite = [{:?}]\n", grants[1].display().to_string()),
