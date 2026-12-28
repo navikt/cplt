@@ -99,6 +99,11 @@ A program that starts Gradle through the Tooling API reads only
 `JAVA_TOOL_OPTIONS`. With `--pass-env JAVA_TOOL_OPTIONS`, add the property to
 your own value.
 
+**Set `GRADLE_USER_HOME` to an absolute path.** cplt resolves a relative value,
+such as `.gradle`, from the directory you start it in, while Gradle resolves it
+from the directory Gradle runs in. When the two differ, the settings above apply
+to the wrong directory. In `.envrc`, write `export GRADLE_USER_HOME="$PWD/.gradle"`.
+
 **A daemon already running outside cplt:** with `allow_localhost_any` on,
 builds outside cplt are not fully kept apart from the sandbox. When cplt finds
 a running Gradle daemon at launch, it prints a warning with the Gradle version
@@ -1608,6 +1613,20 @@ The provisioning failure surfaces as `foojay (Unable to download toolchain ..., 
 Two limits are worth knowing. Both rules match the *resolved* path, so if `~/.gradle/jdks` is a symlink to another volume they silently do not apply. The agent cannot create that symlink itself, since the same rules deny writing or `mkdir` at that path, so it takes a pre-existing relocation. A relocated `GRADLE_USER_HOME` misses the rules entirely, though that is pre-existing, because the whole `~/.gradle` grant is keyed to the default location.
 
 **Linux:** unaffected. Landlock has a single `EXECUTE` right covering both `execve` and executable mappings, so the map-exec grant on `~/.gradle` already implies exec there. The carve-out is macOS-only, and the read-only pairing cannot be expressed on Linux for the same reason [`DENIED_HOME_SUBPATHS`](#private-registries) cannot.
+
+## Debian's packaged JDK (Linux)
+
+Debian keeps the configuration of its JDK packages in `/etc/java-<version>-openjdk`, and the files under `/usr/lib/jvm` are symlinks to it. cplt does not grant that directory, so `java` and `javac` fail:
+
+```
+java.lang.InternalError: Error loading java.security file
+```
+
+Grant read access to the directory for your version, for example JDK 17:
+
+```bash
+cplt config set allow.read /etc/java-17-openjdk
+```
 
 ## Kotlin/Native toolchain
 
