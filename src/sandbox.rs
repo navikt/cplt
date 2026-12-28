@@ -3864,17 +3864,48 @@ pub(crate) fn install_supervised_signal_forwarding() -> std::io::Result<()> {
 
 // ── Platform-specific prepare implementations ─────────────────
 
+/// Builds outside cplt are kept apart from the sandbox, but not fully with
+/// `allow_localhost_any`. Says so when a host Gradle daemon runs at launch;
+/// `note` is added to the same warning.
+fn host_gradle_warning(
+    config: &SandboxConfig,
+    dirs: &[PathBuf],
+    note: impl FnOnce() -> String,
+) -> Option<String> {
+    // Under netns the sandbox has a loopback of its own (Linux only).
+    if !config.allow_localhost_any || (cfg!(target_os = "linux") && config.netns) {
+        return None;
+    }
+    let running = crate::gradle_init::running_daemons(dirs);
+    if running.is_empty() {
+        return None;
+    }
+    let versions = running.into_iter().collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "A Gradle daemon started outside cplt is running (Gradle {versions}). With \
+         allow_localhost_any on, builds outside cplt are not fully kept apart from the \
+         sandbox. Run `gradle --stop` with that version outside cplt first.{}",
+        note()
+    ))
+}
+
 #[cfg(target_os = "macos")]
 fn prepare_impl(
     config: &SandboxConfig,
     extra_git_dirs: &[PathBuf],
     pnpm_shadow_dir: Option<&Path>,
-    _inspect_only: bool,
+    inspect_only: bool,
     _create_mask_placeholder: bool,
     _canonical_grants: &[(PathBuf, PathBuf)],
     _base: &std::cell::OnceCell<LandlockPolicy>,
 ) -> Result<PreparedSandbox, String> {
     validate_config_paths(config)?;
+    if !inspect_only {
+        let dirs = policy::gradle_daemon_dirs(config.home_dir);
+        if let Some(w) = host_gradle_warning(config, &dirs, String::new) {
+            crate::ui::warn(&w);
+        }
+    }
     // Interpolated into the profile like every other path — same injection check.
     for p in extra_git_dirs {
         policy::validate_sbpl_path(p).map_err(|e| format!("Granted repo .git dir: {e}"))?;
@@ -4831,32 +4862,30 @@ fn unmasked_credential_warnings(
         .collect()
 }
 
-/// Warnings for host Gradle daemon state the sandbox can still read: Landlock
-/// has no deny below the granted Gradle user home. Only when Gradle has run on
-/// the host, so a machine without such state stays quiet.
+/// What the Gradle warning adds when the sandbox can still read the host's
+/// daemon state: Landlock has no deny below the granted Gradle user home.
 #[cfg(target_os = "linux")]
-fn unmasked_gradle_warnings(
+fn unmasked_gradle_note(
     dirs: &[PathBuf],
     rules: &[landlock_mod::FsRule],
     masks: Option<&bubblewrap::DenyMasks>,
-) -> Vec<String> {
+) -> String {
     let readable = |dir: &Path| {
         rules.iter().any(|r| {
             r.access.read && std::fs::canonicalize(&r.path).is_ok_and(|p| dir.starts_with(p))
         })
     };
+    let fix = if masks.is_some() {
+        "Bubblewrap could not mask it there."
+    } else {
+        "Install bubblewrap to hide it."
+    };
     dirs.iter()
         .filter(|d| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_some()))
         .filter(|d| readable(d) && !masks.is_some_and(|m| m.covers(d)))
         .map(|d| {
-            let fix = if masks.is_some() {
-                "Bubblewrap could not mask it there"
-            } else {
-                "Install bubblewrap to hide it"
-            };
             format!(
-                "{} holds the state of Gradle daemons started outside cplt, and it is \
-                 readable in this run. {fix}, or run `gradle --stop` outside cplt first.",
+                " Its state in {} is readable in this run. {fix}",
                 d.display()
             )
         })
@@ -5819,10 +5848,12 @@ fn prepare_impl(
     for w in unmasked_credential_warnings(&credential_links, masks) {
         ui::warn(&w);
     }
-    if config.allow_localhost_any {
-        for w in unmasked_gradle_warnings(&host_gradle_dirs, &policy.fs_rules, masks) {
-            ui::warn(&w);
-        }
+    if !inspect_only
+        && let Some(w) = host_gradle_warning(config, &host_gradle_dirs, || {
+            unmasked_gradle_note(&host_gradle_dirs, &policy.fs_rules, masks)
+        })
+    {
+        ui::warn(&w);
     }
 
     // #524: the read-only bind on a dotfiles target is bwrap's; Landlock
@@ -6598,9 +6629,47 @@ mod tests {
         assert!(w.len() == 1 && w[0].contains("could not mask"), "{w:?}");
     }
 
+    #[test]
+    fn host_gradle_warning_needs_a_shared_loopback_and_a_running_daemon() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().canonicalize().unwrap();
+        let dirs = [home.join(".gradle/daemon")];
+        std::fs::create_dir_all(dirs[0].join("8.14.8")).unwrap();
+        #[allow(clippy::disallowed_methods)] // absolute path
+        let mut daemon = std::process::Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .arg("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = format!("8.14.8/daemon-{}.out.log", daemon.id());
+        std::fs::write(dirs[0].join(log), "").unwrap();
+
+        let mut config = test_config(&home, &[]);
+        let warning = |c: &SandboxConfig| host_gradle_warning(c, &dirs, || " NOTE".into());
+        let off = warning(&config);
+        config.allow_localhost_any = true;
+        let on = warning(&config);
+        config.netns = true;
+        let netns = warning(&config);
+        config.netns = false;
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let ended = warning(&config);
+
+        assert_eq!(off, None, "allow_localhost_any is off");
+        let on = on.expect("a daemon is running");
+        assert!(
+            on.contains("Gradle 8.14.8") && on.ends_with(" NOTE"),
+            "{on}"
+        );
+        assert_eq!(netns.is_none(), cfg!(target_os = "linux"), "{netns:?}");
+        assert_eq!(ended, None, "only files left behind");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn readable_gradle_daemon_state_warns_unless_masked() {
+    fn readable_gradle_daemon_state_is_noted_unless_masked() {
         let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = base.path().canonicalize().unwrap();
         let dirs = [home.join(".gradle/daemon")];
@@ -6620,16 +6689,16 @@ mod tests {
             |host: &[PathBuf]| bubblewrap::plan_deny_masks(&[], &[], &[], &[], host, None, true);
 
         assert!(
-            unmasked_gradle_warnings(&dirs, &rules, None).is_empty(),
-            "nothing to warn about before Gradle has run on the host"
+            unmasked_gradle_note(&dirs, &rules, None).is_empty(),
+            "nothing to note before Gradle has run on the host"
         );
         std::fs::create_dir(dirs[0].join("8.14")).unwrap();
-        let w = unmasked_gradle_warnings(&dirs, &rules, None);
-        assert!(w.len() == 1 && w[0].contains("Install bubblewrap"), "{w:?}");
-        let w = unmasked_gradle_warnings(&dirs, &rules, Some(&masks(&[])));
-        assert!(w.len() == 1 && w[0].contains("could not mask"), "{w:?}");
-        assert!(unmasked_gradle_warnings(&dirs, &rules, Some(&masks(&dirs))).is_empty());
-        assert!(unmasked_gradle_warnings(&dirs, &[], None).is_empty());
+        let w = unmasked_gradle_note(&dirs, &rules, None);
+        assert!(w.contains("Install bubblewrap"), "{w:?}");
+        let w = unmasked_gradle_note(&dirs, &rules, Some(&masks(&[])));
+        assert!(w.contains("could not mask"), "{w:?}");
+        assert!(unmasked_gradle_note(&dirs, &rules, Some(&masks(&dirs))).is_empty());
+        assert!(unmasked_gradle_note(&dirs, &[], None).is_empty());
     }
 
     #[cfg(target_os = "macos")]

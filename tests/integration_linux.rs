@@ -3757,8 +3757,8 @@ print('BIND_OK')
 
     /// Gradle daemon state from the host is never writable in the sandbox, and
     /// bubblewrap hides its content, also under a user grant on `~/.gradle` and
-    /// for a relocated `GRADLE_USER_HOME`. Without bubblewrap the launch says
-    /// that it stays readable.
+    /// for a relocated `GRADLE_USER_HOME`. Without bubblewrap the one warning
+    /// about a running host daemon says that it stays readable.
     #[test]
     fn host_gradle_daemon_state_is_hidden_under_bwrap() {
         require_bwrap!();
@@ -3767,6 +3767,12 @@ print('BIND_OK')
         let h = home.path().canonicalize().unwrap();
         let project = h.join("project");
         fs::create_dir_all(&project).unwrap();
+        let mut daemon = Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .arg("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         for (guh, grant) in [
             (".gradle", None),
             (".gradle", Some(".gradle")),
@@ -3777,6 +3783,8 @@ print('BIND_OK')
                 fs::create_dir_all(gradle.join(d)).unwrap();
                 fs::write(gradle.join(d).join("state"), "SENTINEL").unwrap();
             }
+            let log = format!("daemon/8/daemon-{}.out.log", daemon.id());
+            fs::write(gradle.join(log), "").unwrap();
             let g = gradle.to_string_lossy().into_owned();
             let run = |bwrap: &str, script: &str| {
                 let mut cmd = cplt_cmd();
@@ -3815,19 +3823,18 @@ print('BIND_OK')
                 !gradle.join("daemon/new").exists(),
                 "{case}: reached the host"
             );
-            assert!(
-                !err.contains("daemons started outside cplt"),
-                "{case}: {err}"
-            );
+            let warnings = |err: &str| err.matches("daemon started outside cplt").count();
+            assert_eq!(warnings(&err), 1, "{case}: {err}");
+            assert!(!err.contains("is readable in this run"), "{case}: {err}");
 
             let (_, err) = run(
                 "--no-bubblewrap",
                 &format!("echo x > '{g}/daemon/new'; true"),
             );
-            assert!(
-                err.contains("daemons started outside cplt"),
-                "{case}: {err}"
-            );
+            assert_eq!(warnings(&err), 1, "{case}: {err}");
+            assert!(err.contains("is readable in this run"), "{case}: {err}");
+            let (_, err) = run("--print-profile", "true");
+            assert_eq!(warnings(&err), 0, "{case}: {err}");
             if grant.is_none() {
                 assert!(
                     !gradle.join("daemon/new").exists(),
@@ -3835,6 +3842,8 @@ print('BIND_OK')
                 );
             }
         }
+        let _ = daemon.kill();
+        let _ = daemon.wait();
     }
 
     /// An explicit grant on a login path is honoured, with a launch warning.

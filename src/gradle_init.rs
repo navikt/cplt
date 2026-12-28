@@ -88,6 +88,74 @@ pub(crate) fn gradle_user_home(home: &Path) -> PathBuf {
         .map_or_else(|| home.join(".gradle"), PathBuf::from)
 }
 
+/// Versions of the Gradle daemons running now that log to one of `dirs`, the
+/// host's `daemon/` directories. A daemon started in cplt logs elsewhere
+/// (`sandbox_env::gradle_registry_dir`), so it is not counted.
+///
+/// Gradle names the log after the daemon's pid and leaves it behind, so only a
+/// live process that is a Gradle daemon counts. Anything unreadable is skipped.
+pub(crate) fn running_daemons(dirs: &[PathBuf]) -> std::collections::BTreeSet<String> {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    dirs.iter()
+        .flat_map(|dir| entries(dir))
+        .filter(|version| {
+            entries(&version.path()).any(|log| {
+                log.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("daemon-")?.strip_suffix(".out.log"))
+                    .and_then(|pid| pid.parse().ok())
+                    .is_some_and(is_gradle_daemon)
+            })
+        })
+        .map(|version| crate::audit::escape_path(&version.file_name().to_string_lossy()))
+        .collect()
+}
+
+fn is_gradle_daemon(pid: i32) -> bool {
+    pid > 0
+        && process_args(pid).is_some_and(|args| {
+            args.split(|b| *b == 0)
+                .any(|a| a == b"org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+        })
+}
+
+/// The NUL-separated arguments of `pid`; `None` when it is gone or not ours.
+#[cfg(target_os = "linux")]
+fn process_args(pid: i32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+/// The NUL-separated arguments of `pid`; `None` when it is gone or not ours.
+#[cfg(target_os = "macos")]
+fn process_args(pid: i32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // ARG_MAX: no argument list with its environment is larger.
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut len = buf.len();
+    // SAFETY: `buf` is a live buffer of `len` bytes, and `mib` has 3 entries.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // Layout: argc, executable path, NUL padding, arguments, environment.
+    let (argc, rest) = buf.get(..len)?.split_first_chunk::<4>()?;
+    let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let rest = &rest[path_end..];
+    let start = rest.iter().position(|b| *b != 0)?;
+    let args: Vec<&[u8]> = rest[start..].split(|b| *b == 0).take(argc).collect();
+    Some(args.join(&0))
+}
+
 /// Install (or refresh) the init script. Idempotent: rewrites only when the
 /// content differs. Creates `~/.gradle/init.d/` if `~/.gradle` exists.
 /// No-op when the user has no `~/.gradle` (not a Gradle user).
@@ -131,6 +199,76 @@ pub fn ensure_init_script(home: &Path) -> std::io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live process with `args`, which ends when the value is dropped.
+    struct Process(std::process::Child);
+    impl Process {
+        fn start(args: &[&str]) -> Self {
+            #[allow(clippy::disallowed_methods)] // absolute path
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "read x"])
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+    }
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn running_daemons_needs_a_live_gradle_process() {
+        const MAIN: &str = "org.gradle.launcher.daemon.bootstrap.GradleDaemon";
+        let base = tempfile::tempdir().unwrap();
+        let dirs = [base.path().join("a/daemon"), base.path().join("b/daemon")];
+        let log = |dir: &Path, version: &str, pid: u32| {
+            let dir = dir.join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("registry.bin"), "").unwrap();
+            std::fs::write(dir.join(format!("daemon-{pid}.out.log")), "").unwrap();
+        };
+        assert!(running_daemons(&dirs).is_empty(), "no daemon directory");
+
+        let mut ended = Process::start(&[MAIN, "7.6.4"]);
+        ended.0.kill().unwrap();
+        ended.0.wait().unwrap();
+        log(&dirs[0], "7.6.4", ended.0.id());
+        assert!(running_daemons(&dirs).is_empty(), "files left behind");
+
+        let other = Process::start(&["org.gradle.wrapper.GradleWrapperMain"]);
+        log(&dirs[0], "8.0", other.0.id());
+        assert!(running_daemons(&dirs).is_empty(), "not a daemon");
+
+        let elsewhere = Process::start(&[MAIN, "8.1"]);
+        log(&base.path().join("session"), "8.1", elsewhere.0.id());
+        assert!(running_daemons(&dirs).is_empty(), "logs to another dir");
+
+        let daemon = Process::start(&[MAIN, "8.14.8"]);
+        log(&dirs[1], "8.14.8", daemon.0.id());
+        assert!(running_daemons(&dirs).into_iter().eq(["8.14.8"]));
+    }
+
+    /// The environment follows the arguments in the kernel's buffer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_args_leaves_out_the_environment() {
+        #[allow(clippy::disallowed_methods)] // absolute path
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read x", "last-arg"])
+            .env("NOT_AN_ARGUMENT", "1")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let args = process_args(child.id().cast_signed());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(args.unwrap(), b"/bin/sh\0-c\0read x\0last-arg");
+    }
 
     #[test]
     fn script_is_guarded_by_cplt_env_marker() {

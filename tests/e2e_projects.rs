@@ -4754,6 +4754,57 @@ fi
         );
     }
 
+    /// With `allow_localhost_any`, a launch says once that a Gradle daemon runs
+    /// outside cplt, and starts anyway. Files left by an ended daemon, a closed
+    /// loopback and `--print-profile` give no warning.
+    #[test]
+    fn launch_warns_about_a_running_host_gradle_daemon() {
+        require_sandbox!();
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (project, guh) = (home.join("project"), home.join("gradle-home"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(guh.join("daemon/8.14.8")).unwrap();
+        let mut daemon = Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .arg("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = format!("daemon/8.14.8/daemon-{}.out.log", daemon.id());
+        fs::write(guh.join(log), "").unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = cplt_cmd();
+            crate::common::with_scratch_home(&mut cmd);
+            let out = cmd
+                .env("HOME", &home)
+                .env("GRADLE_USER_HOME", &guh)
+                .args(["--yes", "--no-validate", "--agent", "shell"])
+                .arg("--project-dir")
+                .arg(&project)
+                .args(args)
+                .args(["--", "-c", "echo STARTED"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let started = String::from_utf8_lossy(&out.stdout).contains("STARTED");
+            let warnings = err.matches("A Gradle daemon started outside cplt").count();
+            (warnings, started, err)
+        };
+        let on = run(&["--allow-localhost-any"]);
+        let off = run(&["--no-allow-localhost-any"]);
+        let printed = run(&["--allow-localhost-any", "--print-profile"]);
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let ended = run(&["--allow-localhost-any"]);
+
+        assert!(on.0 == 1 && on.1, "{}", on.2);
+        assert!(on.2.contains("Gradle 8.14.8"), "{}", on.2);
+        assert!(off.0 == 0 && off.1, "{}", off.2);
+        assert!(printed.0 == 0 && !printed.1, "{}", printed.2);
+        assert!(ended.0 == 0 && ended.1, "{}", ended.2);
+    }
+
     /// Verify GRADLE_MACOS_SANDBOX=off is injected inside the sandbox.
     /// Gradle 9+ runs its own sandbox-exec which conflicts with cplt's sandbox.
     /// cplt disables it automatically.
