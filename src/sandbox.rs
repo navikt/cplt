@@ -448,6 +448,9 @@ pub struct PreparedSandbox {
     /// Why the OpenCode handover must not read `auth.json` this session
     /// (#1057), judged against this session's policy.
     pub(crate) opencode_auth_refused: Option<String>,
+    /// Bubblewrap masks `/run/WSL` on a WSL host, so no Windows program can
+    /// start (#1349).
+    wsl_interop_hidden: bool,
     /// Directories [`PreparedSandbox::create_placeholder_dirs`] creates at
     /// launch where missing (see [`planned_protected_ancestors`]).
     placeholder_dirs: Vec<PathBuf>,
@@ -595,6 +598,11 @@ impl PreparedSandbox {
     /// The home directory this sandbox is configured for.
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Whether this run hides the socket WSL starts Windows programs through.
+    pub fn wsl_interop_hidden(&self) -> bool {
+        self.wsl_interop_hidden
     }
 
     /// What stands in for the Keychain grant this run, for the startup summary.
@@ -3964,6 +3972,7 @@ fn prepare_impl(
         proxy_port: config.proxy_port,
         state_exposed: false,
         opencode_auth_refused: None,
+        wsl_interop_hidden: false,
         placeholder_dirs: Vec::new(),
         agent: config.agent,
         allow_localhost: config.localhost_ports.to_vec(),
@@ -5974,10 +5983,10 @@ fn prepare_impl(
         bwrap_wrapper.is_some().then_some(&deny_masks),
         deny_masks.socket_mask_count(),
     );
-    let interop_hidden = bwrap_wrapper.is_some()
+    let wsl_interop_hidden = bwrap_wrapper.is_some()
         && crate::agent::is_wsl()
         && deny_masks.covers(Path::new("/run/WSL"));
-    if let Some(warning) = windows_exec_grants_warning(config.extra_exec, interop_hidden) {
+    if let Some(warning) = windows_exec_grants_warning(config.extra_exec, wsl_interop_hidden) {
         ui::warn(&warning);
     }
 
@@ -6085,6 +6094,7 @@ fn prepare_impl(
         proxy_port: config.proxy_port,
         state_exposed: false,
         opencode_auth_refused: None,
+        wsl_interop_hidden,
         placeholder_dirs: Vec::new(),
         agent: config.agent,
         allow_localhost: config.localhost_ports.to_vec(),

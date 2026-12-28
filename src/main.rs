@@ -10504,6 +10504,7 @@ fn run_check_command(
             &resolved,
             &project_dir,
             &named_roots,
+            prepared.wsl_interop_hidden(),
             &cmd,
             agent_name,
             preset_name,
@@ -11177,6 +11178,7 @@ fn build_exec_check(
     resolved: &config::Resolved,
     project_dir: &Path,
     named_roots: &[&Path],
+    wsl_interop_hidden: bool,
     cmd: &[String],
     agent_name: String,
     preset_name: Option<String>,
@@ -11184,7 +11186,8 @@ fn build_exec_check(
     // One constructor, deriving everything from the same values the launch
     // resolves from. See `ExecContext::for_launch` for why this is not
     // assembled field by field any more (#447).
-    let ctx = check::ExecContext::for_launch(resolved, project_dir, named_roots);
+    let ctx =
+        check::ExecContext::for_launch(resolved, project_dir, named_roots, wsl_interop_hidden);
     let expl = check::explain_exec(cmd, &ctx);
     // `note` is the serialized field, so the objection reaches `--json` there
     // rather than only inside the prose reason (#441).
@@ -12021,7 +12024,8 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
     // ── guards: the three verdicts an agent workflow hits first ──
     // The same decision `cplt check exec` and the launch make, for this repo.
     let named: Vec<&Path> = repo_paths.iter().map(PathBuf::as_path).collect();
-    let exec_ctx = check::ExecContext::for_launch(&resolved, &project_dir, &named);
+    // `false`: only git and gh are asked about, which the WSL mask does not decide.
+    let exec_ctx = check::ExecContext::for_launch(&resolved, &project_dir, &named, false);
     let mut gh_write_allowed: Vec<&str> = Vec::new();
     for (label, cmd) in [
         ("push feature", "git push origin HEAD:cplt-doctor-probe"),
