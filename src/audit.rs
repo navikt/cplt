@@ -4065,6 +4065,20 @@ mod tests {
         }
     }
 
+    /// Set `path`'s own mode again until its ctime moves: a test can fit in
+    /// one tick of the file system's clock.
+    fn wait_for_new_ctime(path: &Path) {
+        use std::os::unix::fs::MetadataExt as _;
+        let ctime = || {
+            let m = std::fs::metadata(path).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let (before, mode) = (ctime(), std::fs::metadata(path).unwrap().permissions());
+        while ctime() == before {
+            std::fs::set_permissions(path, mode.clone()).unwrap();
+        }
+    }
+
     /// R3: a directory unreadable at launch whose `stat` changed is an error;
     /// one exactly as it was is only a warning.
     #[test]
@@ -4079,6 +4093,7 @@ mod tests {
         mode(&a, 0o311);
         mode(&b, 0o311);
         let ng = NestedGit::capture(&[&root]);
+        wait_for_new_ctime(&a);
         mode(&a, 0o755);
         std::fs::create_dir_all(a.join("in/.git")).unwrap();
         mode(&a, 0o311);
@@ -4141,6 +4156,7 @@ mod tests {
             |m| std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(m)).unwrap();
         mode(0o311);
         let fp = git_fingerprint(dir.path());
+        wait_for_new_ctime(&hooks);
         mode(0o755);
         std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\n").unwrap();
         mode(0o311);
