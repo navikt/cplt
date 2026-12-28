@@ -1765,9 +1765,10 @@ impl NestedGit {
 /// A store is compared by `lstat` of its files, not their content, and git
 /// parses a config only when its `lstat` (device, inode, size, mtime, ctime)
 /// is not in the clean-verdict cache in cplt's state dir, which the sandbox
-/// denies. Only clean verdicts are cached; the ctime cannot be set back, so a
-/// rewrite always misses. The template dirs are looked up at most once, and
-/// only when a store has a hook that is not a `.sample`.
+/// denies. Only clean verdicts are cached, and only for a file last changed
+/// more than [`SETTLED_SECS`] ago: two changes within one tick of the file
+/// system's clock leave the same ctime. The template dirs are looked up at
+/// most once, and only when a store has a hook that is not a `.sample`.
 pub struct SnapshotStores {
     root: PathBuf,
     /// The user's git template dirs: `git init` copies their hooks into every
@@ -1781,11 +1782,31 @@ pub struct SnapshotStores {
     seen: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
     /// What the cache file holds now, so an unchanged cache is not rewritten.
     loaded: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
+    /// The time in Unix seconds; tests move it instead of sleeping.
+    now: fn() -> i64,
+}
+
+/// How long a file must be unchanged before its `lstat` identifies its
+/// content, as git treats recently changed index entries. Covers file systems
+/// that store times in steps of up to two seconds.
+const SETTLED_SECS: i64 = 2;
+
+/// False also for a ctime in the future: the clock was set back.
+fn settled(now: i64, ctime: i64) -> bool {
+    now.saturating_sub(ctime) > SETTLED_SECS
+}
+
+/// 0 on a clock before 1970, so nothing counts as settled.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// First line of the clean-verdict cache. Bump the number whenever
-/// `risky_config_keys` or the hook checks change what counts as clean.
-const CLEAN_CACHE_HEADER: &str = "cplt-clean-cache 2\n";
+/// `risky_config_keys`, the hook checks or [`SETTLED_SECS`] change what may be
+/// cached as clean.
+const CLEAN_CACHE_HEADER: &str = "cplt-clean-cache 3\n";
 
 /// One entry below the snapshot root: a store, or something where a store
 /// would be.
@@ -1798,13 +1819,14 @@ struct StoreEntry {
 impl SnapshotStores {
     /// `cache_file`: where clean verdicts are kept between launches.
     pub fn capture(root: PathBuf, cache_file: PathBuf) -> Self {
-        Self::capture_with(root, None, Some(cache_file))
+        Self::capture_with(root, None, Some(cache_file), unix_now)
     }
 
     fn capture_with(
         root: PathBuf,
         templates: Option<Vec<PathBuf>>,
         cache_file: Option<PathBuf>,
+        now: fn() -> i64,
     ) -> Self {
         // Missing or unreadable: everything is parsed again. A line that does
         // not parse is just not a cache hit.
@@ -1829,6 +1851,7 @@ impl SnapshotStores {
             loaded: std::cell::RefCell::new(cache.clone()),
             cache: std::cell::RefCell::new(cache),
             seen: std::cell::RefCell::default(),
+            now,
         };
         // Left by a session that was killed before its check, or from before
         // this check existed: moved aside before the agent starts.
@@ -2004,6 +2027,9 @@ impl SnapshotStores {
         use std::os::unix::fs::MetadataExt;
         let mut state = String::new();
         let mut findings = Vec::new();
+        // Read before any `lstat`: a change after that is newer than `now`.
+        let now = (self.now)();
+        let settled = |m: &std::fs::Metadata| settled(now, m.ctime());
         for name in [
             "config",
             "opencode.gitconfig",
@@ -2034,12 +2060,16 @@ impl SnapshotStores {
             };
             let lkey = stat_key(&meta);
             state += &[name, "\0", &lkey, "\0"].concat();
+            if !settled(&meta) {
+                // Its `lstat` proves nothing yet: never equal to a later scan.
+                state += &[format!("{:?}", Instant::now()).as_str(), "\0"].concat();
+            }
             if name == "commondir" {
                 findings.push("commondir".to_string());
                 continue;
             }
             // A hit names an inode whose content was parsed clean before.
-            if self.cache.borrow().get(&path) == Some(&lkey) {
+            if settled(&meta) && self.cache.borrow().get(&path) == Some(&lkey) {
                 self.seen.borrow_mut().insert(path, lkey);
                 continue;
             }
@@ -2056,18 +2086,17 @@ impl SnapshotStores {
                     if m.len() > 1 << 20 {
                         return None;
                     }
-                    let key = stat_key(&m);
                     f.take(1 << 20).read_to_string(&mut text).ok()?;
-                    Some(key)
+                    Some(m)
                 });
-            let (key, keys) = match parsed {
-                Some(key) => (key, risky_config_keys(&text)),
-                None => (String::new(), None),
-            };
+            let keys = parsed.as_ref().and_then(|_| risky_config_keys(&text));
             match keys {
                 Some(keys) if keys.is_empty() => {
-                    self.cache.borrow_mut().insert(path.clone(), key.clone());
-                    self.seen.borrow_mut().insert(path, key);
+                    if let Some(m) = parsed.filter(settled) {
+                        let key = stat_key(&m);
+                        self.cache.borrow_mut().insert(path.clone(), key.clone());
+                        self.seen.borrow_mut().insert(path, key);
+                    }
                 }
                 Some(keys) => findings.extend(keys.into_iter().map(|k| format!("{name}: {k}"))),
                 None => findings.push(format!("{name}: git could not read it")),
@@ -4330,7 +4359,45 @@ mod tests {
     }
 
     fn cap(root: &Path) -> SnapshotStores {
-        SnapshotStores::capture_with(root.to_path_buf(), Some(vec![]), None)
+        SnapshotStores::capture_with(root.to_path_buf(), Some(vec![]), None, unix_now)
+    }
+
+    /// A clock on which files the test wrote just now are long settled.
+    fn later() -> i64 {
+        unix_now() + 60
+    }
+
+    /// A clock on which nothing the test wrote is settled, however slow the run.
+    fn just_now() -> i64 {
+        unix_now() - 60
+    }
+
+    /// The `lstat` key of `path`, as the cache file holds it.
+    fn cache_key(path: &Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).unwrap();
+        format!(
+            "{} {} {} {}.{} {}.{}",
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        )
+    }
+
+    /// Rewrite `cfg` so it is no longer clean, keeping its size and mtime.
+    fn edit_same_size_and_mtime(cfg: &Path) {
+        let old = std::fs::metadata(cfg).unwrap();
+        let text = std::fs::read_to_string(cfg).unwrap();
+        let edited = text.replacen("bare = true", "editor = /x", 1);
+        assert_ne!(edited, text);
+        assert_eq!(edited.len(), text.len(), "test needs a same-length edit");
+        std::fs::write(cfg, edited).unwrap();
+        let f = std::fs::File::options().write(true).open(cfg).unwrap();
+        f.set_modified(old.modified().unwrap()).unwrap();
     }
 
     fn flagged_lines(stores: &SnapshotStores) -> Vec<String> {
@@ -4453,6 +4520,7 @@ mod tests {
             root.path().to_path_buf(),
             Some(vec![tpl.path().to_path_buf()]),
             None,
+            unix_now,
         );
         let (a, b) = (root.path().join("p/a"), root.path().join("p/b"));
         opencode_store(&a);
@@ -4579,55 +4647,117 @@ mod tests {
         let cache = state.path().join("c/clean");
         let s = root.path().join("p/s");
         opencode_store(&s);
-        let cap_cached = || {
+        let cap_cached = |now| {
             SnapshotStores::capture_with(
                 root.path().to_path_buf(),
                 Some(vec![]),
                 Some(cache.clone()),
+                now,
             )
         };
-        cap_cached();
+        cap_cached(later);
         let body = std::fs::read_to_string(&cache).unwrap();
         assert_eq!(body.lines().count(), 3, "{body}");
         // Same size, same mtime: only the ctime and content differ.
         let cfg = s.join("config");
-        let old = std::fs::metadata(&cfg).unwrap();
-        let text = std::fs::read_to_string(&cfg).unwrap();
-        let planted = text.replacen("bare = true", "editor = /x", 1);
-        assert_eq!(planted.len(), text.len(), "test needs a same-length edit");
-        std::fs::write(&cfg, planted).unwrap();
-        let f = std::fs::File::options().write(true).open(&cfg).unwrap();
-        f.set_modified(old.modified().unwrap()).unwrap();
-        drop(f);
-        cap_cached();
+        let key = cache_key(&cfg);
+        edit_same_size_and_mtime(&cfg);
+        // The whole test can fit in one tick of the file system's clock.
+        let mode = std::fs::metadata(&cfg).unwrap().permissions();
+        while cache_key(&cfg) == key {
+            std::fs::set_permissions(&cfg, mode.clone()).unwrap();
+        }
+        cap_cached(later);
         assert!(!s.exists(), "the plant must be parsed and quarantined");
     }
 
     #[test]
-    fn a_legacy_cache_is_not_trusted_after_a_rule_change() {
+    fn a_file_is_settled_after_more_than_two_seconds() {
+        assert!(settled(103, 100));
+        for now in [102, 101, 100, 99, 0, i64::MIN] {
+            assert!(!settled(now, 100), "{now}");
+        }
+    }
+
+    #[test]
+    fn a_verdict_for_a_file_that_was_just_changed_is_not_cached() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let cache = state.path().join("clean");
+        let capture = |now| {
+            let root = root.path().to_path_buf();
+            SnapshotStores::capture_with(root, Some(vec![]), Some(cache.clone()), now)
+        };
+        let s = root.path().join("p/s");
+        let stores = capture(just_now);
+        opencode_store(&s);
+        stores.report(false);
+        assert!(!cache.exists(), "cached after the session");
+        capture(just_now);
+        // As if the edit left the ctime too: any entry now matches the file.
+        let cfg = s.join("config");
+        let key = cache_key(&cfg);
+        edit_same_size_and_mtime(&cfg);
+        let body = std::fs::read_to_string(&cache).unwrap_or_default();
+        std::fs::write(&cache, body.replace(&key, &cache_key(&cfg))).unwrap();
+        capture(later);
+        assert!(!s.exists(), "the edited config must be parsed");
+    }
+
+    #[test]
+    fn a_file_that_was_just_changed_is_checked_again_after_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let s = root.path().join("p/s");
+        opencode_store(&s);
+        let mut stores =
+            SnapshotStores::capture_with(root.path().to_path_buf(), Some(vec![]), None, just_now);
+        let cfg = s.join("config");
+        let key = cache_key(&cfg);
+        edit_same_size_and_mtime(&cfg);
+        // As if the edit left the ctime too.
+        for v in stores.before.values_mut() {
+            assert!(v.contains(&key));
+            *v = v.replace(&key, &cache_key(&cfg));
+        }
+        assert_eq!(flagged_lines(&stores).len(), 1);
+    }
+
+    #[test]
+    fn a_cached_verdict_is_used_only_for_a_settled_file() {
         let root = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let cache = state.path().join("clean");
         let s = root.path().join("p/s");
         opencode_store(&s);
         let cfg = s.join("config");
-        append(&cfg, "[gpg]\n\tprogram = /x\n");
-        // An old cplt cached this inode clean, in the old headerless format.
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(&cfg).unwrap();
-        let lkey = format!(
-            "{} {} {} {}.{} {}.{}",
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec()
-        );
-        std::fs::write(&cache, format!("{lkey}\t{}\n", cfg.display())).unwrap();
-        SnapshotStores::capture_with(root.path().to_path_buf(), Some(vec![]), Some(cache.clone()));
-        assert!(!s.exists(), "a stale clean verdict must not hide the plant");
+        edit_same_size_and_mtime(&cfg);
+        let entry = format!("{}\t{}\n", cache_key(&cfg), cfg.display());
+        for (now, used) in [(later as fn() -> i64, true), (just_now, false)] {
+            std::fs::write(&cache, [CLEAN_CACHE_HEADER, &entry].concat()).unwrap();
+            let root = root.path().to_path_buf();
+            SnapshotStores::capture_with(root, Some(vec![]), Some(cache.clone()), now);
+            assert_eq!(s.exists(), used);
+        }
+    }
+
+    #[test]
+    fn a_legacy_cache_is_not_trusted_after_a_rule_change() {
+        // The headerless format, and one that kept just-changed files.
+        for header in ["", "cplt-clean-cache 2\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let cache = state.path().join("clean");
+            let s = root.path().join("p/s");
+            opencode_store(&s);
+            let cfg = s.join("config");
+            append(&cfg, "[gpg]\n\tprogram = /x\n");
+            // An old cplt cached this inode clean.
+            let entry = format!("{header}{}\t{}\n", cache_key(&cfg), cfg.display());
+            std::fs::write(&cache, entry).unwrap();
+            let root = root.path().to_path_buf();
+            SnapshotStores::capture_with(root, Some(vec![]), Some(cache), later);
+            assert!(!s.exists(), "a stale clean verdict must not hide the plant");
+        }
     }
 
     #[test]
@@ -4652,7 +4782,12 @@ mod tests {
             format!("garbage\n1 2\t{}\n\0\0", s.join("config").display()),
         )
         .unwrap();
-        SnapshotStores::capture_with(root.path().to_path_buf(), Some(vec![]), Some(cache.clone()));
+        SnapshotStores::capture_with(
+            root.path().to_path_buf(),
+            Some(vec![]),
+            Some(cache.clone()),
+            later,
+        );
         assert!(!s.exists());
     }
 
@@ -4675,7 +4810,12 @@ mod tests {
         }
         let time = || {
             let t = Instant::now();
-            SnapshotStores::capture_with(root.path().to_path_buf(), None, Some(cache.clone()));
+            SnapshotStores::capture_with(
+                root.path().to_path_buf(),
+                None,
+                Some(cache.clone()),
+                later,
+            );
             t.elapsed()
         };
         let cold = time();
@@ -4747,6 +4887,7 @@ mod tests {
             root.path().to_path_buf(),
             Some(vec![tpl.path().to_path_buf()]),
             None,
+            unix_now,
         );
         assert!(
             a.exists() && b.exists() && c.exists(),
