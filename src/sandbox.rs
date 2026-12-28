@@ -4315,6 +4315,46 @@ fn windows_exec_grants_warning(exec: &[PathBuf], interop_hidden: bool) -> Option
     })
 }
 
+/// One warning per runtime dir whose MCP broker mask hides `allow.*` grants
+/// (#1383).
+#[cfg(target_os = "linux")]
+fn broker_hidden_grants_warnings(
+    grants: &[(&str, &[PathBuf])],
+    runtime_dirs: &[PathBuf],
+    masks: &bubblewrap::DenyMasks,
+    broker_active: bool,
+) -> Vec<String> {
+    if !broker_active {
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = runtime_dirs
+        .iter()
+        .map(|d| crate::config::canonicalize_deepest(d))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.iter()
+        .filter_map(|dir| {
+            let hidden: Vec<String> = grants
+                .iter()
+                .flat_map(|(key, paths)| paths.iter().map(move |p| (key, p)))
+                .filter(|(_, p)| masks.hides_grant(dir, &crate::config::canonicalize_deepest(p)))
+                .map(|(key, p)| format!("{key} {}", strip_control(&p.display().to_string())))
+                .collect();
+            (!hidden.is_empty()).then(|| {
+                format!(
+                    "The MCP broker hides the runtime dir {} from the sandbox, so these grants \
+                     have no effect inside it in this run: {}. To use them, pass \
+                     --no-mcp-broker <id> for each brokered server, or set \
+                     sandbox.mcp_broker = false.",
+                    strip_control(&dir.display().to_string()),
+                    hidden.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// Env-derived text (paths, bwrap's error) without control characters, for
 /// a line printed to the terminal.
 #[cfg(any(target_os = "linux", test))]
@@ -5987,6 +6027,23 @@ fn prepare_impl(
         && crate::agent::is_wsl()
         && deny_masks.covers(Path::new("/run/WSL"));
     if let Some(warning) = windows_exec_grants_warning(config.extra_exec, wsl_interop_hidden) {
+        ui::warn(&warning);
+    }
+    // A broker run always has bubblewrap: `mcp_backstop` refused it otherwise.
+    for warning in broker_hidden_grants_warnings(
+        &[
+            ("allow.read", config.extra_read),
+            ("allow.write", config.extra_write),
+            ("allow.exec", config.extra_exec),
+            ("allow.socket", config.extra_socket),
+        ],
+        &policy::linux_runtime_dirs(
+            policy::current_uid(),
+            policy::xdg_runtime_dir_env().as_deref(),
+        ),
+        &deny_masks,
+        config.mcp_socket.is_some(),
+    ) {
         ui::warn(&warning);
     }
 
