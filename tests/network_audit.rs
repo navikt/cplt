@@ -276,8 +276,10 @@ mod tests {
             .unwrap();
         let out = String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success(), "{out}");
-        assert!(out.contains("the proxy could not reach 127.0.0.1"), "{out}");
-        assert!(out.contains("blocking"), "{out}");
+        assert!(
+            out.contains("✗ the proxy could not reach 127.0.0.1"),
+            "this finding is the blocking one, not only a missing agent: {out}"
+        );
         assert_eq!(
             out.matches("--no-inject-github-token").count(),
             1,
