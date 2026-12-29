@@ -10068,6 +10068,10 @@ paths = [
     fn e2e_deny_only_removal_stays_enforced() {
         require_sandbox!();
         let (repo, cfg) = make_trust_repo("deny-only", "[deny]\npaths = [\"secrets-dir\"]\n");
+        profile_of(&repo, &cfg);
+        trust_cmd(&repo, &cfg).arg("--doctor").output().unwrap();
+        let recorded = store_text(&cfg);
+        assert!(recorded.is_empty(), "not a real launch: {recorded}");
         launch(&repo, &cfg);
         commit_config(&repo, "[deny]\npaths = []\n");
         let (out, err) = profile_of(&repo, &cfg);
@@ -10398,6 +10402,12 @@ paths = [
             .output()
             .unwrap();
         assert!(!refused.status.success(), "{refused:?}");
+        let wrong = trust_cmd(&repo, &cfg)
+            .args(["trust", "revoke", "--all", "--hash", "0000"])
+            .output()
+            .unwrap();
+        assert!(!wrong.status.success(), "{wrong:?}");
+        assert!(store_text(&cfg).contains("secrets-dir"));
         let show = trust_cmd(&repo, &cfg).args(["trust"]).output().unwrap();
         let show = String::from_utf8_lossy(&show.stderr).to_string();
         let hash = show

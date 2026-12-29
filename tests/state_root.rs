@@ -406,14 +406,16 @@ fn a_linked_worktree_shares_the_record() {
     });
 }
 
-/// #1306: the record still applies when `.git` at the same path is replaced.
+/// #1306: the record still applies at its path when `.git` there no longer
+/// verifies as the repository it was made in, and can be released there.
 #[test]
 fn a_replaced_git_dir_keeps_the_record() {
     with_roots("deny-regit", |home, _, _| {
         let p = repo(home, "p", Some(A));
         record_deny(&p, &deny(&["d"], &[]), &p).unwrap();
-        std::fs::rename(p.join(".git"), home.join("old-git")).unwrap();
-        repo(home, "p", Some(A));
+        let elsewhere = home.join("elsewhere.git");
+        std::fs::rename(p.join(".git"), &elsewhere).unwrap();
+        std::fs::write(p.join(".git"), format!("gitdir: {}\n", elsewhere.display())).unwrap();
         assert!(RecordedDeny::load(&p).unwrap().bound_here);
         revoke_trust(&p, &recorded(&p)).unwrap();
         assert!(recorded(&p).is_empty());
