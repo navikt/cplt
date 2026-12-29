@@ -1504,7 +1504,7 @@ mod tests {
                     &loaded.config.propose,
                     &loaded.targets,
                 );
-                trust::save_trust(&dir, &entry, &trust::ApprovedDeny::default()).unwrap();
+                trust::save_trust(&dir, &entry, &trust::PinnedDeny::default()).unwrap();
                 let mut app = test_app("[sandbox]\nrefuse_invalid_repo_config = true\n");
                 app.scope = Scope::Effective;
                 let snapshot =

@@ -131,10 +131,14 @@ pub struct AcceptedProposals {
     /// recorded (#1306): `rel:<path>` inside the checkout, so worktrees share
     /// it, `abs:<path>` otherwise. A later symlink retarget cannot move a
     /// recorded restriction away from what it protected: the launch enforces
-    /// the pinned target as well as the current one. Never re-pinned.
+    /// the pinned target as well as the current one. Never re-pinned. A path
+    /// two records pinned differently keeps every pin.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub deny_targets: std::collections::BTreeMap<String, String>,
+    pub deny_targets: DenyPins,
 }
+
+/// The pins ([`deny_pin`]) of each `deny.paths` entry, by its spelling.
+pub type DenyPins = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
 /// [`TrustEntry::origin`] of an entry that only records `[deny]` (#1306).
 pub const DENY_RECORD: &str = "deny-record";
@@ -157,6 +161,23 @@ impl TrustEntry {
         d.env.retain(|v| deny_env_recordable(v));
         d
     }
+
+    /// The entries `deny` names, with the pins this entry holds for them.
+    #[must_use]
+    pub fn pinned(&self, deny: ApprovedDeny) -> PinnedDeny {
+        let mut pins = self.accepted.deny_targets.clone();
+        pins.retain(|p, _| deny.paths.contains(p));
+        PinnedDeny { deny, pins }
+    }
+}
+
+/// `[deny]` entries with the targets their paths protect. What `cplt trust`
+/// shows is held as one of these while the user decides, so the answer covers
+/// the targets that were reviewed, not where the paths point by then (#1306).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PinnedDeny {
+    pub deny: ApprovedDeny,
+    pub pins: DenyPins,
 }
 
 /// Whether `deny.env` may name `var` in a record. A cplt-injected hardening
@@ -190,6 +211,18 @@ pub fn pinned_target(pin: &str, root: &Path) -> Option<PathBuf> {
     } else {
         pin.strip_prefix("abs:").map(PathBuf::from)
     }
+}
+
+/// Every target `pins` holds for the deny path `entry`.
+fn pinned_targets<'a>(
+    pins: &'a DenyPins,
+    entry: &str,
+    root: &'a Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    pins.get(entry)
+        .into_iter()
+        .flatten()
+        .filter_map(|pin| pinned_target(pin, root))
 }
 
 /// Hash binding a release of recorded `[deny]` entries to exactly `released`,
@@ -267,20 +300,17 @@ pub struct DenyTargets {
 impl DenyTargets {
     /// Hardening variables are left out here too, not only when recording: one
     /// is never cleared on a record's say-so.
-    pub fn take(
-        deny: &ApprovedDeny,
-        pins: &std::collections::BTreeMap<String, String>,
-        dir: &Path,
-    ) -> Self {
+    pub fn take(deny: &ApprovedDeny, pins: &DenyPins, dir: &Path) -> Self {
         let mut paths = Vec::new();
         for p in &deny.paths {
             let now = crate::config::resolve_repo_path(p, dir);
-            let pinned = pins
-                .get(p)
-                .and_then(|pin| pinned_target(pin, dir))
-                .filter(|t| *t != now);
-            paths.push((p.clone(), now));
-            paths.extend(pinned.map(|t| (p.clone(), t)));
+            let mut targets = vec![now];
+            for t in pinned_targets(pins, p, dir) {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+            paths.extend(targets.into_iter().map(|t| (p.clone(), t)));
         }
         Self {
             paths,
@@ -304,11 +334,14 @@ impl DenyTargets {
     /// Entries that resolve somewhere else than when they were recorded.
     #[must_use]
     pub fn retargeted(&self) -> Vec<String> {
-        self.paths
+        let mut v: Vec<String> = self
+            .paths
             .windows(2)
             .filter(|w| w[0].0 == w[1].0)
             .map(|w| w[0].0.clone())
-            .collect()
+            .collect();
+        v.dedup();
+        v
     }
 
     #[must_use]
@@ -426,12 +459,7 @@ pub fn lapsed_deny(
             .filter(|p| {
                 let now = crate::config::resolve_repo_path(p, root);
                 !current.contains(&now)
-                    || entry
-                        .accepted
-                        .deny_targets
-                        .get(*p)
-                        .and_then(|pin| pinned_target(pin, root))
-                        .is_some_and(|t| t != now)
+                    || pinned_targets(&entry.accepted.deny_targets, p, root).any(|t| t != now)
             })
             .cloned()
             .collect(),
@@ -446,19 +474,45 @@ pub fn lapsed_deny(
     }
 }
 
-/// Record `deny` as the whole `[deny]` of `a`, with fresh target pins
-/// anchored at `root`: what `cplt trust accept` writes once the user has
-/// confirmed what it releases.
-pub fn set_deny(a: &mut AcceptedProposals, deny: ApprovedDeny, root: &Path) {
-    a.deny_targets = deny
-        .paths
-        .iter()
-        .filter_map(|p| {
-            deny_pin(p, &crate::config::resolve_repo_path(p, root), root)
-                .map(|pin| (p.clone(), pin))
-        })
-        .collect();
-    a.deny = Some(deny);
+/// What `cplt trust accept` at `project_dir` records once the user confirms:
+/// the committed `deny`, pinned to where it points now. An entry bound to
+/// another checkout is taken over without releasing anything, so it keeps what
+/// it recorded, with its pins. Taken before any prompt (#1306).
+#[must_use]
+pub fn next_deny(
+    entry: Option<&TrustEntry>,
+    deny: ApprovedDeny,
+    project_dir: &Path,
+    root: &Path,
+) -> PinnedDeny {
+    let mut next = match entry {
+        Some(t) if !deny_applies(t, project_dir) => {
+            t.pinned(ApprovedDeny::union(&t.recorded_deny(), &deny))
+        }
+        _ => PinnedDeny {
+            deny,
+            pins: DenyPins::new(),
+        },
+    };
+    pin_unpinned(&mut next.pins, &next.deny.paths, root);
+    next
+}
+
+/// Pin each of `paths` that has no pin yet to where it resolves now.
+fn pin_unpinned(pins: &mut DenyPins, paths: &[String], root: &Path) {
+    for p in paths {
+        if !pins.contains_key(p)
+            && let Some(pin) = deny_pin(p, &crate::config::resolve_repo_path(p, root), root)
+        {
+            pins.insert(p.clone(), [pin].into());
+        }
+    }
+}
+
+/// Store `deny` as the whole `[deny]` of `a`.
+pub fn set_deny(a: &mut AcceptedProposals, deny: PinnedDeny) {
+    a.deny = Some(deny.deny);
+    a.deny_targets = deny.pins;
 }
 
 /// One repository linked by an approval: the identity that was approved, and
@@ -670,8 +724,13 @@ pub fn load_trust_checked(project_dir: &Path) -> Result<Option<TrustEntry>, Stri
             entry.accepted.deny.as_ref().unwrap_or(&deny),
             &deny,
         ));
-        for (p, pin) in other.accepted.deny_targets {
-            entry.accepted.deny_targets.entry(p).or_insert(pin);
+        for (p, pins) in other.accepted.deny_targets {
+            entry
+                .accepted
+                .deny_targets
+                .entry(p)
+                .or_default()
+                .extend(pins);
         }
     }
     Ok(Some(entry))
@@ -800,23 +859,25 @@ fn lock_at(path: &Path, wait: std::time::Duration) -> Result<StoreLock, String> 
 /// Creates the trust directory if it doesn't exist.
 /// Uses atomic write (temp file + rename) to prevent corruption on crash.
 ///
-/// `reviewed` is the recorded `[deny]` the caller read before it asked the
-/// user. A recorded entry that is neither in it nor in `entry` was added
-/// since (a launch ran meanwhile), so nothing is saved (#1306).
+/// `released` is what the user confirmed cplt may stop enforcing. If anything
+/// else recorded would be lost, because a launch added it or a path moved
+/// since, nothing is saved (#1306).
 pub fn save_trust(
     project_dir: &Path,
     entry: &TrustEntry,
-    reviewed: &ApprovedDeny,
+    released: &PinnedDeny,
 ) -> Result<(), String> {
     let _lock = lock_store()?;
-    refuse_unreviewed(project_dir, &entry.recorded_deny(), reviewed)?;
-    save_locked(project_dir, entry)
+    refuse_unreviewed(project_dir, Some(entry), released)?;
+    save_locked(project_dir, entry, released)
 }
 
+/// Fail unless every recorded `[deny]` entry, and every target pinned for one,
+/// is in `next` or in `released`.
 fn refuse_unreviewed(
     project_dir: &Path,
-    kept: &ApprovedDeny,
-    reviewed: &ApprovedDeny,
+    next: Option<&TrustEntry>,
+    released: &PinnedDeny,
 ) -> Result<(), String> {
     let name = entry_name(project_dir)?;
     // With a record of its own under another origin, this checkout does not
@@ -826,32 +887,87 @@ fn refuse_unreviewed(
         && !deny_applies(&t, project_dir)
         && !other_records(project_dir, &name).is_empty()
     {
+        let at = crate::audit::escape_path(&t.repo.path);
+        // Nobody can revoke in a checkout that is gone, and its entry may
+        // still hold restrictions, so removing it stays the user's decision.
+        if approval_is_orphaned(&t)
+            && let Ok(Some(file)) = crate::config::find_approval_file(TRUST_DIR, &name)
+        {
+            let deny = t.recorded_deny();
+            let holds: Vec<String> = deny
+                .paths
+                .iter()
+                .chain(&deny.env)
+                .map(|v| crate::audit::escape_path(v))
+                .collect();
+            return Err(format!(
+                "the entry for this origin belongs to the checkout at {at}, which no longer \
+                 exists. It records these [deny] entries: {}. If that checkout is not coming \
+                 back, remove {} and run this again",
+                if holds.is_empty() {
+                    "none".to_string()
+                } else {
+                    holds.join(", ")
+                },
+                file.display()
+            ));
+        }
         return Err(format!(
-            "the entry for this origin ({name}) belongs to the checkout at {}. Run `cplt trust \
-             revoke --all` there first",
-            crate::audit::escape_path(&t.repo.path)
+            "the entry for this origin ({name}) belongs to the checkout at {at}. Run `cplt trust \
+             revoke --all` there first"
         ));
     }
-    let lost = load_trust_checked(project_dir)?
-        .map(|t| t.recorded_deny())
-        .unwrap_or_default()
-        .minus(kept)
-        .minus(reviewed);
-    if lost.is_empty() {
+    let Some(stored) = load_trust_checked(project_dir)? else {
+        return Ok(());
+    };
+    let recorded = stored.recorded_deny();
+    let kept = next.map(TrustEntry::recorded_deny).unwrap_or_default();
+    let root = crate::repo_config::config_anchor(project_dir);
+    let kept_targets: Vec<PathBuf> = next
+        .into_iter()
+        .flat_map(|e| {
+            kept.paths
+                .iter()
+                .flat_map(|p| pinned_targets(&e.accepted.deny_targets, p, &root))
+        })
+        .collect();
+    let lost_env = recorded.minus(&kept).minus(&released.deny).env.len();
+    // By target, not by name: a respelled entry still protects the same path,
+    // and an unchanged name that now resolves elsewhere does not.
+    let lost_paths = recorded
+        .paths
+        .iter()
+        .filter(|p| match stored.accepted.deny_targets.get(*p) {
+            Some(pins) => pins.iter().any(|pin| {
+                !released.pins.get(*p).is_some_and(|r| r.contains(pin))
+                    && pinned_target(pin, &root).is_some_and(|t| !kept_targets.contains(&t))
+            }),
+            None => {
+                !kept.paths.contains(p)
+                    && !released.deny.paths.contains(p)
+                    && !kept_targets.contains(&crate::config::resolve_repo_path(p, &root))
+            }
+        })
+        .count();
+    if lost_env + lost_paths == 0 {
         return Ok(());
     }
     Err(format!(
-        "{} more [deny] entries were recorded for this repository meanwhile. Run `cplt trust` \
-         again and review what it shows now",
-        lost.paths.len() + lost.env.len()
+        "{} [deny] entries were recorded for this repository meanwhile, or now resolve somewhere \
+         else. Run `cplt trust` again and review what it shows now",
+        lost_env + lost_paths
     ))
 }
 
-fn save_locked(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
+fn save_locked(
+    project_dir: &Path,
+    entry: &TrustEntry,
+    released: &PinnedDeny,
+) -> Result<(), String> {
     let dir = trust_dir().ok_or("Cannot determine trust store directory")?;
     let name = entry_name(project_dir)?;
     write_atomic(&dir, &name, &serialized(entry)?)?;
-    clear_other_records(project_dir, &name)
+    clear_other_records(project_dir, &name, Some(entry), released)
 }
 
 /// `entry` as written. Never more than a read accepts: a larger file would
@@ -868,12 +984,36 @@ fn serialized(entry: &TrustEntry) -> Result<String, String> {
 }
 
 /// Drop the `[deny]` part of [`other_records`], which the entry just written
-/// (or the confirmed release) replaces. Approvals in them are kept.
-fn clear_other_records(project_dir: &Path, own: &str) -> Result<(), String> {
+/// (or, without one, the confirmed release) replaces. Approvals in them are
+/// kept.
+///
+/// An entry found only by its path is bound to another repository, and may
+/// cover worktrees that `written` does not: it loses only what was released.
+fn clear_other_records(
+    project_dir: &Path,
+    own: &str,
+    written: Option<&TrustEntry>,
+    released: &PinnedDeny,
+) -> Result<(), String> {
     for (file, mut t) in other_records(project_dir, own) {
-        t.accepted.deny = None;
-        t.accepted.deny_targets.clear();
-        if t.is_deny_record() && t.accepted.linked.is_empty() {
+        let elsewhere =
+            |e: &TrustEntry| !t.repo.git_dir.is_empty() && t.repo.git_dir != e.repo.git_dir;
+        let rest = if written.is_some_and(elsewhere) {
+            t.recorded_deny().minus(&released.deny)
+        } else {
+            ApprovedDeny::default()
+        };
+        let rest = t.pinned(rest);
+        if rest.deny == t.recorded_deny() {
+            continue;
+        }
+        if rest.deny.is_empty() {
+            t.accepted.deny = None;
+            t.accepted.deny_targets.clear();
+        } else {
+            set_deny(&mut t.accepted, rest);
+        }
+        if t.is_deny_record() && t.accepted.linked.is_empty() && t.accepted.deny.is_none() {
             std::fs::remove_file(&file)
                 .map_err(|e| format!("Cannot remove {}: {e}", file.display()))?;
         } else if let (Some(dir), Some(name)) =
@@ -955,7 +1095,7 @@ pub fn record_deny(
     }
     let _lock = lock_store()?;
     if let Some(entry) = add_deny(project_dir, &add, root, &mut out)? {
-        save_locked(project_dir, &entry)?;
+        save_locked(project_dir, &entry, &PinnedDeny::default())?;
     }
     Ok(out)
 }
@@ -996,13 +1136,7 @@ fn add_deny(
         }
         list.sort_unstable();
     }
-    for p in &record.paths {
-        if !a.deny_targets.contains_key(p)
-            && let Some(pin) = deny_pin(p, &crate::config::resolve_repo_path(p, root), root)
-        {
-            a.deny_targets.insert(p.clone(), pin);
-        }
-    }
+    pin_unpinned(&mut a.deny_targets, &record.paths, root);
     a.deny_targets.retain(|p, _| record.paths.contains(p));
     a.deny = Some(record);
     Ok((stored.as_ref() != Some(&entry)).then_some(entry))
@@ -1033,14 +1167,14 @@ pub fn first_disclosure(project_dir: &Path, line: &str) -> bool {
     true
 }
 
-/// Remove the trust entry for a repository. `reviewed` as for [`save_trust`].
-pub fn revoke_trust(project_dir: &Path, reviewed: &ApprovedDeny) -> Result<(), String> {
+/// Remove the trust entry for a repository. `released` as for [`save_trust`].
+pub fn revoke_trust(project_dir: &Path, released: &PinnedDeny) -> Result<(), String> {
     let _lock = lock_store()?;
-    refuse_unreviewed(project_dir, &ApprovedDeny::default(), reviewed)?;
+    refuse_unreviewed(project_dir, None, released)?;
     let name = entry_name(project_dir)?;
     // From every root it is read from, or the other copy would keep it trusted.
     remove_in_dirs(&crate::config::approval_dirs(), &name)?;
-    clear_other_records(project_dir, &name)
+    clear_other_records(project_dir, &name, None, released)
 }
 
 /// Replace the entry in every config root with `entry`: written atomically to
@@ -1048,14 +1182,11 @@ pub fn revoke_trust(project_dir: &Path, reviewed: &ApprovedDeny) -> Result<(), S
 /// write fails, every existing copy stays, so a retry still finds it.
 pub fn replace_trust(project_dir: &Path, entry: &TrustEntry) -> Result<(), String> {
     let _lock = lock_store()?;
-    refuse_unreviewed(
-        project_dir,
-        &entry.recorded_deny(),
-        &ApprovedDeny::default(),
-    )?;
+    let released = PinnedDeny::default();
+    refuse_unreviewed(project_dir, Some(entry), &released)?;
     let name = entry_name(project_dir)?;
     write_then_clear(&crate::config::approval_dirs(), &name, &serialized(entry)?)?;
-    clear_other_records(project_dir, &name)
+    clear_other_records(project_dir, &name, Some(entry), &released)
 }
 
 fn write_then_clear(dirs: &[PathBuf], name: &str, content: &str) -> Result<(), String> {
@@ -1721,7 +1852,7 @@ pub fn retire_outlived(entry: TrustEntry, current_hash: &str) -> Option<TrustEnt
             key_targets: std::collections::BTreeMap::new(),
             // Cleared by the accept that retires it; that accept names what lapses.
             deny: None,
-            deny_targets: std::collections::BTreeMap::new(),
+            deny_targets: DenyPins::new(),
         },
     })
 }
@@ -1852,19 +1983,19 @@ pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
 }
 
 /// Whether the `[deny]` recorded in `entry` applies at `project_dir`: the
-/// repository it was recorded in, or for a [`DENY_RECORD`] the same checkout
-/// path. Wider than [`approved_path_matches`] on purpose, since it only ever
-/// tightens: a `.git` the session rewrote must not turn the record off
-/// (#1306). An approval stays bound to its repository.
+/// repository it was recorded in, or the same checkout path. Wider than
+/// [`approved_path_matches`] on purpose, since it only ever tightens: a
+/// rewritten `.git` must not turn the record off (#1306). That holds for the
+/// `[deny]` of an approval too; what the approval grants stays bound to its
+/// repository, so never decide a grant with this.
 #[must_use]
 pub fn deny_applies(entry: &TrustEntry, project_dir: &Path) -> bool {
     record_at(entry, project_dir) || approved_path_matches(entry, project_dir)
 }
 
 fn record_at(entry: &TrustEntry, project_dir: &Path) -> bool {
-    entry.is_deny_record()
-        && std::fs::canonicalize(&entry.repo.path)
-            .is_ok_and(|p| std::fs::canonicalize(project_dir).is_ok_and(|q| p == q))
+    std::fs::canonicalize(&entry.repo.path)
+        .is_ok_and(|p| std::fs::canonicalize(project_dir).is_ok_and(|q| p == q))
 }
 
 /// Whether `cplt trust accept` or `revoke` run at `project_dir` may change
@@ -2918,7 +3049,7 @@ mod tests {
                     paths: vec!["secrets".to_string()],
                     env: Vec::new(),
                 }),
-                deny_targets: [("secrets".to_string(), "rel:secrets".to_string())].into(),
+                deny_targets: [("secrets".to_string(), ["rel:secrets".to_string()].into())].into(),
             },
         };
 

@@ -14913,7 +14913,7 @@ fn proposed_repo_lines(
 struct RecordedTrust {
     keys: Vec<String>,
     deny: trust::ApprovedDeny,
-    deny_targets: std::collections::BTreeMap<String, String>,
+    deny_targets: trust::DenyPins,
     linked: Vec<trust::LinkedRepo>,
     /// The entry is bound to this checkout, so its recorded `[deny]` applies.
     bound_here: bool,
@@ -16049,6 +16049,10 @@ fn trust_accept_nothing_proposed(
             && trust::approval_status(t, current_hash, true) == trust::ApprovalStatus::Outlived
     }) else {
         ui::info("No permissions requested in .cplt.toml, nothing to approve.");
+        // Enforced here, but not this checkout's to retire: name the way out.
+        if !release.is_empty() {
+            note_recorded_deny(project_dir);
+        }
         return ExitCode::SUCCESS;
     };
     if !all {
@@ -16063,36 +16067,35 @@ fn trust_accept_nothing_proposed(
         return ExitCode::SUCCESS;
     }
     let linked = entry.accepted.linked.len();
-    // Only an entry bound here enforces anything to release.
-    let bound_here = trust::approved_path_matches(&entry, project_dir);
-    let reviewed = entry.recorded_deny();
-    let deny_lapsed = if bound_here {
-        release.clone()
-    } else {
-        trust::ApprovedDeny::default()
-    };
-    if !deny_lapsed.is_empty() {
+    // Pinned before the prompt below (#1306). An entry bound elsewhere, taken
+    // over from a repository that is gone, enforces nothing here: `release` is
+    // empty and nothing it recorded is dropped.
+    let next = trust::next_deny(
+        Some(&entry),
+        trust::ApprovedDeny::of(&loaded.config.deny),
+        project_dir,
+        &loaded.dir,
+    );
+    let released = entry.pinned(release.clone());
+    if !release.is_empty() {
         println!(
             "{}[cplt]{} {}",
             ui::stdout_color(ui::YELLOW),
             ui::stdout_color(ui::RESET),
-            deny_removed_notice(&deny_lapsed, false)
+            deny_removed_notice(release, false)
         );
-        if !confirm_release(&deny_lapsed, hash_checked, "cplt trust") {
+        if !confirm_release(release, hash_checked, "cplt trust") {
             return ExitCode::FAILURE;
         }
     }
     // The committed `[deny]` stays recorded, in a record if nothing else is
     // kept (#1306).
-    let mut deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
     let mut repo = entry.repo.clone();
-    if !bound_here {
-        // Taken over from a repository that is gone: releases nothing.
-        deny_now = trust::ApprovedDeny::union(&reviewed, &deny_now);
+    if !trust::approved_path_matches(&entry, project_dir) {
         repo = trust::approved_identity(project_dir, &repo.remote);
     }
     let kept = match trust::retire_outlived(entry, current_hash) {
-        None if deny_now.is_empty() => None,
+        None if next.deny.is_empty() => None,
         None => Some(trust::TrustEntry {
             origin: trust::DENY_RECORD.to_string(),
             repo,
@@ -16101,10 +16104,10 @@ fn trust_accept_nothing_proposed(
         Some(k) => Some(k),
     };
     let result = match kept {
-        None => trust::revoke_trust(project_dir, &reviewed),
+        None => trust::revoke_trust(project_dir, &released),
         Some(mut kept) => {
-            trust::set_deny(&mut kept.accepted, deny_now, &loaded.dir);
-            trust::save_trust(project_dir, &kept, &reviewed)
+            trust::set_deny(&mut kept.accepted, next);
+            trust::save_trust(project_dir, &kept, &released)
         }
     };
     if let Err(e) = result {
@@ -16220,6 +16223,18 @@ fn record_head_deny(project_dir: &Path, deny: &repo_config::DenySection) {
     }
 }
 
+/// Remove the roots this accept linked when its entry could not be saved: no
+/// entry records them, so `cplt trust revoke` would never find them.
+fn undo_links(project_dir: &Path, linked: &[trust::LinkedRepo]) {
+    for left in unlink_approved_repos(project_dir, linked, "") {
+        let path = cplt::audit::escape_path(&left.path);
+        ui::error(&format!(
+            "{path} is still linked, and no approval records it. Run `cplt config set --local \
+             sandbox.repo_dirs {path} --unset`"
+        ));
+    }
+}
+
 /// `cplt trust accept` where `.cplt.toml` proposes nothing and the entry is a
 /// `[deny]` record (#1306). Bound elsewhere (a moved checkout): bind it here,
 /// keeping what it recorded. Bound here: record the committed set, after the
@@ -16231,8 +16246,14 @@ fn accept_deny_record(
     release: &trust::ApprovedDeny,
     hash_checked: bool,
 ) -> ExitCode {
-    let deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
-    let reviewed = record.recorded_deny();
+    // Pinned before the prompt below (#1306).
+    let next = trust::next_deny(
+        Some(record),
+        trust::ApprovedDeny::of(&loaded.config.deny),
+        project_dir,
+        &loaded.dir,
+    );
+    let released = record.pinned(release.clone());
     let mut entry = record.clone();
     if trust::deny_applies(record, project_dir) {
         if release.is_empty() {
@@ -16248,11 +16269,11 @@ fn accept_deny_record(
         if !confirm_release(release, hash_checked, "cplt trust") {
             return ExitCode::FAILURE;
         }
-        let result = if deny_now.is_empty() {
-            trust::revoke_trust(project_dir, &reviewed)
+        let result = if next.deny.is_empty() {
+            trust::revoke_trust(project_dir, &released)
         } else {
-            trust::set_deny(&mut entry.accepted, deny_now, &loaded.dir);
-            trust::save_trust(project_dir, &entry, &reviewed)
+            trust::set_deny(&mut entry.accepted, next);
+            trust::save_trust(project_dir, &entry, &released)
         };
         if let Err(e) = result {
             ui::error(&format!("Failed to save trust: {e}"));
@@ -16267,9 +16288,8 @@ fn accept_deny_record(
     }
     let was = cplt::audit::escape_path(&record.repo.path);
     entry.repo = trust::approved_identity(project_dir, &record.repo.remote);
-    let kept = trust::ApprovedDeny::union(&reviewed, &deny_now);
-    trust::set_deny(&mut entry.accepted, kept, &loaded.dir);
-    if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
+    trust::set_deny(&mut entry.accepted, next);
+    if let Err(e) = trust::save_trust(project_dir, &entry, &released) {
         ui::error(&format!("Failed to save trust: {e}"));
         return ExitCode::FAILURE;
     }
@@ -16298,9 +16318,8 @@ fn trust_revoke_all(project_dir: &Path, hash: Option<&str>) -> ExitCode {
     };
     if let Some(t) = &stored
         && !trust::may_change(t, project_dir)
-        // A record approves nothing, and one enforced here must be releasable
-        // here.
-        && !(t.is_deny_record() && trust::deny_applies(t, project_dir))
+        // A recorded [deny] enforced here must be releasable here (#1306).
+        && (!trust::deny_applies(t, project_dir) || t.recorded_deny().is_empty())
     {
         ui::error(
             "The approval on file for this origin was granted in a different repository, \
@@ -16366,7 +16385,7 @@ fn trust_revoke_all(project_dir: &Path, hash: Option<&str>) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    if let Err(e) = trust::revoke_trust(project_dir, &released) {
+    if let Err(e) = trust::revoke_trust(project_dir, &entry.pinned(released)) {
         ui::error(&format!("Failed to revoke trust: {e}"));
         return ExitCode::FAILURE;
     }
@@ -16631,9 +16650,9 @@ fn trust_accept(
         );
         return ExitCode::FAILURE;
     }
-    let reviewed = checked
+    let released = checked
         .as_ref()
-        .map(trust::TrustEntry::recorded_deny)
+        .map(|t| t.pinned(release.clone()))
         .unwrap_or_default();
     // A `[deny]` record (#1306) is no approval, so `stored` never holds it.
     let record = checked.clone().filter(trust::TrustEntry::is_deny_record);
@@ -16718,18 +16737,17 @@ fn trust_accept(
     // this accept records the current set, which every save below does.
     // An entry bound elsewhere (a moved checkout) is rebound here and keeps
     // what it recorded: binding releases nothing (#1306).
-    let deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
-    let deny_now = match &checked {
-        Some(t) if !trust::deny_applies(t, project_dir) => {
-            trust::ApprovedDeny::union(&reviewed, &deny_now)
-        }
-        _ => deny_now,
-    };
+    let next = trust::next_deny(
+        checked.as_ref(),
+        trust::ApprovedDeny::of(&loaded.config.deny),
+        project_dir,
+        &loaded.dir,
+    );
     let deny_lapsed = release.clone();
     let carried = stored_for_repo.cloned().map(|mut t| {
         let keys = trust::approved_for_targets(&t, &loaded.config.propose, targets);
         trust::pin_keys(&mut t.accepted, keys, &loaded.config.propose, targets);
-        trust::set_deny(&mut t.accepted, deny_now.clone(), &loaded.dir);
+        trust::set_deny(&mut t.accepted, next.clone());
         t
     });
     // Approved keys that no longer apply: their value changed, they are no
@@ -16847,14 +16865,16 @@ fn trust_accept(
                 let mut entry = carried.unwrap_or_default();
                 let fresh = link_proposed_repos(project_dir, &unlinked_yet, &entry.accepted.linked);
                 report_linked_count(loaded.config.propose.repos.len(), &fresh.not_linked);
-                entry.accepted.linked = merge_linked(entry.accepted.linked.clone(), fresh.linked);
+                entry.accepted.linked =
+                    merge_linked(entry.accepted.linked.clone(), fresh.linked.clone());
                 // Linking can wait on a clone prompt: check again after it,
                 // before deciding what to save.
                 let moved = targets_moved(loaded);
                 // The stored entry, bound here or orphaned: either way it is what stays.
                 let entry = trust::entry_after_link(checked.as_ref(), entry, moved);
-                if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
+                if let Err(e) = trust::save_trust(project_dir, &entry, &released) {
                     ui::error(&format!("Failed to save trust: {e}"));
+                    undo_links(project_dir, &fresh.linked);
                     return ExitCode::FAILURE;
                 }
                 if moved {
@@ -16880,7 +16900,7 @@ fn trust_accept(
                         || t.accepted.deny != c.accepted.deny
                         || t.accepted.deny_targets != c.accepted.deny_targets
                 })
-            }) && let Err(e) = trust::save_trust(project_dir, c, &reviewed)
+            }) && let Err(e) = trust::save_trust(project_dir, c, &released)
             {
                 ui::error(&format!("Failed to save trust: {e}"));
                 return ExitCode::FAILURE;
@@ -17042,7 +17062,7 @@ fn trust_accept(
         return ExitCode::FAILURE;
     }
     trust::pin_keys(&mut entry.accepted, keys, &loaded.config.propose, targets);
-    trust::set_deny(&mut entry.accepted, deny_now, &loaded.dir);
+    trust::set_deny(&mut entry.accepted, next);
     entry.origin.clear();
     entry.accepted.approved_at = trust::now_iso8601();
 
@@ -17057,9 +17077,11 @@ fn trust_accept(
     // proposal shrinks, an identity stops resolving, or the hash goes stale and
     // the user approves some other key.
     let mut not_linked = Vec::new();
+    let mut linked_now = Vec::new();
     if keys_to_accept.iter().any(|k| k == "repos") {
         let fresh = link_proposed_repos(project_dir, &loaded.config.propose.repos, &prior_linked);
         not_linked = fresh.not_linked;
+        linked_now.clone_from(&fresh.linked);
         entry.accepted.linked = merge_linked(prior_linked, fresh.linked);
         entry.accepted.repos = Some(loaded.config.propose.repos.clone());
     } else {
@@ -17071,8 +17093,9 @@ fn trust_accept(
     let moved = targets_moved(loaded);
     // The stored entry, bound here or orphaned: either way it is what stays.
     let entry = trust::entry_after_link(checked.as_ref(), entry, moved);
-    if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
+    if let Err(e) = trust::save_trust(project_dir, &entry, &released) {
         ui::error(&format!("Failed to save trust: {e}"));
+        undo_links(project_dir, &linked_now);
         return ExitCode::FAILURE;
     }
     if moved {
@@ -17213,8 +17236,6 @@ fn trust_revoke(
         return ExitCode::SUCCESS;
     };
 
-    let reviewed = entry.recorded_deny();
-
     // Validate keys
     for key in keys {
         if !proposed.contains(&key.as_str())
@@ -17253,25 +17274,26 @@ fn trust_revoke(
 
     // Revoking grants keeps the recorded `[deny]`: only `--all` releases it,
     // after confirmation (#1306).
+    let released = trust::PinnedDeny::default();
     if entry.accepted.keys.is_empty()
         && entry.accepted.linked.is_empty()
         && !entry.recorded_deny().is_empty()
     {
         entry.origin = trust::DENY_RECORD.to_string();
         entry.accepted.approved_at.clear();
-        if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
+        if let Err(e) = trust::save_trust(project_dir, &entry, &released) {
             ui::error(&format!("Failed to save trust: {e}"));
             return ExitCode::FAILURE;
         }
     } else if entry.accepted.keys.is_empty() && entry.accepted.linked.is_empty() {
         // Nothing left — remove the file entirely
-        if let Err(e) = trust::revoke_trust(project_dir, &reviewed) {
+        if let Err(e) = trust::revoke_trust(project_dir, &released) {
             ui::error(&format!("Failed to remove trust file: {e}"));
             return ExitCode::FAILURE;
         }
     } else {
         entry.accepted.approved_at = trust::now_iso8601();
-        if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
+        if let Err(e) = trust::save_trust(project_dir, &entry, &released) {
             ui::error(&format!("Failed to save trust: {e}"));
             return ExitCode::FAILURE;
         }
@@ -23150,7 +23172,7 @@ mod tests {
                 None
             )));
             let snapshot = trust::load_trust_checked(dir);
-            trust::revoke_trust(dir, &trust::ApprovedDeny::default()).unwrap();
+            trust::revoke_trust(dir, &trust::PinnedDeny::default()).unwrap();
 
             let report = trust_show_json_loaded(dir, &loaded, false, snapshot);
             assert_eq!(report["proposed"][0]["approved"], true);
@@ -23191,7 +23213,7 @@ mod tests {
                 paths: vec!["old-deny".into()],
                 env: vec![],
             });
-            trust::save_trust(dir, &entry, &trust::ApprovedDeny::default()).unwrap();
+            trust::save_trust(dir, &entry, &trust::PinnedDeny::default()).unwrap();
 
             let report = trust_show_json(dir);
             let proposal = &report["proposed"][0]["targets"][0];
