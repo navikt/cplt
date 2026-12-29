@@ -63,6 +63,12 @@ a git repository and no `--repo-dir` — the rule falls back to the URL alone.
 cplt warns about that at launch, but the warning is suppressed in quiet mode,
 which `cplt exec` defaults to.
 
+When git is there but gives no answer about a repository at launch (it hangs or
+is killed), cplt asks once more. If that fails too, every push from that
+repository is refused for the session. The launch warning and the refusal
+both say so. Start a new session to try again. The other repositories in scope
+work as usual.
+
 Pinning needs a *trusted* git binary (the same one the gh guard uses to capture
 its repo scope), because it runs unsandboxed in the parent at launch. A rule
 that cannot be pinned — no trusted git, or no such remote in any repository in
