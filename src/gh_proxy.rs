@@ -650,6 +650,19 @@ fn subcommand_long_value_flags(command: &str, subcommand: Option<&str>) -> &'sta
         ("repo", Some("view")) => &["--repo", "--branch", "--json", "--jq", "--template"],
         ("repo", Some("clone")) => &["--upstream-remote-name"],
         ("repo", Some("fork")) => &["--remote-name", "--org", "--fork-name"],
+        // `--template` is a boolean here, so the word after it is the repository.
+        ("repo", Some("edit")) => &[
+            "--add-topic",
+            "--default-branch",
+            "--description",
+            "--homepage",
+            "--remove-topic",
+            "--squash-merge-commit-message",
+            "--visibility",
+        ],
+        ("repo", Some("sync")) => &["--branch", "--source"],
+        // No value flags in gh 2.108.
+        ("repo", Some("archive" | "unarchive" | "delete" | "set-default")) => &[],
         ("secret", Some("list")) => &[
             "--repo",
             "--app",
@@ -864,7 +877,10 @@ fn repo_selector_ambiguous(args: &[&str], parsed: Option<&str>) -> bool {
             Some(v)
         });
     }
-    seen.extend(develop_repo_selectors(args));
+    // `repo sync` takes no `-R`, so its `--source` has nothing to agree with.
+    if root_command(args).0.is_some_and(|r| args[r] == "issue") {
+        seen.extend(flag_repo_selectors(args));
+    }
     if !seen.is_empty() && parsed.is_none() {
         return true;
     }
@@ -874,32 +890,35 @@ fn repo_selector_ambiguous(args: &[&str], parsed: Option<&str>) -> bool {
     seen.len() > 1
 }
 
-/// Values of `gh issue develop --issue-repo/-i` and `--branch-repo`, which
-/// name repositories besides `-R` (cli/cli b546819, pkg/cmd/issue/develop).
-/// They go through the same agreement check, so each must equal the gated repo.
+/// Values of `gh issue develop --issue-repo/-i` and `--branch-repo`, and of
+/// `gh repo sync --source/-s`, which name repositories besides `-R` (cli/cli
+/// b546819, pkg/cmd/issue/develop; pkg/cmd/repo/sync). The `issue develop` ones
+/// go through the same agreement check, so each must equal the gated repo.
 /// No other gated subcommand takes a repository in a flag: `pr create --head
 /// owner:branch` names a head branch for a PR opened in the gated repo.
-fn develop_repo_selectors<'a>(args: &[&'a str]) -> Vec<&'a str> {
+fn flag_repo_selectors<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let Some(root) = root_command(args).0 else {
         return Vec::new();
     };
-    if args[root] != "issue" || find_subcommand_hint("issue", &args[root + 1..]) != Some("develop")
-    {
-        return Vec::new();
-    }
-    let short = subcommand_short_value_flags("issue", Some("develop"));
+    let sub = find_subcommand_hint(args[root], &args[root + 1..]);
+    let (long, letter): (&[&str], char) = match (args[root], sub) {
+        ("issue", Some("develop")) => (&["--issue-repo", "--branch-repo"], 'i'),
+        ("repo", Some("sync")) => (&["--source"], 's'),
+        _ => return Vec::new(),
+    };
+    let short = subcommand_short_value_flags(args[root], sub);
     let mut out = Vec::new();
     for (i, a) in args.iter().enumerate() {
         let next = || args.get(i + 1).copied();
-        if matches!(*a, "--issue-repo" | "--branch-repo") {
+        if long.contains(a) {
             out.extend(next());
-        } else if let Some(v) = a
-            .strip_prefix("--issue-repo=")
-            .or_else(|| a.strip_prefix("--branch-repo="))
+        } else if let Some((flag, v)) = a.split_once('=')
+            && long.contains(&flag)
         {
             out.push(v);
         } else if let Some(c) = a.strip_prefix('-').filter(|c| !c.starts_with('-'))
-            && let Some(('i', attached)) = scan_short_cluster(c, short)
+            && let Some((l, attached)) = scan_short_cluster(c, short)
+            && l == letter
         {
             out.extend(attached.or_else(next));
         }
@@ -1002,11 +1021,13 @@ const REPO_OPERAND_SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Every value that can name the repository's host: `-R`/`--repo` values (the
-/// plain scan plus `parse_command`, which knows clustered `-cR`), and the
-/// operands of a `gh repo` subcommand that takes a repository operand.
+/// plain scan plus `parse_command`, which knows clustered `-cR`), the flags in
+/// [`flag_repo_selectors`], and the operands of a `gh repo` subcommand that
+/// takes a repository operand.
 fn repo_selector_values<'a>(args: &[&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
     let mut out: Vec<std::borrow::Cow<str>> =
         repo_flag_values(args).into_iter().map(Into::into).collect();
+    out.extend(flag_repo_selectors(args).into_iter().map(Into::into));
     // Host checks must see the original spelling, including clustered flags.
     if let Some(cmd) = parse_command_raw(args) {
         out.extend(cmd.repo_flag.map(Into::into));
@@ -2296,6 +2317,9 @@ fn subcommand_short_value_flags(command: &str, subcommand: Option<&str>) -> &'st
         ("repo", Some("view")) => &['b', 'q', 't'],
         ("repo", Some("list")) => &['q', 'l', 'L', 't'],
         ("repo", Some("clone")) => &['R', 'u'],
+        ("repo", Some("edit")) => &['R', 'd', 'h'],
+        ("repo", Some("sync")) => &['R', 'b', 's'],
+        ("repo", Some("fork" | "archive" | "unarchive" | "delete" | "set-default")) => &['R'],
         _ => &['R', 'B', 'H', 'F', 'T', 'L', 'S', 't', 'b', 'l', 'm', 'q'],
     }
 }
@@ -18348,6 +18372,131 @@ mod tests {
             scan_short_cluster("X=GET", &['X']),
             Some(('X', Some("GET")))
         );
+    }
+
+    /// #1133: `--template` is a boolean in `gh repo edit`, so the word after it
+    /// is the repository.
+    #[test]
+    fn repo_edit_operand_after_boolean_flag_is_seen() {
+        const REPO: &str = "owner/other";
+        for flags in [
+            &["--template"][..],
+            &["--template=false"],
+            &["--enable-wiki", "--template"],
+            &["--unknown"],
+            &["--description", "text"],
+            &["--description=text", "--template"],
+            &["-d", "text"],
+            &["-dtext"],
+            &["-h", "https://nav.no", "--template"],
+            &["--homepage", "https://nav.no"],
+            &["--add-topic", "a", "--remove-topic", "b"],
+            &["--default-branch", "main", "--visibility", "private"],
+            &["--squash-merge-commit-message", "pr-title"],
+            &["--template", "--"],
+        ] {
+            let args = [&["repo", "edit"], flags, &[REPO]].concat();
+            assert_eq!(positional_operands(&args), [REPO], "{args:?}");
+        }
+        assert_eq!(
+            positional_operands(&["repo", "edit", "--template", "a/b", "c/d"]),
+            ["a/b", "c/d"]
+        );
+        let hosts = vec![DEFAULT_GH_HOST.to_string()];
+        let off = GatePolicy {
+            scope_check: false,
+            ..GatePolicy::default()
+        };
+        let scope = || Ok(vec!["o/r".to_string()]);
+        for repo in ["g\u{130}thub.com/o/r", "https://g\u{130}thub.com/o/r"] {
+            let args = ["repo", "edit", "--template", repo];
+            assert!(
+                !github_token_allowed_for(&args, None, None, &hosts),
+                "{repo}"
+            );
+            let refusal = gate_with_scope_resolver(&args, &off, scope, None).unwrap_err();
+            assert!(refusal.headline.contains("non-ASCII"), "{refusal:?}");
+        }
+        for repo in ["o/r", "github.com/o/r", "https://github.com/o/r"] {
+            let args = ["repo", "edit", "--template", repo];
+            assert!(
+                github_token_allowed_for(&args, None, None, &hosts),
+                "{repo}"
+            );
+        }
+    }
+
+    /// Flags gh does not have for a `gh repo` subcommand consume nothing.
+    #[test]
+    fn repo_subcommands_without_value_flags_consume_nothing() {
+        for sub in ["archive", "unarchive", "delete", "set-default"] {
+            for flag in ["--template", "--yes", "-t", "-u"] {
+                assert_eq!(
+                    positional_operands(&["repo", sub, flag, "o/r"]),
+                    ["o/r"],
+                    "{sub} {flag}"
+                );
+            }
+        }
+        assert_eq!(positional_operands(&["repo", "fork", "-t", "o/r"]), ["o/r"]);
+    }
+
+    /// #1133: a flag that names a repository is read the same in every form.
+    #[test]
+    fn repo_naming_flags_agree_across_forms() {
+        let hosts = vec![DEFAULT_GH_HOST.to_string()];
+        let forms = |long: &str, short: Option<&str>, v: &str| {
+            let mut f = vec![
+                vec![long.to_string(), v.to_string()],
+                vec![format!("{long}={v}")],
+            ];
+            if let Some(s) = short {
+                f.push(vec![s.to_string(), v.to_string()]);
+                f.push(vec![format!("{s}{v}")]);
+                f.push(vec![format!("{s}={v}")]);
+            }
+            f
+        };
+        for (base, long, short) in [
+            (&["repo", "sync", "o/r"][..], "--source", Some("-s")),
+            (&["issue", "develop", "1"], "--branch-repo", None),
+            (&["issue", "develop", "1"], "--issue-repo", Some("-i")),
+        ] {
+            for (value, allowed) in [
+                ("o/r", true),
+                ("https://github.com/o/r", true),
+                ("g\u{130}thub.com/o/r", false),
+                ("https://g\u{130}thub.com/o/r", false),
+            ] {
+                for form in forms(long, short, value) {
+                    let args: Vec<&str> = base
+                        .iter()
+                        .copied()
+                        .chain(form.iter().map(String::as_str))
+                        .collect();
+                    assert_eq!(
+                        github_token_allowed_for(&args, None, None, &hosts),
+                        allowed,
+                        "{args:?}"
+                    );
+                    assert_eq!(positional_operands(&args), [base[2]], "{args:?}");
+                }
+            }
+        }
+        // `--branch` names no repository, so its value is no operand.
+        for b in [&["--branch", "main"][..], &["-b", "main"], &["-bmain"]] {
+            let args = [&["repo", "sync"], b, &["o/r"]].concat();
+            assert_eq!(positional_operands(&args), ["o/r"], "{args:?}");
+        }
+        // The blocked command keeps its own reason, not the `-R` one.
+        let refusal = gate_with_scope_resolver(
+            &["repo", "sync", "--source", "o/r"],
+            &GatePolicy::default(),
+            || Ok(vec!["o/r".to_string()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(refusal.headline.contains("is not allowed"), "{refusal:?}");
     }
 
     #[test]
