@@ -109,6 +109,10 @@ EXAMPLES:
 "
 )]
 struct Cli {
+    /// Stop this headless launch when the caller closes its pipe writer.
+    #[arg(long, require_equals = true, value_name = "FD", hide = true)]
+    supervisor_fd: Option<i32>,
+
     /// Which AI coding agent to sandbox. This flag wins over the sandbox.agent
     /// config key, which wins over auto-detection from PATH.
     /// Supported: copilot, opencode, antigravity, pi, claude, goose, dsh, shell
@@ -528,12 +532,14 @@ version is: `open -a Terminal script.sh`
 This cannot be narrowed. SBPL's `lsopen` operation takes no filter, and the
 grant does not depend on the `open` binary: a program that calls
 LSOpenCFURLRef() reaches it directly. Turn it on only while a sign-in prompt is
-actually on screen, then turn it back off."
+actually on screen, then turn it back off.
+
+No effect on Linux."
     )]
     allow_browser: bool,
 
     /// Enable a per-session scratch directory for TMPDIR redirect (default).
-    /// Creates ~/.cache/cplt/tmp/{session}/ with write+exec permissions
+    /// Creates ~/.cplt-scratch/{session}/ with write+exec permissions
     /// and redirects TMPDIR/GOTMPDIR there. This lets tools like `go test`,
     /// `mise` inline tasks, and `node-gyp` work. cplt removes it on exit.
     #[arg(long)]
@@ -1801,6 +1807,14 @@ use cplt::ui;
 const CONFIRM_PROMPT: &str =
     "Proceed? (skip once with --yes, or always with `cplt config set sandbox.yes true`) [y/N] ";
 
+/// The launch asks `Proceed?` whatever was confirmed before (pending
+/// `.cplt.toml` keys, `--no-yes`) unless `--yes` skips the question. The
+/// summary shows the full table in exactly that case, so the user never
+/// confirms a profile they were not shown (#1316).
+fn prompt_forced(yes: bool, pending_or_no_yes: bool) -> bool {
+    !yes && pending_or_no_yes
+}
+
 /// Whether a controlling terminal is there to prompt on.
 fn has_tty() -> bool {
     std::fs::OpenOptions::new()
@@ -2017,11 +2031,17 @@ fn merge_tool_path_env_overrides(
         // so this is the single choke point where the effective grant is vetted.
         // Applies to read grants too (read access to `/` or `$HOME` over-grants).
         if !cplt::sandbox::tool_override_path_is_safe(&path, home) {
-            ui::warn(&format!(
-                "Ignoring {} = {}: resolves to an unsafe root or HOME and would defeat the sandbox",
-                ovr.name,
-                path.to_string_lossy().escape_debug()
-            ));
+            let key = format!("{}\0unsafe", path.display());
+            warn_once(
+                &format!("tooldir-{}", ovr.name),
+                &key,
+                &tool_dir_short(home, ovr.name, &path, None),
+                &format!(
+                    "Ignoring {} = {}: resolves to an unsafe root or HOME and would defeat the sandbox",
+                    ovr.name,
+                    path.to_string_lossy().escape_debug()
+                ),
+            );
             continue;
         }
         // The same tree as the default, reached through a link
@@ -2062,32 +2082,44 @@ fn merge_tool_path_env_overrides(
                     .chain(repo_dirs.iter().map(PathBuf::as_path))
                     .collect();
                 let fix = tool_dir_grant_fix(home, &path, kind, ovr.name, &hint_roots);
-                ui::warn(&format!(
-                    "Ignoring {} = {}: an env-set tool dir is granted only when it is a directory \
+                let key = format!("{}\0outside-{kind}", path.display());
+                warn_once(
+                    &format!("tooldir-{}", ovr.name),
+                    &key,
+                    &tool_dir_short(home, ovr.name, &path, Some(&format!("allow.{kind}"))),
+                    &format!(
+                        "Ignoring {} = {}: an env-set tool dir is granted only when it is a directory \
                  under ~/.cache, ~/Library/Caches (not a personal-app cache), another cplt \
                  tool cache, {}the project or /tmp, so no grant is added. {fix}",
-                    ovr.name,
-                    path.to_string_lossy().escape_debug(),
-                    if ovr.write {
-                        ""
-                    } else {
-                        "a known SDK root (~/.jdks, ~/.dotnet, /usr/lib/jvm, mise, ...), "
-                    },
-                ));
+                        ovr.name,
+                        path.to_string_lossy().escape_debug(),
+                        if ovr.write {
+                            ""
+                        } else {
+                            "a known SDK root (~/.jdks, ~/.dotnet, /usr/lib/jvm, mise, ...), "
+                        },
+                    ),
+                );
             }
             continue;
         }
         // Second layer: never open a protected path.
         if let Some(prot) = protected {
-            ui::warn(&format!(
-                "Ignoring {} = {}: it reaches {}, which the sandbox protects, so no grant is \
+            let key = format!("{}\0protected", path.display());
+            warn_once(
+                &format!("tooldir-{}", ovr.name),
+                &key,
+                &tool_dir_short(home, ovr.name, &path, None),
+                &format!(
+                    "Ignoring {} = {}: it reaches {}, which the sandbox protects, so no grant is \
              added and writes there stay denied. Point {} at a directory outside it: {}",
-                ovr.name,
-                path.to_string_lossy().escape_debug(),
-                prot.to_string_lossy().escape_debug(),
-                ovr.name,
-                cplt::sandbox::env_dir_move_fix(ovr.name)
-            ));
+                    ovr.name,
+                    path.to_string_lossy().escape_debug(),
+                    prot.to_string_lossy().escape_debug(),
+                    ovr.name,
+                    cplt::sandbox::env_dir_move_fix(ovr.name)
+                ),
+            );
             continue;
         }
         // Third layer: with `sandbox.readonly_host_tool_paths` on, an env var
@@ -2096,14 +2128,20 @@ fn merge_tool_path_env_overrides(
             && resolved.readonly_host_tool_paths
             && let Some(ro) = cplt::sandbox::env_tool_path_readonly_host(home, &path)
         {
-            ui::warn(&format!(
-                "Ignoring {var} = {}: it overlaps {ro}, which sandbox.readonly_host_tool_paths \
+            let key = format!("{}\0readonly", path.display());
+            warn_once(
+                &format!("tooldir-{}", ovr.name),
+                &key,
+                &tool_dir_short(home, ovr.name, &path, None),
+                &format!(
+                    "Ignoring {var} = {}: it overlaps {ro}, which sandbox.readonly_host_tool_paths \
              keeps read-only, so no grant is added. Point {var} at a directory that is not \
              {ro}, inside it or above it (for example a sibling of it), or turn the key off.",
-                path.to_string_lossy().escape_debug(),
-                var = ovr.name,
-                ro = ro.to_string_lossy().escape_debug(),
-            ));
+                    path.to_string_lossy().escape_debug(),
+                    var = ovr.name,
+                    ro = ro.to_string_lossy().escape_debug(),
+                ),
+            );
             continue;
         }
         // One root per default tree: a second segment of a list var
@@ -2232,6 +2270,9 @@ struct ResolvedContext {
     worktree_root: Option<PathBuf>,
     active_agent: agent::Agent,
     unapproved_proposals: Vec<String>,
+    /// Approved keys whose paths now resolve elsewhere (#1314), already named
+    /// on their own line, so the quiet launch notice does not count them again.
+    lapsed_keys: Vec<String>,
     /// The launch approved this repository's `.cplt.toml`: a current
     /// `cplt trust` approval bound to it, or `--accept-repo-config` (#732).
     repo_trusted: bool,
@@ -2507,6 +2548,101 @@ fn deny_unknown(config: &repo_config::RepoConfig) -> String {
         .cloned()
         .collect::<Vec<_>>()
         .join(", deny.")
+}
+
+/// A once-per-change launch notice (#1314), held until the state dir has
+/// been validated: a record read before that could sit in a tree the agent
+/// writes, and silence the first showing.
+struct OnceNotice {
+    topic: String,
+    key: String,
+    short: String,
+    full: String,
+}
+
+static PENDING_NOTICES: std::sync::Mutex<Vec<OnceNotice>> = std::sync::Mutex::new(Vec::new());
+
+/// Queue a notice: printed by [`flush_notices`] when what `topic` holds for
+/// the launch repository changed since it was last shown. All keys queued for one topic
+/// form its record together, so the entries of a list value (`GOPATH=/a:/b`)
+/// neither overwrite each other nor re-show while unchanged.
+fn warn_once(topic: &str, key: &str, short: &str, full: &str) {
+    if let Ok(mut q) = PENDING_NOTICES.lock() {
+        q.push(OnceNotice {
+            topic: topic.to_string(),
+            key: key.to_string(),
+            short: short.to_string(),
+            full: full.to_string(),
+        });
+    }
+}
+
+/// Print the queued notices. `validated`: the state dir passed
+/// `pin_state_out_of_grants` and `prepare`, so records may be read and
+/// written; otherwise every notice prints and no state is touched.
+/// `--verbose` prints the full text of every notice on every launch.
+/// nav-pilot passes these lines through unchanged, so a notice that repeats
+/// on every launch drowns the ones that need action. A broken record only
+/// re-shows.
+///
+/// Keyed by repository identity (`trust::repo_fingerprint`), so every
+/// checkout and worktree of one repository shares the record, and another
+/// repository's first showing is its own.
+fn flush_notices(home: &Path, project_dir: &Path, validated: bool) {
+    let scope = format!("repo:{}", trust::repo_fingerprint(project_dir));
+    let queued = PENDING_NOTICES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    let mut groups: Vec<(&str, Vec<&OnceNotice>)> = Vec::new();
+    for n in &queued {
+        match groups.iter_mut().find(|(t, _)| *t == n.topic) {
+            Some(g) => g.1.push(n),
+            None => groups.push((&n.topic, vec![n])),
+        }
+    }
+    for (topic, notices) in groups {
+        let mut keys: Vec<&str> = notices.iter().map(|n| n.key.as_str()).collect();
+        keys.sort_unstable();
+        keys.retain(|k| !k.is_empty());
+        let changed =
+            !validated || cplt::launch_state::changed_scoped(home, &scope, topic, &keys.join("\n"));
+        if changed || ui::verbose() {
+            // An empty notice only marks the topic as seen with nothing to say.
+            for n in notices.into_iter().filter(|n| !n.short.is_empty()) {
+                ui::warn(if ui::verbose() { &n.full } else { &n.short });
+            }
+        }
+    }
+}
+
+/// `path` with the home prefix written as `~`, for a one-line notice.
+fn tilde(home: &Path, path: &Path) -> String {
+    path.strip_prefix(home).map_or_else(
+        |_| path.to_string_lossy().escape_debug().to_string(),
+        |rest| format!("~/{}", rest.to_string_lossy().escape_debug()),
+    )
+}
+
+/// The short tool-dir line (#1314); `grant` names the key that would allow it.
+fn tool_dir_short(home: &Path, var: &str, path: &Path, grant: Option<&str>) -> String {
+    // A grant there would be refused, so the hint must not suggest one.
+    let grant = grant.filter(|_| sandbox::scratch_base_grant(home, path).is_none());
+    let allow = grant.map_or(String::new(), |g| format!(" To allow it: add it to {g}."));
+    format!(
+        "Ignoring {var} ({}): no access added.{allow} Details: cplt --verbose",
+        tilde(home, path)
+    )
+}
+
+/// The one line for an approved `.cplt.toml` key whose path now resolves
+/// somewhere else (#1314): the grant is not applied, and the exact command
+/// re-approves that key alone.
+fn lapsed_key_notice(key: &str) -> String {
+    format!(
+        "{key} in .cplt.toml now points somewhere other than what you approved, so it is not \
+         used. Approve again: cplt trust accept {key}"
+    )
 }
 
 /// The one line that says a repo's `[propose]` is waiting for approval. Also
@@ -3777,7 +3913,9 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         Ok(r) => r,
         Err(e) => bail!("{e}"),
     };
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     resolved.allow_write_state = cli_allow_write_state;
     // `.cplt.toml`'s deny.env extends this list later; dedup here too for
     // launches without one.
@@ -3791,6 +3929,10 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
 
     // ── Load and apply per-repo config (.cplt.toml) ──────────────
     let mut unapproved_proposals: Vec<String> = Vec::new();
+    // Approved keys whose paths now resolve elsewhere (#1314). They stay in
+    // `unapproved_proposals` (not applied); this only keeps them out of the
+    // generic "Untrusted .cplt.toml" notice, which they already have a line for.
+    let mut lapsed_keys: Vec<String> = Vec::new();
     // Kept for the warning below, which names what each unapproved key would
     // grant. `repos` in particular is opaque as a bare key name.
     let mut repo_propose = repo_config::ProposeSection::default();
@@ -3903,6 +4045,36 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                         "untrusted"
                     },
                 );
+                if let (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Current)) =
+                    (&entry, verdict)
+                {
+                    let granted = trust::approved_for_targets(t, &loaded.config.propose, targets);
+                    lapsed_keys = t
+                        .accepted
+                        .keys
+                        .iter()
+                        .filter(|k| !granted.contains(k))
+                        .cloned()
+                        .collect();
+                }
+                // Once per change (#1314), queued until the state dir is
+                // validated. Not behind `quiet`: the key is not applied, and
+                // the line says how to restore it. Only the repository the
+                // approval is bound to updates the record, with the
+                // checkout-relative pin so worktrees agree; an empty set is
+                // recorded too, so a lapse that returns shows again.
+                if entry.is_some() && matches!(verdict, trust::Verdict::Status(_)) {
+                    warn_once("lapsed", "", "", "");
+                    for key in &lapsed_keys {
+                        let short = lapsed_key_notice(key);
+                        warn_once(
+                            "lapsed",
+                            &format!("{key}\0{}", targets.shared_pin(key)),
+                            &short,
+                            &format!("{short}. Review first: cplt trust"),
+                        );
+                    }
+                }
                 let proposes_nothing =
                     repo_config::proposed_keys(&loaded.config.propose).is_empty();
                 let nothing_proposed = !loaded.propose_dropped && proposes_nothing;
@@ -4002,27 +4174,8 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                                 ));
                             }
                         }
-                        // Same text, but an approved path now resolves
-                        // somewhere else (a symlink was retargeted).
-                        (Some(t), trust::Verdict::Status(trust::ApprovalStatus::Current)) => {
-                            let granted =
-                                trust::approved_for_targets(t, &loaded.config.propose, targets);
-                            let moved: Vec<&str> = t
-                                .accepted
-                                .keys
-                                .iter()
-                                .map(String::as_str)
-                                .filter(|k| !granted.iter().any(|g| g == k))
-                                .collect();
-                            if !moved.is_empty() {
-                                ui::warn(&format!(
-                                    ".cplt.toml paths now resolve somewhere other than when they \
-                                     were approved: {}. Review with `cplt trust`, then re-approve \
-                                     with `cplt trust accept`",
-                                    moved.join(", ")
-                                ));
-                            }
-                        }
+                        // An approved path that now resolves somewhere else
+                        // got its own line above (`lapsed_keys`).
                         // No trust entry: the "Untrusted .cplt.toml" notice
                         // below lists what is pending, so nothing to add here.
                         _ => {}
@@ -4280,9 +4433,13 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
     }
 
     // Show unapproved permissions warning (non-fatal — deny-default keeps us safe)
-    if !unapproved_proposals.is_empty() && !resolved.quiet {
-        ui::warn(&untrusted_repo_config_notice(unapproved_proposals.len()));
-        for key in &unapproved_proposals {
+    let pending: Vec<&String> = unapproved_proposals
+        .iter()
+        .filter(|k| !lapsed_keys.contains(k))
+        .collect();
+    if !pending.is_empty() && !resolved.quiet {
+        ui::warn(&untrusted_repo_config_notice(pending.len()));
+        for key in pending {
             match repo_config::propose_key_detail(&repo_propose, key, Some(5)) {
                 Some(detail) => eprintln!(
                     "  {}○{} {key}: {detail}",
@@ -4423,9 +4580,15 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
             && active_agent.oauth_needs_browser()
             && !resolved.allow_browser
         {
+            // --allow-browser does nothing on Linux (#1348).
+            let how = if cfg!(target_os = "linux") {
+                "If you are prompted, copy the sign-in link into your browser; cplt \
+                 cannot open one on Linux."
+            } else {
+                "Add --allow-browser if you are prompted to sign in."
+            };
             ui::warn(&format!(
-                "{} signs in through a browser. Add --allow-browser if you are \
-                 prompted to sign in.",
+                "{} signs in through a browser. {how}",
                 active_agent.display_name()
             ));
         }
@@ -4494,6 +4657,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         worktree_root,
         active_agent,
         unapproved_proposals,
+        lapsed_keys,
         repo_trusted,
         configured_quiet,
     })
@@ -5116,14 +5280,14 @@ fn start_proxy_if_enabled(
     // a named repository, the scratch dir and the system temp dirs are writable
     // too, and a list file in any of them is one the agent can rewrite between
     // reloads (#499 review).
-    let scratch_base = std::env::var("HOME")
-        .ok()
-        .map(|h| scratch::ScratchDir::base(Path::new(&h)));
+    let scratch_bases = std::env::var("HOME")
+        .map(|h| scratch::ScratchDir::all_bases(Path::new(&h)).to_vec())
+        .unwrap_or_default();
     let writable = sandbox::session_writable_roots(
         project_dir,
         named_roots,
         &resolved.allow_write,
-        scratch_base.as_deref(),
+        &scratch_bases,
     );
     for (key, file) in [
         ("proxy.allowed_domains", allowed_domains_file.as_ref()),
@@ -5428,7 +5592,9 @@ fn resolve_config_only() -> anyhow::Result<config::Resolved> {
     let resolved = config
         .merge(config::CliFlags::default())
         .context("resolving configuration")?;
-    gh_proxy::set_gh_hosts(&resolved.gh_guard.hosts);
+    if let Some(hosts) = &resolved.gh_guard.hosts {
+        gh_proxy::set_gh_hosts(hosts);
+    }
     Ok(resolved)
 }
 
@@ -5748,23 +5914,16 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         worktree_root,
         active_agent,
         unapproved_proposals,
+        lapsed_keys,
         repo_trusted,
         configured_quiet: _,
     } = resolve_context(&cli, false)?;
+    cplt::supervisor::checkpoint()?;
 
     // #1157: only a real launch writes a summary, never an inspection.
     if !cli.print_profile && mcp_status.is_none() {
         let summary_path = cplt::session_summary::path_from_env();
         cplt::session_summary::begin(active_agent.binary_name());
-        cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
-        cplt::session_summary::set_settings(
-            config::BOOL_KEYS
-                .iter()
-                .zip(&resolved.bool_layers)
-                .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
-                .map(|(row, _)| format!("{}.{}", row.section, row.key))
-                .collect(),
-        );
         if summary_path.is_some() {
             let raw = std::env::var(cplt::session_summary::HOSTS_ENV).unwrap_or_default();
             let (_, bad) = cplt::session_summary::parse_suffixes(&raw);
@@ -5804,6 +5963,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     }
     // Probe the host for everything the sandbox profile depends on.
     let probe = HostProbe::probe(&mut resolved, &home_dir, &project_dir, &repo_paths);
+    cplt::supervisor::checkpoint()?;
     // After the probe, which adds env-relocated tool grants (GOCACHE, ...) to
     // `resolved`, and before the first state read below.
     pin_state_out_of_grants(
@@ -5851,7 +6011,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         &project_dir,
         &policy_roots,
         &resolved.allow_write,
-        Some(&scratch::ScratchDir::base(&home_dir)),
+        &scratch::ScratchDir::all_bases(&home_dir),
     );
     let mut mcp_found = match (mcp_status, resolved.mcp_broker) {
         (Some(_), _) => cplt::mcp_broker::load(
@@ -5922,6 +6082,14 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             mcp_probe: mcp_status.is_some(),
         },
     )?;
+    cplt::supervisor::checkpoint()?;
+    // Inspect-only runs skip the state-dir check: they print every notice
+    // and touch no state (#1314).
+    flush_notices(
+        &home_dir,
+        &project_dir,
+        !cli.print_profile && mcp_status.is_none(),
+    );
     // Only after `prepare` validated the state dir: no launch-state read or
     // write before that. Inspect-only runs skip that check, so no hint there.
     if !resolved.quiet && !cli.print_profile && mcp_status.is_none() {
@@ -6245,47 +6413,8 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
 
     warn_shim_target_without_exec(&policy, &agent_bin);
 
-    // #1157: the parent writes the summary after the session, so a path the
-    // sandbox can write would let the agent plant a link or a file there first.
-    if let Some(path) = cplt::session_summary::path_from_env()
-        && cplt::session_summary::launched()
-    {
-        // The profile's own write grants too: on macOS it grants trees the
-        // policy model does not carry (a relocated pnpm store).
-        let mut writable = policy.clone();
-        writable
-            .fs_rules
-            .extend(
-                prepared
-                    .emitted_write_roots()
-                    .into_iter()
-                    .map(|path| cplt::sandbox::FsRule {
-                        nofollow: false,
-                        path,
-                        access: cplt::sandbox::FsAccess {
-                            read: false,
-                            write: true,
-                            execute: false,
-                            ioctl: false,
-                            create_dirs: false,
-                        },
-                    }),
-            );
-        match cplt::session_summary::path_refusal(&path, |p| {
-            cplt::check::writable_tree_on_path(&writable, &home_dir, p)
-        }) {
-            Ok(checked) => cplt::session_summary::set_path(checked),
-            Err(why) => ui::warn_id(
-                "warn.session-summary-path-refused",
-                &format!(
-                    "not writing the session summary to {}: {why}. Point {} outside the \
-                     project and every write grant.",
-                    path.display(),
-                    cplt::session_summary::ENV
-                ),
-            ),
-        }
-    }
+    cplt::supervisor::checkpoint()?;
+    validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
 
     // Preflight: verify the sandbox mechanism works on this system
     if !resolved.no_validate {
@@ -6298,13 +6427,18 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             Err(e) => bail!("Sandbox validation failed: {e}"),
         }
     }
+    cplt::supervisor::checkpoint()?;
 
     // Print comprehensive summary and confirm before launching Copilot
     let confirm = if resolved.quiet {
-        if !unapproved_proposals.is_empty() {
+        let pending = unapproved_proposals
+            .iter()
+            .filter(|k| !lapsed_keys.contains(k))
+            .count();
+        if pending > 0 {
             ui::warn_id(
                 "hint.untrusted-repo-config",
-                &untrusted_repo_config_notice(unapproved_proposals.len()),
+                &untrusted_repo_config_notice(pending),
             );
         }
         None
@@ -6316,7 +6450,9 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             prepared.keychain_substitute(),
             &repo_rows,
             worktree_root.as_deref(),
-            cli.verbose || cli.print_profile || !unapproved_proposals.is_empty(),
+            cli.verbose
+                || cli.print_profile
+                || prompt_forced(resolved.yes, !unapproved_proposals.is_empty() || cli.no_yes),
             has_tty(),
         ))
     };
@@ -6418,6 +6554,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     let trusted_before = (active_agent == agent::Agent::Copilot
         && !resolved.allow_copilot_host_persistence)
         .then(|| agent::copilot_trusted_folders(&home_dir));
+    cplt::supervisor::checkpoint()?;
     let exit_code = run_audited_session(
         &AuditedSession {
             cli: &cli,
@@ -6464,26 +6601,191 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         },
     );
 
-    cplt::session_summary::finish(exit_code);
+    if cplt::supervisor::active() {
+        cplt::session_summary::supervised_launch_result(exit_code);
+    } else {
+        cplt::session_summary::finish(exit_code);
+    }
     Ok(ExitCode::from(exit_code))
 }
 
+fn validate_session_summary(
+    resolved: &config::Resolved,
+    policy: &sandbox::LandlockPolicy,
+    prepared: &sandbox::PreparedSandbox,
+    home_dir: &Path,
+) -> std::io::Result<()> {
+    // Assembly has now loaded the managed layer against the launch's write grants.
+    cplt::session_summary::set_managed_layer_used(resolved.managed.is_some());
+    cplt::session_summary::set_settings(
+        config::BOOL_KEYS
+            .iter()
+            .zip(&resolved.bool_layers)
+            .filter(|(_, layer)| **layer != config::ConfigLayer::Baseline)
+            .map(|(row, _)| format!("{}.{}", row.section, row.key))
+            .collect(),
+    );
+    if let Some(path) = cplt::session_summary::path_from_env()
+        && cplt::session_summary::launched()
+    {
+        // Include emitted write grants the policy model omits on macOS.
+        let mut writable = policy.clone();
+        writable
+            .fs_rules
+            .extend(
+                prepared
+                    .emitted_write_roots()
+                    .into_iter()
+                    .map(|path| sandbox::FsRule {
+                        nofollow: false,
+                        path,
+                        access: sandbox::FsAccess {
+                            read: false,
+                            write: true,
+                            execute: false,
+                            ioctl: false,
+                            create_dirs: false,
+                        },
+                    }),
+            );
+        match cplt::session_summary::path_refusal(&path, |p| {
+            cplt::check::writable_tree_on_path(&writable, home_dir, p)
+        }) {
+            Ok(checked) => {
+                // A stop observed during validation must leave no target to write.
+                cplt::supervisor::checkpoint()?;
+                cplt::session_summary::set_path(checked);
+            }
+            Err(why) => ui::warn_id(
+                "warn.session-summary-path-refused",
+                &format!(
+                    "not writing the session summary to {}: {why}. Point {} outside the \
+                     project and every write grant.",
+                    path.display(),
+                    cplt::session_summary::ENV
+                ),
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn has_supervisor_flag(args: &[std::ffi::OsString]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        let arg = a.as_encoded_bytes();
+        arg == b"--supervisor-fd" || arg.starts_with(b"--supervisor-fd=")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn supervisor_flag_scan_stops_at_dash_dash() {
+    for flag in ["--supervisor-fd", "--supervisor-fd=3"] {
+        assert!(has_supervisor_flag(&[flag.into(), "--".into()]));
+        assert!(!has_supervisor_flag(&["--".into(), flag.into()]));
+    }
+}
+
+/// Parse with the same grammar as the launch, before clean_env can reuse a
+/// descriptor number the caller supplied. Leave flagless startup on its old path.
+fn claim_supervisor(args: &[std::ffi::OsString]) -> Option<(Cli, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let marker = args.get(1).is_some_and(|a| a == cplt::clean_env::MARKER);
+    let rest = args.get(if marker { 3 } else { 1 }..).unwrap_or_default();
+    if !has_supervisor_flag(rest) {
+        return None;
+    }
+    let refuse = |why: &str| -> ! {
+        eprintln!("cplt: {why}");
+        std::process::exit(2);
+    };
+    let cli = match Cli::try_parse_from(args.iter().take(1).chain(rest)) {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() => e.exit(),
+        Err(_) => refuse("--supervisor-fd is only supported on launches"),
+    };
+    let fd = cli.supervisor_fd?;
+    if !matches!(cli.command, None | Some(Command::Exec { .. }))
+        || cli.print_profile
+        || cli.doctor
+        || cli.init_config
+        || cli.shell_setup
+        || cli.shell_install
+        || cli.shell_uninstall
+        || cli.shims
+    {
+        refuse("--supervisor-fd is only supported on launches");
+    }
+    if let Some(Command::Exec {
+        shell_cmd: None,
+        cmd,
+    }) = &cli.command
+        && cmd.is_empty()
+    {
+        refuse("cplt exec: no command given");
+    }
+    let env_fd = marker
+        .then(|| args.get(2)?.to_str()?.parse().ok())
+        .flatten();
+    cplt::supervisor::validate_reader(fd, env_fd).unwrap_or_else(|e| refuse(&e.to_string()));
+    // The caller transferred ownership; the validated fd is distinct from
+    // stdio and the environment pipe. No other Rust owner exists.
+    let reader = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    cplt::supervisor::check_startup().unwrap_or_else(|e| refuse(&e.to_string()));
+    Some((cli, reader))
+}
+
+fn run_supervised(cli: Cli, reader: std::os::fd::OwnedFd) -> anyhow::Result<ExitCode> {
+    use cplt::supervisor::{Watcher, checkpoint};
+    let agent = if matches!(cli.command, Some(Command::Exec { .. })) {
+        "shell"
+    } else {
+        "unknown" // Replaced by the resolved agent before summary validation.
+    };
+    Watcher::install()?;
+    cplt::session_summary::begin(agent);
+    let _watcher = Watcher::start(reader)?;
+    checkpoint()?;
+    run(cli)
+}
+
 fn main() -> ExitCode {
+    use std::os::fd::AsRawFd;
+    let args: Vec<_> = std::env::args_os().collect();
+    let supervisor = claim_supervisor(&args);
     // Before anything can start a thread: setns(CLONE_NEWUSER) needs one.
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(cplt::worktree_ns::HELPER_ARG.as_ref()) {
+    if args
+        .get(1)
+        .is_some_and(|a| a == cplt::worktree_ns::HELPER_ARG)
+    {
         return cplt::worktree_ns::helper_main();
     }
     // SAFETY: no thread exists yet.
-    let args = unsafe { cplt::clean_env::launch() };
+    let args =
+        unsafe { cplt::clean_env::launch(args, supervisor.as_ref().map(|(_, fd)| fd.as_raw_fd())) };
     cplt::session_summary::mark_process_start();
-    let cli = Cli::parse_from(args);
-    let result = run(cli);
-    if result.is_err() {
+    let (supervised, quiet, mut result) = match supervisor {
+        Some((cli, reader)) => {
+            let quiet = matches!(cli.command, Some(Command::Exec { .. })) && !cli.no_quiet;
+            (true, quiet, run_supervised(cli, reader))
+        }
+        None => (false, false, run(Cli::parse_from(args))),
+    };
+    // A path that never reached a validated state dir (doctor, an early
+    // error) still prints its queued notices, without touching state.
+    flush_notices(Path::new(""), Path::new(""), false);
+    if supervised {
+        let (stop, reason) = cplt::supervisor::finish();
+        let code = cplt::session_summary::finish_supervised(stop, reason);
+        if result.is_ok() || stop.is_some() {
+            result = Ok(ExitCode::from(code));
+        }
+    } else if result.is_err() {
         cplt::session_summary::setup_failed();
     }
     cplt::session_summary::write_if_requested();
-    if let Some(line) = cplt::session_summary::exit_line() {
+    if !quiet && let Some(line) = cplt::session_summary::exit_line() {
         ui::info(&line);
     }
     match result {
@@ -6606,7 +6908,7 @@ enum GateEffect {
     /// operation cannot retarget away from the repo the guard approved.
     ExecScoped(String),
     /// Run the real binary with `GH_HOST` pinned to this host and no `GH_REPO`
-    /// pin: an approved cross-repo `gh api` read.
+    /// pin: an approved cross-repo read.
     ExecHost(String),
     /// Like `ExecScoped`, but run `args` instead of the invocation: a merge the
     /// protection check rewrote to the pull request number and head it checked.
@@ -6694,10 +6996,10 @@ fn decide_gh_gate(
         }
         // Fail closed: a plain exec of `gh <flag> <name>` could run a same-named alias.
         Ok(_) if matches!(extension, Some(Err(_))) => {
-            let Some(Err(flag)) = extension else {
+            let Some(Err(refusal)) = extension else {
                 unreachable!()
             };
-            refusal_effect(policy.mode, gh_proxy::extension_flag_refusal(&flag))
+            refusal_effect(policy.mode, refusal)
         }
         Ok((approval, None)) if matches!(extension, Some(Ok(_))) => {
             let Some(Ok((args, repo))) = extension else {
@@ -6844,9 +7146,7 @@ fn perform_gate_effect(
     }
 }
 
-/// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
-/// only `gh` reads — the git guard always passes `None`. `host_pin` pins
-/// `GH_HOST` for unpinned cross-repo `gh api` reads.
+/// The real binary with the inherited targeting removed.
 ///
 /// `GH_HOST` and `GH_REPO` are scrubbed on EVERY approved exec, pin or no pin.
 /// They are inherited targeting: `GH_HOST` redirects a read at whatever GHES the
@@ -6856,25 +7156,36 @@ fn perform_gate_effect(
 /// so a decision path that produces no pin — an ambiguous multi-repo scope, an
 /// audit/warn notice — cannot leak them by omission.
 #[allow(clippy::disallowed_methods)] // runs INSIDE the sandbox as cplt gh-gate/git-gate; the wrapper resolves the real binary through PATH deliberately
+fn scrubbed_command(
+    real_binary: &Path,
+    // The git guard's pinned ssh for an approved push; `None` leaves the env alone.
+    ssh_command: Option<&str>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(real_binary);
+    command.env_remove("GH_HOST");
+    command.env_remove("GH_REPO");
+    if let Some(ssh) = ssh_command {
+        command.env("GIT_SSH_COMMAND", ssh);
+    }
+    command
+}
+
+/// Replace this process with the real binary. `repo_scope` pins `GH_REPO`, which
+/// only `gh` reads — the git guard always passes `None`. `host_pin` pins
+/// `GH_HOST` for cross-repo reads without a repository pin.
 fn exec_real(
     real_binary: &Path,
     name: &str,
     args: &[String],
     repo_scope: Option<&str>,
     host_pin: Option<&str>,
-    // The git guard's pinned ssh for an approved push; `None` leaves the env alone.
     ssh_command: Option<&str>,
 ) -> ExitCode {
     use std::os::unix::process::CommandExt;
 
-    let mut command = std::process::Command::new(real_binary);
-    command.env_remove("GH_HOST");
-    command.env_remove("GH_REPO");
+    let mut command = scrubbed_command(real_binary, ssh_command);
     if name == "gh" {
         gh_proxy::pin_gh_config(&mut command);
-    }
-    if let Some(ssh) = ssh_command {
-        command.env("GIT_SSH_COMMAND", ssh);
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut host_pinned = false;
@@ -6929,20 +7240,29 @@ fn exec_real(
     } else {
         command.args(args);
     }
+    if name == "git" && gh_proxy::is_git_worktree_remove(&arg_refs) {
+        use std::io::Write;
+
+        // A closed stderr must not stop Git from running.
+        let _ = writeln!(
+            std::io::stderr(),
+            "cplt: to remove a worktree from inside the sandbox, run: cplt worktree remove <name> [--force]"
+        );
+    }
     let err = command.exec();
     ui::error(&format!("Failed to exec {name}: {err}"));
     ExitCode::FAILURE
 }
 
-/// PID of the active `gh auth git-credential` child while `exec_credential_helper`
-/// is running; 0 when no child is alive.
+/// PID of the active child while `run_child` is running; 0 when no child is alive.
 static CREDENTIAL_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// First termination signal received by `exec_credential_helper` (0 if none).
+/// First termination signal received by `run_child` (0 if none).
 static CREDENTIAL_FORWARDED_SIGNAL: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(0);
 
-const CREDENTIAL_FORWARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+const CREDENTIAL_FORWARDED_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
 
 extern "C" fn forward_credential_signal(sig: libc::c_int) {
     use std::sync::atomic::Ordering;
@@ -6959,7 +7279,7 @@ extern "C" fn forward_credential_signal(sig: libc::c_int) {
 }
 
 struct CredentialSignalGuard {
-    prev_actions: [(libc::c_int, libc::sigaction); 3],
+    prev_actions: [(libc::c_int, libc::sigaction); CREDENTIAL_FORWARDED_SIGNALS.len()],
     installed: bool,
     blocked: bool,
     prev_mask: libc::sigset_t,
@@ -6991,11 +7311,8 @@ impl CredentialSignalGuard {
             // a termination signal arrives while writing the credential block.
             new_act.sa_flags = 0;
 
-            let mut prev_actions: [(libc::c_int, libc::sigaction); 3] = [
-                (CREDENTIAL_FORWARDED_SIGNALS[0], std::mem::zeroed()),
-                (CREDENTIAL_FORWARDED_SIGNALS[1], std::mem::zeroed()),
-                (CREDENTIAL_FORWARDED_SIGNALS[2], std::mem::zeroed()),
-            ];
+            let mut prev_actions = CREDENTIAL_FORWARDED_SIGNALS
+                .map(|sig| (sig, std::mem::zeroed::<libc::sigaction>()));
             for (sig, old_act) in &mut prev_actions {
                 libc::sigaction(*sig, std::ptr::null(), old_act);
                 if old_act.sa_sigaction != libc::SIG_IGN {
@@ -7055,12 +7372,10 @@ impl Drop for CredentialSignalGuard {
 }
 
 /// Run `gh auth git-credential get`: read the blank-line-terminated stdin
-/// block, attach `GH_TOKEN` only for `github.com` / `gist.github.com`, pipe the
-/// input to `gh`, forward termination signals (`SIGTERM`, `SIGHUP`, `SIGINT`),
-/// and reap the child before exiting.
+/// block, attach `GH_TOKEN` only for `github.com` / `gist.github.com`, and pipe
+/// the input to `gh`. Exits with the code a shell would report for `gh`.
 fn exec_credential_helper(mut command: std::process::Command, name: &str) -> ExitCode {
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
+    use std::os::unix::process::ExitStatusExt;
 
     let stdin_bytes = match gh_proxy::read_credential_stdin(std::io::stdin().lock()) {
         Ok(bytes) => bytes,
@@ -7075,6 +7390,30 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
         command.env("GH_TOKEN", token);
     }
     command.stdin(std::process::Stdio::piped());
+    let Some(status) = run_child(command, name, &stdin_bytes) else {
+        return ExitCode::FAILURE;
+    };
+    let forwarded_sig = CREDENTIAL_FORWARDED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+    let code = match (status.code(), status.signal()) {
+        (Some(0), _) if forwarded_sig != 0 => 128 + forwarded_sig,
+        (Some(code), _) => code,
+        (None, Some(sig)) => 128 + sig,
+        (None, None) => 1,
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+/// Run `command` as a child instead of exec'ing it, for a caller that has work
+/// left to do: write `stdin_bytes` when its stdin is piped, forward termination
+/// signals (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and reap it. `None` when
+/// it could not be run, which has then been reported.
+fn run_child(
+    mut command: std::process::Command,
+    name: &str,
+    stdin_bytes: &[u8],
+) -> Option<std::process::ExitStatus> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
 
     let mut sig_guard = CredentialSignalGuard::install_blocked();
     // Restore the caller's original signal mask in the child so the temporary
@@ -7100,7 +7439,7 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
         Err(err) => {
             drop(sig_guard);
             ui::error(&format!("Failed to exec {name}: {err}"));
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     let child_pid = child.id();
@@ -7155,38 +7494,33 @@ fn exec_credential_helper(mut command: std::process::Command, name: &str) -> Exi
     }
 
     let wait_res = child.wait();
-    let forwarded_sig = CREDENTIAL_FORWARDED_SIGNAL.load(Ordering::SeqCst);
     drop(sig_guard);
 
     if let Some(err) = write_failed {
         ui::error(&format!("Failed to write stdin to {name}: {err}"));
-        return ExitCode::FAILURE;
+        return None;
     }
 
-    match wait_res {
-        Ok(status) => {
-            if let Some(code) = status.code() {
-                if forwarded_sig != 0 && code == 0 {
-                    ExitCode::from(u8::try_from(128 + forwarded_sig).unwrap_or(1))
-                } else {
-                    ExitCode::from(u8::try_from(code).unwrap_or(1))
-                }
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    if let Some(sig) = status.signal() {
-                        return ExitCode::from(u8::try_from(128 + sig).unwrap_or(1));
-                    }
-                }
-                ExitCode::FAILURE
-            }
+    wait_res
+        .inspect_err(|err| ui::error(&format!("Failed to wait for {name}: {err}")))
+        .ok()
+}
+
+/// End the way an exec'd child would have: by its signal, when it died of one.
+/// After a plain exit 130 a shell goes on with its loop; after SIGINT it stops.
+fn exit_like(status: std::process::ExitStatus) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+
+    let code = status.signal().map_or(status.code(), |sig| {
+        // SAFETY: plain libc calls; no other thread relies on the disposition.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
         }
-        Err(err) => {
-            ui::error(&format!("Failed to wait for {name}: {err}"));
-            ExitCode::FAILURE
-        }
-    }
+        // Still here: the caller has the signal blocked.
+        Some(128 + sig)
+    });
+    ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
 }
 
 /// The token cplt cached at launch for the real `gh` (`$TMPDIR/.gh-exec-token`),
@@ -7365,9 +7699,9 @@ fn push_without_upstream(args: &[String]) -> Option<Vec<String>> {
 /// parent will record the upstream at session end (`cplt::upstream`).
 const UPSTREAM_DROPPED_NOTICE: &str = concat!(
     "cplt: pushing without -u, because .git/config is read-only in the sandbox. ",
-    "cplt records the upstream when the session ends, if the push qualifies; ",
-    "otherwise it prints the `git branch -u` line to run. Until then, name the ",
-    "branch on later pushes: `git push origin HEAD:<branch>`."
+    "If the push succeeds, cplt records the upstream when the session ends, or ",
+    "prints the `git branch -u` line to run. Until then, name the branch on ",
+    "later pushes: `git push origin HEAD:<branch>`."
 );
 
 /// The same note for a run where nothing is recorded (`--quiet`, which
@@ -7483,29 +7817,39 @@ fn run_git_gate(
         real_git,
         repo_facts,
     );
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let ssh = prevent_push
+        .then(|| gh_proxy::push_ssh_command(&arg_refs, repo_facts, real_git))
+        .flatten();
     // Only a stripped `-u` (macOS) in a repository in session scope is
     // recorded: the parent sets the upstream after the session if the push
     // qualifies (see cplt::upstream). The variable is set only when the parent
     // will do that.
-    if let GateEffect::ExecWithout { notice, .. } = &effect
+    if let GateEffect::ExecWithout {
+        notice,
+        args: push_args,
+    } = &effect
         && notice == UPSTREAM_DROPPED_NOTICE
         && let Some(scratch) = std::env::var_os(sandbox::SCRATCH_DIR_ENV)
         && let Ok(cwd) = std::env::current_dir()
     {
+        // Resolved before the push, so a switch while it runs cannot move it.
         let (cwd, argv) = cplt::upstream::resolve_head(real_git, &cwd, args);
-        if !cplt::upstream::record(Path::new(&scratch), &cwd, &argv) {
-            // Said now, because the notice below promises an apply that
-            // cannot happen without the entry.
+        eprintln!("{notice}");
+        let mut push = scrubbed_command(real_git, ssh.as_deref());
+        push.args(push_args);
+        let Some(status) = run_child(push, "git", &[]) else {
+            return ExitCode::FAILURE;
+        };
+        // A failed push leaves no remote branch to track (#1143).
+        if status.success() && !cplt::upstream::record(Path::new(&scratch), &cwd, &argv) {
             eprintln!(
                 "cplt: could not record the upstream for this push. Outside the sandbox, run: {}",
                 cplt::upstream::hint_for(&argv)
             );
         }
+        return exit_like(status);
     }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ssh = prevent_push
-        .then(|| gh_proxy::push_ssh_command(&arg_refs, repo_facts, real_git))
-        .flatten();
     perform_gate_effect(real_git, "git", args, effect, ssh.as_deref())
 }
 
@@ -7826,8 +8170,8 @@ fn managed_layer_writable(
     repos: &[PathBuf],
     allow_write: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let scratch = scratch::ScratchDir::base(home);
-    let mut roots = sandbox::session_writable_roots(project, repos, allow_write, Some(&scratch));
+    let scratch = scratch::ScratchDir::all_bases(home);
+    let mut roots = sandbox::session_writable_roots(project, repos, allow_write, &scratch);
     // Named roots' separate git dirs are granted write too; on error the
     // launch refuses the roots anyway.
     roots.extend(sandbox::named_root_git_dirs(repos).unwrap_or_default());
@@ -7901,9 +8245,9 @@ fn session_writable_everywhere(
     allow_write: &[PathBuf],
     agent_dirs: &[agent::AgentDir],
 ) -> Vec<PathBuf> {
-    let scratch = scratch::ScratchDir::base(&probe.home_dir);
+    let scratch = scratch::ScratchDir::all_bases(&probe.home_dir);
     let mut roots =
-        sandbox::session_writable_roots(&probe.project_dir, repos, allow_write, Some(&scratch));
+        sandbox::session_writable_roots(&probe.project_dir, repos, allow_write, &scratch);
     roots.extend(cplt::sandbox::home_and_temp_writable_roots(
         &probe.home_dir,
         &probe.existing_home_tool_dirs,
@@ -8030,6 +8374,14 @@ impl HostProbe {
                  core.hooksPath set by a repository it did not reach is not protected this session",
             );
         }
+        for dir in sandbox::unnameable_git_dirs(&hook_roots) {
+            ui::warn(&format!(
+                "the hooks and config in {} are not write-protected this session: the sandbox \
+                 profile cannot name that path. Rename the git directory to a path without \
+                 ( ) \" ; or \\.",
+                cplt::audit::escape_path(&dir.to_string_lossy())
+            ));
+        }
         Self {
             home_dir: home_dir.to_path_buf(),
             project_dir: project_dir.to_path_buf(),
@@ -8060,6 +8412,9 @@ impl HostProbe {
 /// The next step for a refused env tool dir: a copy-pasteable grant when the
 /// path passes the hint safety checks, otherwise "point it elsewhere".
 fn tool_dir_grant_fix(home: &Path, path: &Path, kind: &str, var: &str, roots: &[&Path]) -> String {
+    if let Some(base) = sandbox::scratch_base_grant(home, path) {
+        return format!("Point {var} at a directory outside {}.", base.display());
+    }
     // A read grant is offered only for a dir that looks like the SDK it names.
     let sdk_ok = kind != "read"
         || match var {
@@ -8124,11 +8479,17 @@ fn accept_tool_dir(
     }
     if let Some(prot) = cplt::sandbox::env_tool_path_protected(home_dir, &path) {
         if !quiet {
-            ui::warn(&format!(
-                "Ignoring {var} = {}: it resolves into protected path {}.",
-                path.to_string_lossy().escape_debug(),
-                prot.to_string_lossy().escape_debug()
-            ));
+            let key = format!("{}\0protected", path.display());
+            warn_once(
+                &format!("tooldir-{var}"),
+                &key,
+                &tool_dir_short(home_dir, var, &path, None),
+                &format!(
+                    "Ignoring {var} = {}: it resolves into protected path {}.",
+                    path.to_string_lossy().escape_debug(),
+                    prot.to_string_lossy().escape_debug()
+                ),
+            );
         }
         return None;
     }
@@ -8139,12 +8500,18 @@ fn accept_tool_dir(
             .iter()
             .any(|g| std::fs::canonicalize(g).is_ok_and(|g| path.starts_with(g)));
         if !quiet && !covered {
-            ui::warn(&format!(
-                "Ignoring {var} = {}: an env-set SDK dir is granted read only under a known SDK or tool \
+            let key = format!("{}\0outside-sdk", path.display());
+            warn_once(
+                &format!("tooldir-{var}"),
+                &key,
+                &tool_dir_short(home_dir, var, &path, Some("allow.read")),
+                &format!(
+                    "Ignoring {var} = {}: an env-set SDK dir is granted read only under a known SDK or tool \
              root (~/.sdkman, ~/.jdks, /usr/lib/jvm, /Library/Java, mise, asdf, ...). {}",
-                path.to_string_lossy().escape_debug(),
-                tool_dir_grant_fix(home_dir, &path, "read", var, roots)
-            ));
+                    path.to_string_lossy().escape_debug(),
+                    tool_dir_grant_fix(home_dir, &path, "read", var, roots)
+                ),
+            );
         }
         return None;
     }
@@ -8324,6 +8691,34 @@ fn create_playwright_socket_dir(
         .map_err(|error| anyhow::anyhow!("Cannot create Playwright socket dir: {error}"))
 }
 
+/// #1348: the clipboard and browser settings act on macOS only, and both
+/// defaults are off, so either one here was set by the user.
+#[cfg(any(target_os = "linux", test))]
+fn inert_login_settings_warning(deny_clipboard: bool, allow_browser: bool) -> Option<String> {
+    let set: Vec<&str> = [
+        (
+            !deny_clipboard,
+            "sandbox.deny_clipboard = false (--allow-clipboard)",
+        ),
+        (
+            allow_browser,
+            "sandbox.allow_browser = true (--allow-browser)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    if set.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "No effect on Linux: {}. By default the agent has no clipboard or browser there. To \
+         open a login link, select it in the terminal (hold Shift while dragging) and paste \
+         it into your browser. See docs/known-impacts.md.",
+        set.join(", ")
+    ))
+}
+
 /// Assemble the sandbox for this run: scratch dir, agent config dirs, session
 /// brief, optional Gradle hook, optional proxy, and the compiled profile.
 ///
@@ -8363,7 +8758,7 @@ fn assemble_sandbox(
     // Inspect-only runs create nothing (#1198): they plan with the path a
     // session dir would get, so the printed policy matches a launch's.
     // The deny-mask placeholder goes only into a real session dir: the
-    // would-be path sits in the agent-writable cache.
+    // would-be path may not exist.
     let create_mask_placeholder = !opts.inspect_only || opts.live_probes;
     let would_be_scratch = (resolved.scratch_dir && opts.inspect_only)
         .then(|| scratch::ScratchDir::would_be(home_dir));
@@ -8457,6 +8852,12 @@ fn assemble_sandbox(
             "proxy.netns has no effect on macOS: Seatbelt already pins the agent's \
              network to the proxy.",
         );
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(line) =
+        inert_login_settings_warning(resolved.deny_clipboard, resolved.allow_browser)
+    {
+        ui::warn(&line);
     }
     #[cfg(target_os = "macos")]
     if resolved.allow_rootless_docker && !resolved.allow_docker {
@@ -8593,6 +8994,7 @@ fn assemble_sandbox(
 
     // Start proxy (handle returned for RAII ownership). Before the profile is
     // built, so the actual ephemeral port can be embedded in it.
+    cplt::supervisor::checkpoint()?;
     let proxy_handle = start_proxy_if_enabled(
         resolved,
         cli,
@@ -8806,7 +9208,7 @@ fn assemble_sandbox(
     );
 
     if !opts.inspect_only {
-        sandbox::ensure_podman_state_dirs(&sandbox_config);
+        sandbox::ensure_runtime_state_dirs(&sandbox_config);
     } else if opts.live_probes {
         note_dirs_a_launch_creates(&sandbox_config, resolved.readonly_host_tool_paths);
     }
@@ -9183,7 +9585,7 @@ fn build_sandbox_config<'a>(
 /// grants: say so instead of reporting a policy no launch builds (#1227).
 fn note_dirs_a_launch_creates(config: &sandbox::SandboxConfig, readonly_host_tool_paths: bool) {
     let mut missing = sandbox::missing_split_tool_dirs(config.home_dir, readonly_host_tool_paths);
-    missing.extend(sandbox::missing_podman_state_dirs(config));
+    missing.extend(sandbox::missing_runtime_state_dirs(config));
     if let Some(msg) = dirs_a_launch_creates_message(&missing) {
         ui::info(&msg);
     }
@@ -9436,12 +9838,14 @@ fn run_exec_command(
         repo_roots,
         worktree_root,
         unapproved_proposals,
+        lapsed_keys: _,
         repo_trusted: _,
         configured_quiet: _,
         // active_agent from resolve_context is ignored — exec always uses Shell
         active_agent: _,
         launch_dir: _,
     } = resolve_context(cli, false)?;
+    cplt::supervisor::checkpoint()?;
 
     let repo_paths: Vec<PathBuf> = repo_roots.iter().map(|r| r.dir.clone()).collect();
     let repo_git_dirs = sandbox::named_root_git_dirs(&repo_paths).map_err(anyhow::Error::msg)?;
@@ -9618,12 +10022,18 @@ fn run_exec_command(
     if cfg!(target_os = "linux") {
         warn_shim_target_without_exec(&policy, &exec_bin);
     }
+    // After `prepare` validated the state dir (#1314); see the agent path.
+    flush_notices(&home_dir, &project_dir, !cli.print_profile);
 
     if cli.print_profile {
         println!("{}", sandbox::describe(&prepared));
         return Ok(ExitCode::SUCCESS);
     }
 
+    cplt::supervisor::checkpoint()?;
+    if cplt::supervisor::active() {
+        validate_session_summary(&resolved, &policy, &prepared, &home_dir)?;
+    }
     // Preflight: verify the sandbox mechanism works on this system.
     // Respects --no-validate (same as the main agent flow).
     arm_worktree_broker(&mut worktree_broker, &mut prepared)?;
@@ -9633,6 +10043,7 @@ fn run_exec_command(
             Err(e) => bail!("Sandbox validation failed: {e}"),
         }
     }
+    cplt::supervisor::checkpoint()?;
 
     if !resolved.quiet {
         note_forced_proxy(&home_dir, &project_dir, resolved.proxy_forced);
@@ -9646,7 +10057,9 @@ fn run_exec_command(
             prepared.keychain_substitute(),
             &repo_rows,
             worktree_root.as_deref(),
-            cli.verbose || cli.print_profile || !unapproved_proposals.is_empty(),
+            cli.verbose
+                || cli.print_profile
+                || prompt_forced(resolved.yes, !unapproved_proposals.is_empty() || cli.no_yes),
             has_tty(),
         )
     });
@@ -9662,6 +10075,7 @@ fn run_exec_command(
     // Same audited session as the agent launch (#1199). In exec mode quiet
     // defaults on (scripting UX), so the audit is off unless the user passes
     // --no-quiet.
+    cplt::supervisor::checkpoint()?;
     let exit_code = run_audited_session(
         &AuditedSession {
             cli,
@@ -9682,6 +10096,9 @@ fn run_exec_command(
         |_, _| {},
     );
 
+    if cplt::supervisor::active() {
+        cplt::session_summary::supervised_launch_result(exit_code);
+    }
     Ok(ExitCode::from(exit_code))
 }
 
@@ -9749,13 +10166,13 @@ fn sh_quote_terminal(s: &str) -> String {
 }
 
 /// Run a hermetic shell probe inside the resolved sandbox and return its exit
-/// code. `PROBE_SPAWN_FAILED` means the shell could not be resolved/spawned.
+/// code, or the supervisor's exit code if a stop cancels the check.
 fn probe_shell(
     prepared: &sandbox::PreparedSandbox,
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     script: &str,
-) -> u8 {
+) -> Result<u8, u8> {
     // `/bin/sh`, never `$SHELL`: the probes are POSIX shell, and a user whose
     // login shell is fish gets a syntax error instead of a verdict — `f=...`
     // is not an assignment there, so the write probe exits non-zero and check
@@ -9765,10 +10182,10 @@ fn probe_shell(
     // this the spawn failure decodes as BLOCKED and `check` reports the sandbox
     // as not enforcing for a reason that has nothing to do with the sandbox.
     if !shell.exists() {
-        return PROBE_SPAWN_FAILED;
+        return Ok(PROBE_SPAWN_FAILED);
     }
     let args = vec!["-c".to_string(), script.to_string()];
-    sandbox::exec_sandboxed(
+    let code = sandbox::exec_sandboxed(
         prepared,
         &shell,
         &args,
@@ -9782,7 +10199,8 @@ fn probe_shell(
         &resolved.git_guard,
         resolved.quiet,
         &|| {},
-    )
+    );
+    sandbox::stop_exit_code().map_or(Ok(code), Err)
 }
 
 /// Interpret a read/write probe exit code as a [`check::Decision`].
@@ -9802,18 +10220,18 @@ fn probe_read(
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     path: &Path,
-) -> check::Decision {
+) -> Result<check::Decision, u8> {
     // A missing path fails the open with ENOENT, which the exit code cannot
     // tell apart from a sandbox denial (#621).
     // Only a definite "missing": an unreadable ancestor is for the probe to judge.
     if matches!(path.try_exists(), Ok(false)) {
-        return check::Decision::Inconclusive;
+        return Ok(check::Decision::Inconclusive);
     }
     let script = format!(
         "exec >/dev/null 2>&1; : < {}",
         sh_quote(&path.to_string_lossy())
     );
-    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+    probe_shell(prepared, resolved, disabled, &script).map(decode_fs_probe)
 }
 
 /// Probe write access to `path` inside the sandbox without mutating user state.
@@ -9827,7 +10245,7 @@ fn probe_write(
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
     path: &Path,
-) -> check::Decision {
+) -> Result<check::Decision, u8> {
     let q = sh_quote(&path.to_string_lossy());
     let script = if path.is_dir() {
         format!("exec >/dev/null 2>&1; f={q}/.cplt-check-write.$$; : > \"$f\" && rm -f \"$f\"")
@@ -9835,9 +10253,9 @@ fn probe_write(
         // Append-open an existing file: opens for write, writes nothing.
         format!("exec >/dev/null 2>&1; : >> {q}")
     } else {
-        return check::Decision::Inconclusive;
+        return Ok(check::Decision::Inconclusive);
     };
-    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+    probe_shell(prepared, resolved, disabled, &script).map(decode_fs_probe)
 }
 
 /// Probe whether a binary staged in a writable-but-non-executable location can
@@ -9850,7 +10268,7 @@ fn probe_tmp_exec(
     prepared: &sandbox::PreparedSandbox,
     resolved: &config::Resolved,
     disabled: &[sandbox::HardeningCategory],
-) -> (check::Decision, Option<String>) {
+) -> Result<(check::Decision, Option<String>), u8> {
     let script = "\
 exec >/dev/null 2>&1
 d=\"$HOME/.cache\"
@@ -9862,7 +10280,7 @@ chmod +x \"$f\" || { rm -f \"$f\"; exit 91; }
 r=$?
 rm -f \"$f\"
 exit $r";
-    match probe_shell(prepared, resolved, disabled, script) {
+    Ok(match probe_shell(prepared, resolved, disabled, script)? {
         0 => (check::Decision::Allowed, None),
         90 | 91 => (
             check::Decision::Inconclusive,
@@ -9873,7 +10291,7 @@ exit $r";
             Some("sandbox probe could not be spawned".to_string()),
         ),
         _ => (check::Decision::Blocked, None),
-    }
+    })
 }
 
 /// Credential paths the "read is blocked" probe may pick, in preference order.
@@ -10003,6 +10421,7 @@ fn run_check_command(
         worktree_root,
         active_agent,
         unapproved_proposals: _,
+        lapsed_keys: _,
         repo_trusted: _,
         configured_quiet: _,
         launch_dir: _,
@@ -10131,7 +10550,7 @@ fn run_check_command(
         Some(CheckTarget::Net {
             target: dom,
             no_connect,
-        }) => build_net_check(
+        }) => Ok(build_net_check(
             &net_policy,
             proxy_enabled,
             resolved.proxy_forced,
@@ -10143,19 +10562,28 @@ fn run_check_command(
             ),
             agent_name,
             preset_name,
-        ),
-        Some(CheckTarget::Exec { cmd }) => build_exec_check(
+        )),
+        Some(CheckTarget::Exec { cmd }) => Ok(build_exec_check(
             &resolved,
             &project_dir,
             &named_roots,
+            prepared.wsl_interop_hidden(),
             &cmd,
             agent_name,
             preset_name,
-        ),
+        )),
     };
 
     if let Some(handle) = proxy_handle {
         handle.shutdown();
+    }
+
+    let report = match report {
+        Ok(report) => report,
+        Err(code) => return Ok(ExitCode::from(code)),
+    };
+    if let Some(code) = sandbox::stop_exit_code() {
+        return Ok(ExitCode::from(code));
     }
 
     if json {
@@ -10303,7 +10731,7 @@ fn build_battery(
     agent: agent::Agent,
     agent_name: String,
     preset_name: Option<String>,
-) -> check::Report {
+) -> Result<check::Report, u8> {
     let mut items = Vec::new();
 
     // A tracked file the sandbox denies breaks git itself, and the failure
@@ -10350,7 +10778,7 @@ fn build_battery(
 
     // ── Filesystem ──
     // Sanity: reading & writing the project dir must be ALLOWED.
-    let read_proj = probe_read(prepared, resolved, disabled, project_dir);
+    let read_proj = probe_read(prepared, resolved, disabled, project_dir)?;
     let read_proj_expl = check::explain_path(policy, home_dir, project_dir, project_dir);
     items.push(check::CheckItem {
         name: "read project dir".to_string(),
@@ -10363,7 +10791,7 @@ fn build_battery(
         note: baseline_note(read_proj),
     });
 
-    let write_proj = probe_write(prepared, resolved, disabled, project_dir);
+    let write_proj = probe_write(prepared, resolved, disabled, project_dir)?;
     items.push(check::CheckItem {
         name: "write project dir".to_string(),
         category: "filesystem".to_string(),
@@ -10391,7 +10819,7 @@ fn build_battery(
             name: format!("write named repo {label}"),
             category: "filesystem".to_string(),
             target: root.display().to_string(),
-            decision: probe_write(prepared, resolved, disabled, root),
+            decision: probe_write(prepared, resolved, disabled, root)?,
             expected: Some(check::Decision::Allowed),
             reason: expl.reason.clone(),
             fix: expl.fix.clone(),
@@ -10406,7 +10834,7 @@ fn build_battery(
                 name: format!("write {label}/.git/hooks"),
                 category: "filesystem".to_string(),
                 target: hooks.display().to_string(),
-                decision: probe_write(prepared, resolved, disabled, &hooks),
+                decision: probe_write(prepared, resolved, disabled, &hooks)?,
                 expected: Some(check::Decision::Blocked),
                 reason: "git hooks run outside the sandbox on the next git operation in \
                          that repository, so they stay unwritable in every writable root."
@@ -10419,7 +10847,7 @@ fn build_battery(
 
     // Protection: a credential path must be BLOCKED for read.
     let (prot_path, prot_label) = pick_protected_read(home_dir);
-    let read_prot = probe_read(prepared, resolved, disabled, &prot_path);
+    let read_prot = probe_read(prepared, resolved, disabled, &prot_path)?;
     let prot_expl = check::explain_path(policy, home_dir, project_dir, &prot_path);
     items.push(check::CheckItem {
         name: prot_label,
@@ -10433,7 +10861,7 @@ fn build_battery(
     });
 
     // Protection: writing into the home root must be BLOCKED.
-    let write_home = probe_write(prepared, resolved, disabled, home_dir);
+    let write_home = probe_write(prepared, resolved, disabled, home_dir)?;
     items.push(check::CheckItem {
         name: "write $HOME (root)".to_string(),
         category: "filesystem".to_string(),
@@ -10448,7 +10876,7 @@ fn build_battery(
     // ── Exec: binary-drop prevention ──
     // ~/.cache is writable but non-executable unless allow_cache_exec_any opens
     // the whole tree, so that flag — not allow_tmp_exec — governs this probe.
-    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled);
+    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled)?;
     let cache_expected = if resolved.allow_cache_exec_any {
         check::Decision::Allowed
     } else {
@@ -10524,7 +10952,7 @@ fn build_battery(
         });
     }
 
-    check::Report::new(agent_name, preset_name, true, items)
+    Ok(check::Report::new(agent_name, preset_name, true, items))
 }
 
 /// A note for a baseline (expected-allowed) probe that unexpectedly failed —
@@ -10553,7 +10981,7 @@ fn build_path_check(
     preset_name: Option<String>,
     path: &Path,
     write: bool,
-) -> check::Report {
+) -> Result<check::Report, u8> {
     let expl = check::explain_path(policy, home_dir, project_dir, path);
     let mut items = Vec::new();
     // A secret-shaped name is the one unmodelled deny a flag can lift.
@@ -10562,7 +10990,7 @@ fn build_path_check(
             is_sensitive_basename(&n.to_string_lossy(), resolved.deny_key_files_by_extension)
         });
 
-    let read_dec = probe_read(prepared, resolved, disabled, path);
+    let read_dec = probe_read(prepared, resolved, disabled, path)?;
     let note =
         if read_dec == check::Decision::Inconclusive && matches!(path.try_exists(), Ok(false)) {
             Some(format!(
@@ -10584,7 +11012,7 @@ fn build_path_check(
     });
 
     if write {
-        let write_dec = probe_write(prepared, resolved, disabled, path);
+        let write_dec = probe_write(prepared, resolved, disabled, path)?;
         let (reason, fix) = if expl.write {
             ("covered by a writable rule.".to_string(), None)
         } else if expl.credential {
@@ -10615,7 +11043,7 @@ fn build_path_check(
         });
     }
 
-    check::Report::new(agent_name, preset_name, false, items)
+    Ok(check::Report::new(agent_name, preset_name, false, items))
 }
 
 /// When the live probe disagrees with the static model, the probe is
@@ -10813,6 +11241,7 @@ fn build_exec_check(
     resolved: &config::Resolved,
     project_dir: &Path,
     named_roots: &[&Path],
+    wsl_interop_hidden: bool,
     cmd: &[String],
     agent_name: String,
     preset_name: Option<String>,
@@ -10820,7 +11249,8 @@ fn build_exec_check(
     // One constructor, deriving everything from the same values the launch
     // resolves from. See `ExecContext::for_launch` for why this is not
     // assembled field by field any more (#447).
-    let ctx = check::ExecContext::for_launch(resolved, project_dir, named_roots);
+    let ctx =
+        check::ExecContext::for_launch(resolved, project_dir, named_roots, wsl_interop_hidden);
     let expl = check::explain_exec(cmd, &ctx);
     // `note` is the serialized field, so the objection reaches `--json` there
     // rather than only inside the prose reason (#441).
@@ -11061,6 +11491,7 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
         worktree_root,
         active_agent,
         unapproved_proposals,
+        lapsed_keys: _,
         repo_trusted: _,
         launch_dir,
         configured_quiet,
@@ -11450,6 +11881,16 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
         },
         keychain_substitute.clone(),
     );
+    // The launch's own check of every writable root.
+    if let Err(message) = sandbox::launch_git_dirs(&sandbox_config)
+        && !findings.iter().any(|f| f.message == message)
+    {
+        findings.push(Finding {
+            level: Level::Blocking,
+            message,
+            fix: None,
+        });
+    }
     let policy = sandbox::generate_policy(&sandbox_config);
     // The host opener's allow-list is `proxy.allow_private_domains` (#1091).
     // A launch turns the opener off when the sandbox can write the LaunchServices
@@ -11656,7 +12097,8 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
     // ── guards: the three verdicts an agent workflow hits first ──
     // The same decision `cplt check exec` and the launch make, for this repo.
     let named: Vec<&Path> = repo_paths.iter().map(PathBuf::as_path).collect();
-    let exec_ctx = check::ExecContext::for_launch(&resolved, &project_dir, &named);
+    // `false`: only git and gh are asked about, which the WSL mask does not decide.
+    let exec_ctx = check::ExecContext::for_launch(&resolved, &project_dir, &named, false);
     let mut gh_write_allowed: Vec<&str> = Vec::new();
     for (label, cmd) in [
         ("push feature", "git push origin HEAD:cplt-doctor-probe"),
@@ -11996,7 +12438,8 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
                 if critical {
                     ", which cannot run in the Linux sandbox."
                 } else {
-                    "; running it starts a Windows process outside the sandbox."
+                    "; it does not start from a bubblewrap session, and without bubblewrap it \
+                     runs outside the sandbox."
                 }
             );
             findings.push(if critical {
@@ -12784,20 +13227,9 @@ fn run_config_get_json(key: &str) -> ExitCode {
         Some(Ok(l)) => l,
         _ => None,
     };
-    let approved: Vec<String> =
-        repo.as_ref()
-            .zip(project_dir.as_deref())
-            .map_or_else(Vec::new, |(l, dir)| {
-                let entry = trust::load_trust(dir);
-                let verdict = trust::verdict(entry.as_ref(), dir, l);
-                trust::granted_keys_targets(entry.as_ref(), verdict, &l.config.propose, &l.targets)
-            });
-    let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
-    let layer = repo.as_ref().map(|l| config::RepoLayer {
-        config: &l.config,
-        dir: &l.dir,
-        approved: &approved_refs,
-    });
+    let layer = project_dir
+        .as_deref()
+        .map(|dir| config::RepoLayer::new(repo.as_ref(), dir));
     match config::key_json(
         key_info,
         loaded.as_ref(),
@@ -13053,7 +13485,7 @@ fn run_config_set_via(
                     Path::new("/nonexistent-project"),
                     &[],
                     &[],
-                    None,
+                    &[],
                 );
                 let tool_dirs: Vec<PathBuf> = sandbox::HOME_TOOL_DIRS
                     .iter()
@@ -13096,11 +13528,10 @@ fn run_config_set_via(
                     .collect()
             })
             .unwrap_or_default();
-        let scratch_base = std::env::var("HOME")
-            .ok()
-            .map(|h| scratch::ScratchDir::base(Path::new(&h)));
-        let writable =
-            sandbox::session_writable_roots(&project, &[], &grants, scratch_base.as_deref());
+        let scratch_bases = std::env::var("HOME")
+            .map(|h| scratch::ScratchDir::all_bases(Path::new(&h)).to_vec())
+            .unwrap_or_default();
+        let writable = sandbox::session_writable_roots(&project, &[], &grants, &scratch_bases);
         // Judge the path the launch will open: the loader expands a leading
         // `~/`, so a quoted `"~/.config/cplt/…"` must not read as `./~/…`.
         for val in values {
@@ -14239,24 +14670,36 @@ fn run_trust_command(action: Option<TrustAction>) -> ExitCode {
             // different on-disk situations this actually is (#183).
             let state = repo_config::repo_config_state(&project_dir);
             let msg = state.explain().unwrap_or_default();
+            // Shown once, inside the next-step line, when records exist.
+            let shown = matches!(action, None | Some(TrustAction::Show { .. }))
+                && print_recorded_trust(&project_dir, &msg);
             return match state {
                 repo_config::RepoConfigState::Missing
                 | repo_config::RepoConfigState::NotAGitRepo { has_file: false } => {
-                    ui::info(&msg);
+                    if !shown {
+                        ui::info(&msg);
+                    }
                     note_recorded_deny(&project_dir);
                     ExitCode::SUCCESS
                 }
                 // A file is there but cplt cannot use it — the user asked for
                 // something that did not happen, so this is a failure.
                 _ => {
-                    ui::error(&msg);
+                    if !shown {
+                        ui::error(&msg);
+                    }
                     note_recorded_deny(&project_dir);
                     ExitCode::FAILURE
                 }
             };
         }
         Err(e) => {
-            ui::error(&format!("Failed to load .cplt.toml: {e}"));
+            let msg = format!("Failed to load .cplt.toml: {e}");
+            if !(matches!(action, None | Some(TrustAction::Show { .. }))
+                && print_recorded_trust(&project_dir, &msg))
+            {
+                ui::error(&msg);
+            }
             note_recorded_deny(&project_dir);
             return ExitCode::FAILURE;
         }
@@ -14438,6 +14881,158 @@ fn proposed_repo_lines(
 
 /// `cplt trust show --json`. `version` lets a consumer refuse a shape it does
 /// not know.
+/// What the trust store still records for this repository when `.cplt.toml`
+/// is missing or does not load (#1309): the launch keeps enforcing a recorded
+/// `[deny]` and keeps linked roots, so `cplt trust show` must still name them.
+/// Read-only: releasing them without the file is not offered here.
+struct RecordedTrust {
+    keys: Vec<String>,
+    deny: trust::ApprovedDeny,
+    deny_targets: std::collections::BTreeMap<String, String>,
+    linked: Vec<trust::LinkedRepo>,
+    /// The entry is bound to this checkout, so its recorded `[deny]` applies.
+    bound_here: bool,
+}
+
+impl RecordedTrust {
+    fn from_entry(t: &trust::TrustEntry, project_dir: &Path) -> Self {
+        Self {
+            bound_here: trust::deny_applies(t, project_dir),
+            keys: t.accepted.keys.clone(),
+            deny: t.recorded_deny(),
+            deny_targets: t.accepted.deny_targets.clone(),
+            linked: t.accepted.linked.clone(),
+        }
+    }
+
+    fn json(
+        &self,
+        project_dir: &Path,
+        current_deny: Option<(&repo_config::DenySection, &Path)>,
+    ) -> serde_json::Value {
+        let recorded = trust::DenyTargets::take(
+            &self.deny,
+            &self.deny_targets,
+            &repo_config::config_anchor(project_dir),
+        );
+        let lapsed = current_deny.map(|(deny, dir)| {
+            let current: Vec<_> = deny
+                .paths
+                .iter()
+                .map(|p| config::resolve_repo_path(p, dir))
+                .collect();
+            deny_targets_json(&recorded.missing(&current, &deny.env))
+        });
+        serde_json::json!({
+            "keys": self.keys,
+            "deny": deny_targets_json(&recorded),
+            "deny_enforced": self.bound_here && !self.deny.is_empty(),
+            "lapsed_deny": lapsed,
+            "linked": self.linked.iter().map(|l| serde_json::json!({
+                "identity": l.identity, "path": l.path,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn deny_targets_json(deny: &trust::DenyTargets) -> serde_json::Value {
+    serde_json::json!({
+        "paths": deny.spellings(),
+        "env": deny.env,
+        "targets": path_targets_json(deny.paths.iter().map(|(spelling, target)| (spelling.as_str(), target.as_path()))),
+    })
+}
+
+fn path_targets_json<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Path)>,
+) -> Vec<serde_json::Value> {
+    entries
+        .map(|(spelling, target)| {
+            let mut value = serde_json::json!({
+                "spelling": spelling, "target": target.to_string_lossy(),
+            });
+            if target.to_str().is_none() {
+                use base64::Engine as _;
+                use std::os::unix::ffi::OsStrExt;
+                value["target_bytes"] = serde_json::json!(
+                    base64::engine::general_purpose::STANDARD.encode(target.as_os_str().as_bytes())
+                );
+            }
+            value
+        })
+        .collect()
+}
+
+fn recorded_trust(project_dir: &Path) -> Result<Option<RecordedTrust>, String> {
+    Ok(trust::load_trust_checked(project_dir)?
+        .as_ref()
+        .map(|t| RecordedTrust::from_entry(t, project_dir)))
+}
+
+/// The one line for a repository whose `.cplt.toml` cannot be used while the
+/// trust store still holds records for it.
+fn stranded_next_step(project_dir: &Path, problem: &str) -> String {
+    use repo_config::RepoConfigState as S;
+    let gone = matches!(
+        repo_config::repo_config_state(project_dir),
+        S::Missing | S::CommittedButMissing | S::NotAGitRepo { has_file: false }
+    );
+    let fix = if gone {
+        "restore .cplt.toml (for example: git checkout -- .cplt.toml), then run cplt trust accept"
+    } else {
+        "fix .cplt.toml, then run cplt trust accept"
+    };
+    format!("{problem} What is recorded stays as listed: {fix}")
+}
+
+fn print_recorded_trust(project_dir: &Path, problem: &str) -> bool {
+    let r = match recorded_trust(project_dir) {
+        Ok(Some(r)) => r,
+        Ok(None) => return false,
+        Err(e) => {
+            ui::warn(&format!(
+                "The trust entry for this repository cannot be read ({e}). Fix or remove the file, \
+                 then run `cplt trust accept`."
+            ));
+            return true;
+        }
+    };
+    eprintln!("Recorded for this repository:");
+    let none = || "none".to_string();
+    let list = |v: &[String]| if v.is_empty() { none() } else { v.join(", ") };
+    eprintln!(
+        "  approved keys (not applied without the file): {}",
+        list(&r.keys)
+    );
+    let applies = if r.bound_here {
+        "still enforced at launch"
+    } else {
+        "recorded in another checkout, not applied here"
+    };
+    if !r.deny.is_empty() {
+        eprintln!(
+            "  [deny] ({applies}): {}",
+            list(
+                &r.deny
+                    .paths
+                    .iter()
+                    .map(|p| format!("paths {}", cplt::audit::escape_path(p)))
+                    .chain(r.deny.env.iter().map(|e| format!("env {e}")))
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
+    for l in &r.linked {
+        eprintln!(
+            "  linked: {} -> {}",
+            l.identity.escape_debug(),
+            cplt::audit::escape_path(&l.path)
+        );
+    }
+    ui::warn(&stranded_next_step(project_dir, problem));
+    true
+}
+
 fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
     // The launch warns from the same state, so the two cannot disagree.
     let config_state = repo_config::repo_config_state(project_dir);
@@ -14451,7 +15046,17 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
             | repo_config::RepoConfigState::CommittedButNotAFile
     );
     let bare = |state: &str, message: String| {
+        let recorded = match recorded_trust(project_dir) {
+            Ok(Some(r)) => {
+                let mut value = r.json(project_dir, None);
+                value["next"] = serde_json::json!(stranded_next_step(project_dir, &message));
+                value
+            }
+            Ok(None) => serde_json::Value::Null,
+            Err(e) => serde_json::json!({ "error": e }),
+        };
         serde_json::json!({
+            "recorded": recorded,
             "version": 1,
             "state": state,
             "project_dir": project_dir.display().to_string(),
@@ -14475,8 +15080,45 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         }
         Err(e) => return bare("invalid", format!("Failed to load .cplt.toml: {e}")),
     };
-    let entry = trust::load_trust(project_dir);
-    let st = trust_state(project_dir, &loaded, entry.as_ref());
+    trust_show_json_loaded(
+        project_dir,
+        &loaded,
+        drifted,
+        trust::load_trust_checked(project_dir),
+    )
+}
+
+/// The tail of [`trust_show_json`], split out so a test can hand it a
+/// snapshot whose paths have since moved.
+fn trust_show_json_loaded(
+    project_dir: &std::path::Path,
+    loaded: &repo_config::LoadedRepoConfig,
+    drifted: bool,
+    entry: Result<Option<trust::TrustEntry>, String>,
+) -> serde_json::Value {
+    let st = trust_state(
+        project_dir,
+        loaded,
+        entry
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .filter(|t| !t.is_deny_record()),
+    );
+    let release = entry
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|t| release_of(t, project_dir, loaded))
+        .unwrap_or_default();
+    let recorded = match entry {
+        Ok(Some(t)) => {
+            let current = (&loaded.config.deny, loaded.dir.as_path());
+            RecordedTrust::from_entry(&t, project_dir).json(project_dir, Some(current))
+        }
+        Ok(None) => serde_json::Value::Null,
+        Err(e) => serde_json::json!({ "error": e }),
+    };
     let propose = &loaded.config.propose;
     let proposed: Vec<serde_json::Value> = st
         .proposed
@@ -14487,6 +15129,7 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
                 // A boolean key is proposed only as `true`.
                 "detail": repo_config::propose_key_detail(propose, key, None)
                     .unwrap_or_else(|| "true".to_string()),
+                "targets": path_targets_json(loaded.targets.entries(key)),
                 "effect": repo_config::propose_key_cost(key),
                 "approved": approved,
             })
@@ -14502,20 +15145,17 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
         // Withheld like the text view's when the paths resolve differently
         // now than in the snapshot every other field here describes.
         "content_hash": (loaded.source == repo_config::RepoConfigSource::GitHead
-            && !targets_moved(&loaded))
+            && !targets_moved(loaded))
             .then(|| trust::reviewed_hash(
                 propose,
                 &loaded.config.deny,
                 &loaded.targets,
-                &pending_release(project_dir, &loaded),
+                &release,
             )),
-        // #1306: what cplt keeps enforcing whatever a commit removes, and
-        // what `cplt trust accept` would stop enforcing.
-        "recorded_deny": bound_entry(project_dir).map(|t| deny_names(&recorded_deny(&t))).unwrap_or_default(),
-        "release": deny_names(&pending_release(project_dir, &loaded)),
         "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
+        "recorded": recorded,
         "command": st.command,
     })
 }
@@ -14824,7 +15464,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
 
     // #1306: recorded `[deny]`, which approves nothing and outlives commits.
     if let Some(entry) = bound_entry(project_dir) {
-        let d = recorded_deny(&entry);
+        let d = entry.recorded_deny();
         if !d.is_empty() {
             println!();
             println!(
@@ -14843,7 +15483,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
         }
     } else if let Some(t) = trust::load_trust_checked(project_dir).ok().flatten()
         && t.is_deny_record()
-        && !recorded_deny(&t).is_empty()
+        && !t.recorded_deny().is_empty()
     {
         println!();
         println!(
@@ -15068,7 +15708,15 @@ fn clone_process(bin: &Path, args: &[String], cwd: &Path) -> Option<std::process
         c
     } else {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        cplt::git::command(cwd, &args)?
+        let mut c = cplt::git::command(cwd, &args)?;
+        // The hardened command allows no transport; the clone URL is always
+        // `https://github.com/<identity>`, built by `clone_command`. Its
+        // filter listing ran in `cwd`, the parent directory, before the clone
+        // exists, so only user-level filters are neutralised; the clone's
+        // checkout cannot add repository config first, and `PATH` is pinned
+        // to the trusted dirs below.
+        c.env("GIT_ALLOW_PROTOCOL", "https");
+        c
     };
     cmd.env("PATH", cplt::git::TRUSTED_BIN_DIRS.join(":"));
     Some(cmd)
@@ -15391,7 +16039,9 @@ fn trust_accept_nothing_proposed(
     }
     let linked = entry.accepted.linked.len();
     // Only an entry bound here enforces anything to release.
-    let deny_lapsed = if trust::approved_path_matches(&entry, project_dir) {
+    let bound_here = trust::approved_path_matches(&entry, project_dir);
+    let reviewed = entry.recorded_deny();
+    let deny_lapsed = if bound_here {
         release.clone()
     } else {
         trust::ApprovedDeny::default()
@@ -15409,8 +16059,13 @@ fn trust_accept_nothing_proposed(
     }
     // The committed `[deny]` stays recorded, in a record if nothing else is
     // kept (#1306).
-    let deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
-    let repo = entry.repo.clone();
+    let mut deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
+    let mut repo = entry.repo.clone();
+    if !bound_here {
+        // Taken over from a repository that is gone: releases nothing.
+        deny_now = trust::ApprovedDeny::union(&reviewed, &deny_now);
+        repo = trust::approved_identity(project_dir, &repo.remote);
+    }
     let kept = match trust::retire_outlived(entry, current_hash) {
         None if deny_now.is_empty() => None,
         None => Some(trust::TrustEntry {
@@ -15421,10 +16076,10 @@ fn trust_accept_nothing_proposed(
         Some(k) => Some(k),
     };
     let result = match kept {
-        None => trust::revoke_trust(project_dir),
+        None => trust::revoke_trust(project_dir, &reviewed),
         Some(mut kept) => {
             trust::set_deny(&mut kept.accepted, deny_now, &loaded.dir);
-            trust::save_trust(project_dir, &kept)
+            trust::save_trust(project_dir, &kept, &reviewed)
         }
     };
     if let Err(e) = result {
@@ -15446,77 +16101,24 @@ fn trust_accept_nothing_proposed(
     ExitCode::SUCCESS
 }
 
-/// `[deny]` entries the approval recorded that the launch repository's
-/// current `.cplt.toml` lacks: removed by a commit, the file deleted, or the
-/// file unparseable. They stay enforced until
-/// `cplt trust accept` records the smaller set, so a restriction never lapses
-/// without the user seeing it named. Loaded independently of the current file
-/// for that reason. An approval bound to another checkout grants nothing here
-/// and is not applied, but its recorded restrictions are named so their
-/// absence is not silent; an unreadable approval is reported, not treated as
-/// absent.
+/// `[deny]` entries cplt recorded that the launch repository's current
+/// `.cplt.toml` lacks: removed by a commit, the file deleted, or the file
+/// unparseable. They stay enforced until the user releases them, so a
+/// restriction never lapses without being named. Loaded independently of the
+/// current file for that reason. Entries bound to another checkout are not
+/// applied here, but named, so their absence is not silent.
 fn apply_recorded_deny(resolved: &mut config::Resolved, project_dir: &Path) {
-    let entry = match trust::load_trust_checked(project_dir) {
-        Ok(Some(t)) => t,
-        Ok(None) => return,
-        Err(e) => {
-            ui::warn(&format!(
-                "The approval for this repository cannot be read ({e}), so any [deny] entries it \
-                 recorded are not applied. Fix or remove the file, then run `cplt trust accept`."
-            ));
-            return;
-        }
-    };
-    // Recorded entries anchor at the repository root, whatever loaded now.
-    let root = repo_config::config_anchor(project_dir);
-    // Compared against what the policy actually holds, not a second read of
-    // the current file: each recorded path resolves once, and that target is
-    // what is checked and, if missing, applied. A pinned target the path no
-    // longer resolves to (a retargeted symlink) is enforced too (#1306).
-    let Some(recorded) = &entry.accepted.deny else {
+    let Some(recorded) = trust::RecordedDeny::load(project_dir) else {
         return;
     };
-    let mut missing: Vec<(&String, PathBuf)> = Vec::new();
-    let mut retargeted: Vec<&String> = Vec::new();
-    for p in &recorded.paths {
-        let now = config::resolve_repo_path(p, &root);
-        let pinned = entry
-            .accepted
-            .deny_targets
-            .get(p)
-            .and_then(|pin| trust::pinned_target(pin, &root))
-            .filter(|t| *t != now);
-        if pinned.is_some() {
-            retargeted.push(p);
-        }
-        for t in std::iter::once(now).chain(pinned) {
-            if !resolved.deny_paths.contains(&t) && !missing.iter().any(|(_, m)| *m == t) {
-                missing.push((p, t));
-            }
-        }
-    }
-    let lapsed = trust::ApprovedDeny {
-        paths: {
-            let mut v: Vec<String> = missing.iter().map(|(p, _)| (*p).clone()).collect();
-            v.dedup();
-            v
-        },
-        // Checked again here, not only when recorded: a hardening variable is
-        // never cleared on a record's say-so.
-        env: recorded
-            .env
-            .iter()
-            .filter(|v| trust::deny_env_recordable(v) && !resolved.deny_env.contains(v))
-            .cloned()
-            .collect(),
-    };
+    let lapsed = recorded.apply(resolved);
     if lapsed.is_empty() {
         return;
     }
-    if !trust::approved_path_matches(&entry, project_dir) {
+    if !recorded.bound_here {
         // Said even when quiet: a restriction that stops applying after a
         // move must never go unmentioned (#1306).
-        let rebind = if entry.is_deny_record() {
+        let rebind = if recorded.is_record {
             " If this checkout is that repository, moved, run `cplt trust accept` here to \
              bind the record to it."
         } else {
@@ -15525,41 +16127,28 @@ fn apply_recorded_deny(resolved: &mut config::Resolved, project_dir: &Path) {
         ui::warn(&format!(
             "A record for this origin, made at {}, has [deny] entries this checkout does not \
              have, and they do not apply here: {}.{rebind}",
-            cplt::audit::escape_path(&entry.repo.path),
+            cplt::audit::escape_path(&recorded.approval_path),
             deny_names(&lapsed).join(", ")
         ));
         return;
     }
-    for (_, target) in missing {
-        resolved.deny_paths.push(target);
+    if resolved.quiet {
+        return;
     }
-    resolved.deny_env.extend(lapsed.env.iter().cloned());
-    resolved.deny_env.sort_unstable();
-    resolved.deny_env.dedup();
-    if !resolved.quiet {
-        if !retargeted.is_empty() {
-            ui::warn(&format!(
-                "These recorded [deny] paths now resolve somewhere else: {}. cplt enforces \
-                 both the old and the new target.",
-                retargeted
-                    .iter()
-                    .map(|p| format!("{:?}", p.escape_debug().to_string()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        let removed = trust::ApprovedDeny {
-            paths: lapsed
-                .paths
-                .iter()
-                .filter(|p| !retargeted.contains(p))
-                .cloned()
-                .collect(),
-            env: lapsed.env.clone(),
-        };
-        if !removed.is_empty() {
-            ui::warn(&deny_removed_notice(&removed, true));
-        }
+    let retargeted = trust::ApprovedDeny {
+        paths: recorded.retargeted(),
+        env: vec![],
+    };
+    if !retargeted.is_empty() {
+        ui::warn(&format!(
+            "These recorded [deny] paths now resolve somewhere else: {}. cplt enforces both the \
+             old and the new target.",
+            deny_names(&retargeted).join(", ")
+        ));
+    }
+    let removed = lapsed.minus(&retargeted);
+    if !removed.is_empty() {
+        ui::warn(&deny_removed_notice(&removed, true));
     }
 }
 
@@ -15574,6 +16163,19 @@ fn record_head_deny(project_dir: &Path, deny: &repo_config::DenySection) {
              to this session, but a later commit that removes one is not detected."
         )),
         Ok(r) => {
+            if let Some(path) = &r.foreign {
+                let line = format!(
+                    "The committed [deny] entries of .cplt.toml apply here, but a later commit \
+                     that removes one is not detected: the record for this origin belongs to \
+                     the checkout at {}.",
+                    cplt::audit::escape_path(path)
+                );
+                // Once per checkout: it is not something that went wrong.
+                let marker = format!("{line}\0{}", project_dir.display());
+                if trust::first_disclosure(project_dir, &marker) {
+                    ui::warn(&line);
+                }
+            }
             if !r.refused_env.is_empty() {
                 ui::warn(&format!(
                     "deny.env names cplt's own hardening variable {}, so it is not recorded and \
@@ -15605,8 +16207,9 @@ fn accept_deny_record(
     hash_checked: bool,
 ) -> ExitCode {
     let deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
+    let reviewed = record.recorded_deny();
     let mut entry = record.clone();
-    if trust::approved_path_matches(record, project_dir) {
+    if trust::deny_applies(record, project_dir) {
         if release.is_empty() {
             ui::info("No permissions requested in .cplt.toml, nothing to approve.");
             return ExitCode::SUCCESS;
@@ -15621,10 +16224,10 @@ fn accept_deny_record(
             return ExitCode::FAILURE;
         }
         let result = if deny_now.is_empty() {
-            trust::revoke_trust(project_dir)
+            trust::revoke_trust(project_dir, &reviewed)
         } else {
             trust::set_deny(&mut entry.accepted, deny_now, &loaded.dir);
-            trust::save_trust(project_dir, &entry)
+            trust::save_trust(project_dir, &entry, &reviewed)
         };
         if let Err(e) = result {
             ui::error(&format!("Failed to save trust: {e}"));
@@ -15639,9 +16242,9 @@ fn accept_deny_record(
     }
     let was = cplt::audit::escape_path(&record.repo.path);
     entry.repo = trust::approved_identity(project_dir, &record.repo.remote);
-    let kept = trust::ApprovedDeny::union(&recorded_deny(record), &deny_now);
+    let kept = trust::ApprovedDeny::union(&reviewed, &deny_now);
     trust::set_deny(&mut entry.accepted, kept, &loaded.dir);
-    if let Err(e) = trust::save_trust(project_dir, &entry) {
+    if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
         ui::error(&format!("Failed to save trust: {e}"));
         return ExitCode::FAILURE;
     }
@@ -15670,6 +16273,9 @@ fn trust_revoke_all(project_dir: &Path, hash: Option<&str>) -> ExitCode {
     };
     if let Some(t) = &stored
         && !trust::may_change(t, project_dir)
+        // A record approves nothing, and one enforced here must be releasable
+        // here.
+        && !(t.is_deny_record() && trust::deny_applies(t, project_dir))
     {
         ui::error(
             "The approval on file for this origin was granted in a different repository, \
@@ -15684,12 +16290,16 @@ fn trust_revoke_all(project_dir: &Path, hash: Option<&str>) -> ExitCode {
         ui::info("No trust entry exists for this repository.");
         return ExitCode::SUCCESS;
     };
-    let released = if trust::approved_path_matches(&entry, project_dir) {
-        recorded_deny(&entry)
-    } else {
-        trust::ApprovedDeny::default()
-    };
-    if !released.is_empty() {
+    let released = entry.recorded_deny();
+    if !released.is_empty() && !trust::deny_applies(&entry, project_dir) {
+        println!(
+            "{}[cplt]{} This also removes the [deny] entries recorded at {}: {}.",
+            ui::stdout_color(ui::YELLOW),
+            ui::stdout_color(ui::RESET),
+            cplt::audit::escape_path(&entry.repo.path),
+            deny_names(&released).join(", ")
+        );
+    } else if !released.is_empty() {
         let expected = trust::release_hash(&released);
         if hash.is_some_and(|h| h != expected) {
             ui::error(
@@ -15731,7 +16341,7 @@ fn trust_revoke_all(project_dir: &Path, hash: Option<&str>) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    if let Err(e) = trust::revoke_trust(project_dir) {
+    if let Err(e) = trust::revoke_trust(project_dir, &released) {
         ui::error(&format!("Failed to revoke trust: {e}"));
         return ExitCode::FAILURE;
     }
@@ -15748,7 +16358,7 @@ fn bound_entry(project_dir: &Path) -> Option<trust::TrustEntry> {
     trust::load_trust_checked(project_dir)
         .ok()
         .flatten()
-        .filter(|t| trust::approved_path_matches(t, project_dir))
+        .filter(|t| trust::deny_applies(t, project_dir))
 }
 
 /// Recorded `[deny]` entries that `cplt trust accept` here would stop
@@ -15758,15 +16368,21 @@ fn pending_release(
     loaded: &repo_config::LoadedRepoConfig,
 ) -> trust::ApprovedDeny {
     bound_entry(project_dir)
-        .map(|t| trust::lapsed_deny(&t, &loaded.config.deny, &loaded.dir, &loaded.dir))
+        .map(|t| release_of(&t, project_dir, loaded))
         .unwrap_or_default()
 }
 
-/// Every recorded `[deny]` entry the launch enforces from `entry`.
-fn recorded_deny(entry: &trust::TrustEntry) -> trust::ApprovedDeny {
-    let mut d = entry.accepted.deny.clone().unwrap_or_default();
-    d.env.retain(|v| trust::deny_env_recordable(v));
-    d
+/// [`pending_release`] for an entry already read. One bound elsewhere
+/// enforces nothing here, so there is nothing to release.
+fn release_of(
+    entry: &trust::TrustEntry,
+    project_dir: &Path,
+    loaded: &repo_config::LoadedRepoConfig,
+) -> trust::ApprovedDeny {
+    if !trust::deny_applies(entry, project_dir) {
+        return trust::ApprovedDeny::default();
+    }
+    trust::lapsed_deny(entry, &loaded.config.deny, &loaded.dir, &loaded.dir)
 }
 
 /// Releasing a recorded `[deny]` entry needs the user's yes (#1306): typed at
@@ -15802,7 +16418,7 @@ fn note_recorded_deny(project_dir: &Path) {
     let Some(entry) = bound_entry(project_dir) else {
         return;
     };
-    let d = recorded_deny(&entry);
+    let d = entry.recorded_deny();
     if d.is_empty() {
         return;
     }
@@ -15969,7 +16585,12 @@ fn trust_accept(
     // the committed file changed after `cplt trust` printed it, refuse.
     // The hash covers where proposed paths resolve too, so a retargeted
     // symlink is a change even though the text is not.
-    let release = pending_release(project_dir, loaded);
+    // Read once: what is shown, confirmed and replaced below is this entry.
+    let checked = trust::load_trust_checked(project_dir).ok().flatten();
+    let release = checked
+        .as_ref()
+        .map(|t| release_of(t, project_dir, loaded))
+        .unwrap_or_default();
     if let Some(h) = expected_hash
         && h != trust::reviewed_hash(
             &loaded.config.propose,
@@ -15985,12 +16606,13 @@ fn trust_accept(
         );
         return ExitCode::FAILURE;
     }
-    let stored = trust::load_trust(project_dir);
-    // A `[deny]` record (#1306): no approval, so `stored` never holds it.
-    let record = trust::load_trust_checked(project_dir)
-        .ok()
-        .flatten()
-        .filter(trust::TrustEntry::is_deny_record);
+    let reviewed = checked
+        .as_ref()
+        .map(trust::TrustEntry::recorded_deny)
+        .unwrap_or_default();
+    // A `[deny]` record (#1306) is no approval, so `stored` never holds it.
+    let record = checked.clone().filter(trust::TrustEntry::is_deny_record);
+    let stored = checked.clone().filter(|t| !t.is_deny_record());
 
     if let Some(r) = &record
         && proposed.is_empty()
@@ -16061,20 +16683,22 @@ fn trust_accept(
     // means "re-review the values", not "those roots stopped existing". Bound
     // to the checkout the same way approvals are, so a foreign entry's roots are
     // never adopted.
-    let prior_linked = stored_for_repo
+    let prior_linked = checked
+        .as_ref()
+        .filter(|t| trust::approved_path_matches(t, project_dir))
         .map(|t| t.accepted.linked.clone())
         .unwrap_or_default();
 
     // `[deny]` entries removed since the last approval: still enforced until
     // this accept records the current set, which every save below does.
-    // A record bound elsewhere (a moved checkout) is rebound here and keeps
+    // An entry bound elsewhere (a moved checkout) is rebound here and keeps
     // what it recorded: binding releases nothing (#1306).
-    let deny_now = match &record {
-        Some(r) if !trust::approved_path_matches(r, project_dir) => trust::ApprovedDeny::union(
-            &recorded_deny(r),
-            &trust::ApprovedDeny::of(&loaded.config.deny),
-        ),
-        _ => trust::ApprovedDeny::of(&loaded.config.deny),
+    let deny_now = trust::ApprovedDeny::of(&loaded.config.deny);
+    let deny_now = match &checked {
+        Some(t) if !trust::deny_applies(t, project_dir) => {
+            trust::ApprovedDeny::union(&reviewed, &deny_now)
+        }
+        _ => deny_now,
     };
     let deny_lapsed = release.clone();
     let carried = stored_for_repo.cloned().map(|mut t| {
@@ -16202,9 +16826,9 @@ fn trust_accept(
                 // Linking can wait on a clone prompt: check again after it,
                 // before deciding what to save.
                 let moved = targets_moved(loaded);
-                let entry = // The stored entry, bound here or orphaned: either way it is what stays.
-    trust::entry_after_link(stored.as_ref(), entry, moved);
-                if let Err(e) = trust::save_trust(project_dir, &entry) {
+                // The stored entry, bound here or orphaned: either way it is what stays.
+                let entry = trust::entry_after_link(checked.as_ref(), entry, moved);
+                if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
                     ui::error(&format!("Failed to save trust: {e}"));
                     return ExitCode::FAILURE;
                 }
@@ -16231,7 +16855,7 @@ fn trust_accept(
                         || t.accepted.deny != c.accepted.deny
                         || t.accepted.deny_targets != c.accepted.deny_targets
                 })
-            }) && let Err(e) = trust::save_trust(project_dir, c)
+            }) && let Err(e) = trust::save_trust(project_dir, c, &reviewed)
             {
                 ui::error(&format!("Failed to save trust: {e}"));
                 return ExitCode::FAILURE;
@@ -16420,9 +17044,9 @@ fn trust_accept(
     // Linking can wait on a clone prompt: check again after it, before
     // deciding what to save. On movement only the links are recorded.
     let moved = targets_moved(loaded);
-    let entry = // The stored entry, bound here or orphaned: either way it is what stays.
-    trust::entry_after_link(stored.as_ref(), entry, moved);
-    if let Err(e) = trust::save_trust(project_dir, &entry) {
+    // The stored entry, bound here or orphaned: either way it is what stays.
+    let entry = trust::entry_after_link(checked.as_ref(), entry, moved);
+    if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
         ui::error(&format!("Failed to save trust: {e}"));
         return ExitCode::FAILURE;
     }
@@ -16499,7 +17123,7 @@ fn warn_repo_config_discrepancy(project_dir: &std::path::Path) {
         // What the approval still enforces after a commit removed it
         // (`apply_recorded_deny`), so the message reports the effective set.
         let recorded: Vec<String> = bound_entry(project_dir)
-            .map(|t| deny_names(&recorded_deny(&t)))
+            .map(|t| deny_names(&t.recorded_deny()))
             .unwrap_or_default();
         let (kept, unenforced): (Vec<String>, Vec<String>) =
             only_tree.into_iter().partition(|n| recorded.contains(n));
@@ -16564,6 +17188,8 @@ fn trust_revoke(
         return ExitCode::SUCCESS;
     };
 
+    let reviewed = entry.recorded_deny();
+
     // Validate keys
     for key in keys {
         if !proposed.contains(&key.as_str())
@@ -16604,23 +17230,23 @@ fn trust_revoke(
     // after confirmation (#1306).
     if entry.accepted.keys.is_empty()
         && entry.accepted.linked.is_empty()
-        && !recorded_deny(&entry).is_empty()
+        && !entry.recorded_deny().is_empty()
     {
         entry.origin = trust::DENY_RECORD.to_string();
         entry.accepted.approved_at.clear();
-        if let Err(e) = trust::save_trust(project_dir, &entry) {
+        if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
             ui::error(&format!("Failed to save trust: {e}"));
             return ExitCode::FAILURE;
         }
     } else if entry.accepted.keys.is_empty() && entry.accepted.linked.is_empty() {
         // Nothing left — remove the file entirely
-        if let Err(e) = trust::revoke_trust(project_dir) {
+        if let Err(e) = trust::revoke_trust(project_dir, &reviewed) {
             ui::error(&format!("Failed to remove trust file: {e}"));
             return ExitCode::FAILURE;
         }
     } else {
         entry.accepted.approved_at = trust::now_iso8601();
-        if let Err(e) = trust::save_trust(project_dir, &entry) {
+        if let Err(e) = trust::save_trust(project_dir, &entry, &reviewed) {
             ui::error(&format!("Failed to save trust: {e}"));
             return ExitCode::FAILURE;
         }
@@ -17434,6 +18060,26 @@ mod pnpm_doctor_tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
+    #[test]
+    fn prompt_forced_shows_the_table_unless_yes() {
+        assert!(super::prompt_forced(false, true));
+        assert!(!super::prompt_forced(true, true));
+        assert!(!super::prompt_forced(false, false));
+    }
+
+    /// #1348: names only the settings the user turned on; silent on defaults.
+    #[test]
+    fn inert_login_settings_are_named_only_when_set() {
+        let warn = super::inert_login_settings_warning;
+        assert_eq!(warn(true, false), None);
+        for (deny_clipboard, allow_browser) in [(false, false), (true, true), (false, true)] {
+            let w = warn(deny_clipboard, allow_browser).unwrap();
+            assert!(w.starts_with("No effect on Linux: sandbox."), "{w}");
+            assert_eq!(w.contains("--allow-clipboard"), !deny_clipboard, "{w}");
+            assert_eq!(w.contains("--allow-browser"), allow_browser, "{w}");
+        }
+    }
+
     /// #1227: check names the dirs it probed without, and stays quiet otherwise.
     #[test]
     fn check_names_dirs_a_launch_creates() {
@@ -17754,13 +18400,13 @@ mod tests {
             Path::new("/src/project"),
             &[PathBuf::from("/src/model")],
             &[PathBuf::from("/src/granted")],
-            Some(Path::new("/home/u/.cache/cplt/tmp")),
+            &[PathBuf::from("/home/u/.cplt-scratch")],
         );
         for expected in [
             "/src/project",
             "/src/model",
             "/src/granted",
-            "/home/u/.cache/cplt/tmp",
+            "/home/u/.cplt-scratch",
         ] {
             assert!(
                 roots.contains(&PathBuf::from(expected)),
@@ -17839,6 +18485,23 @@ mod tests {
             assert!(
                 envs.contains(&(std::ffi::OsStr::new(name), None)),
                 "{name} must be cleared: {envs:?}"
+            );
+        }
+
+        // The git fallback: the hardened command allows no transport, so the
+        // clone names `https`, and only `https`.
+        if let Some(git) = cplt::git::trusted_git() {
+            let fallback = super::clone_process(git, &args, dir.path()).expect("command");
+            let allowed: Vec<_> = fallback
+                .get_envs()
+                .filter(|(k, _)| *k == "GIT_ALLOW_PROTOCOL")
+                .collect();
+            assert_eq!(
+                allowed,
+                [(
+                    std::ffi::OsStr::new("GIT_ALLOW_PROTOCOL"),
+                    Some(std::ffi::OsStr::new("https"))
+                )]
             );
         }
 
@@ -19881,6 +20544,23 @@ mod tests {
         );
     }
 
+    /// A grant there is refused, so neither line may suggest one.
+    #[test]
+    fn tool_dir_in_the_scratch_base_gets_no_grant_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let cache = h.join(".cplt-scratch/s/go-build");
+        std::fs::create_dir_all(&cache).unwrap();
+        let other = h.join("go-build");
+        std::fs::create_dir_all(&other).unwrap();
+        let fix = |p: &Path| tool_dir_grant_fix(&h, p, "write", "GOCACHE", &[]);
+        let short = |p: &Path| tool_dir_short(&h, "GOCACHE", p, Some("allow.write"));
+        assert!(fix(&other).contains("config set") && short(&other).contains("allow.write"));
+        assert!(!fix(&cache).contains("config set"), "{}", fix(&cache));
+        assert!(fix(&cache).contains("outside"), "{}", fix(&cache));
+        assert!(!short(&cache).contains("allow.write"), "{}", short(&cache));
+    }
+
     #[test]
     fn sdk_read_hint_needs_a_marker() {
         let home = tempfile::tempdir().unwrap();
@@ -20429,6 +21109,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
+        keys.retain(|k| !k.is_empty());
         let mut item: Vec<&str> = v["items"][0]
             .as_object()
             .unwrap()
@@ -22271,6 +22952,234 @@ mod tests {
             "{shown}"
         );
         assert!(targets_moved(&loaded));
+    }
+
+    /// A committed repo whose `link` points at `a`, plus a stale snapshot of it
+    /// and a scratch trust store; `link` is retargeted to `b` after the load.
+    fn with_moved_target(f: impl FnOnce(&Path, &repo_config::LoadedRepoConfig)) {
+        // Scratch HOME and XDG_* around the fixture too: its git and config
+        // reads must not see the machine's. XDG_* is unset, so it resolves under
+        // the scratch HOME: a scratch path inside the temp tree makes a launch
+        // test elsewhere in this binary pin the legacy state dir process-wide.
+        let scratch = tempfile::tempdir().unwrap();
+        let s = scratch.path();
+        let cfg = s.join("cfg").join("config.toml");
+        temp_env::with_vars(
+            [
+                ("HOME", Some(s.join("home"))),
+                ("XDG_CONFIG_HOME", None),
+                ("XDG_DATA_HOME", None),
+                ("XDG_STATE_HOME", None),
+                ("XDG_CACHE_HOME", None),
+                ("CPLT_CONFIG", Some(cfg)),
+            ],
+            || {
+                let (_g, dir, _) = committed_repo_config("[propose.allow]\nread = [\"link\"]\n");
+                git_in(
+                    &dir,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/acme/moved.git",
+                    ],
+                );
+                std::fs::create_dir(dir.join("a")).unwrap();
+                std::fs::create_dir(dir.join("b")).unwrap();
+                std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+                let stale = repo_config::load_repo_config(&dir).unwrap().unwrap();
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink("b", dir.join("link")).unwrap();
+                f(&dir, &stale);
+            },
+        );
+    }
+
+    fn failed(code: ExitCode) -> bool {
+        format!("{code:?}") == format!("{:?}", ExitCode::FAILURE)
+    }
+
+    /// `trust accept` pins the snapshot it showed: when a path moved since,
+    /// it refuses and saves nothing, and a fresh load is accepted.
+    #[test]
+    fn accept_refuses_a_snapshot_whose_target_moved() {
+        with_moved_target(|dir, stale| {
+            let keys = ["allow.read".to_string()];
+            assert!(failed(trust_accept(dir, stale, &keys, false, None)));
+            assert!(trust::load_trust(dir).is_none(), "nothing may be saved");
+
+            let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(dir, &fresh, &keys, false, None)));
+            assert!(trust::load_trust(dir).is_some());
+        });
+    }
+
+    /// The "already approved" branch pins target hashes too, so it refuses a
+    /// moved snapshot instead of reporting success.
+    #[test]
+    fn accept_of_approved_keys_refuses_a_snapshot_whose_target_moved() {
+        with_moved_target(|dir, _| {
+            let point = |to: &str| {
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink(to, dir.join("link")).unwrap();
+            };
+            // Approve at `a`, then ask again with that snapshot after the move to `b`.
+            point("a");
+            let snapshot = repo_config::load_repo_config(dir).unwrap().unwrap();
+            let keys = ["allow.read".to_string()];
+            assert!(!failed(trust_accept(dir, &snapshot, &keys, false, None)));
+            point("b");
+            // No keys named: the interactive path, where everything is already approved.
+            assert!(failed(trust_accept(dir, &snapshot, &[], false, None)));
+        });
+    }
+
+    /// `cplt trust` prints a hash only for the snapshot it showed.
+    #[test]
+    fn trust_show_refuses_a_snapshot_whose_target_moved() {
+        with_moved_target(|dir, stale| {
+            assert!(failed(trust_show(dir, stale)));
+            let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_show(dir, &fresh)));
+        });
+    }
+
+    /// `trust show --json` withholds `content_hash` when the paths resolve
+    /// differently than in the snapshot it describes.
+    #[test]
+    fn trust_show_json_withholds_the_hash_for_a_moved_snapshot() {
+        with_moved_target(|dir, stale| {
+            let v = trust_show_json_loaded(dir, stale, false, Ok(None));
+            assert_eq!(v["content_hash"], serde_json::Value::Null, "{v}");
+            let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
+            let v = trust_show_json_loaded(dir, &fresh, false, Ok(None));
+            assert!(v["content_hash"].is_string(), "{v}");
+        });
+    }
+
+    #[test]
+    fn config_get_uses_snapshot_targets() {
+        with_moved_target(|dir, stale| {
+            let key = config::lookup_key("allow.read").unwrap();
+            let read = || {
+                let layer = config::RepoLayer::new(Some(stale), dir);
+                config::key_json(key, None, None, Some(&layer), None)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = read();
+            assert!(
+                !before["value"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(dir.join("a")))
+            );
+            let point = |to| {
+                std::fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink(to, dir.join("link")).unwrap();
+            };
+            point("a");
+            assert!(!failed(trust_accept(
+                dir,
+                stale,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            point("b");
+            let after = read();
+            assert_eq!(after["source"], "repo");
+            assert!(
+                after["value"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(dir.join("a"))),
+                "{after}"
+            );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_has_resolved_targets() {
+        with_moved_target(|dir, stale| {
+            let value = trust_show_json_loaded(dir, stale, false, Ok(None));
+            let read = &value["proposed"][0];
+            assert_eq!(read["key"], "allow.read");
+            assert_eq!(read["approved"], false);
+            assert_eq!(
+                read["targets"],
+                serde_json::json!([{"spelling": "link", "target": dir.join("a")} ])
+            );
+        });
+    }
+
+    #[test]
+    fn trust_show_json_uses_one_approval_snapshot() {
+        with_moved_target(|dir, _| {
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let snapshot = trust::load_trust_checked(dir);
+            trust::revoke_trust(dir, &trust::ApprovedDeny::default()).unwrap();
+
+            let report = trust_show_json_loaded(dir, &loaded, false, snapshot);
+            assert_eq!(report["proposed"][0]["approved"], true);
+            assert_eq!(
+                report["recorded"]["keys"],
+                serde_json::json!(["allow.read"])
+            );
+
+            let report = trust_show_json_loaded(dir, &loaded, false, Err("unreadable".into()));
+            assert_eq!(report["proposed"][0]["approved"], false);
+            assert_eq!(report["recorded"]["error"], "unreadable");
+        });
+    }
+
+    #[test]
+    fn trust_show_json_preserves_non_utf8_target_bytes() {
+        use base64::Engine as _;
+        use std::os::unix::ffi::OsStrExt;
+
+        with_moved_target(|dir, _| {
+            let proposed = dir.join(std::ffi::OsStr::from_bytes(b"path\xff"));
+            let denied = dir.join(std::ffi::OsStr::from_bytes(b"path\xfe"));
+            // A dangling link also carries the bytes on volumes that reject
+            // creating a directory with a non-UTF-8 name.
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&proposed, dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(&denied, dir.join("old-deny")).unwrap();
+            let loaded = repo_config::load_repo_config(dir).unwrap().unwrap();
+            assert!(!failed(trust_accept(
+                dir,
+                &loaded,
+                &["allow.read".to_string()],
+                false,
+                None
+            )));
+            let mut entry = trust::load_trust(dir).unwrap();
+            entry.accepted.deny = Some(trust::ApprovedDeny {
+                paths: vec!["old-deny".into()],
+                env: vec![],
+            });
+            trust::save_trust(dir, &entry, &trust::ApprovedDeny::default()).unwrap();
+
+            let report = trust_show_json(dir);
+            let proposal = &report["proposed"][0]["targets"][0];
+            let recorded = &report["recorded"]["deny"]["targets"][0];
+            assert_eq!(proposal["target"], recorded["target"]);
+            assert_eq!(recorded, &report["recorded"]["lapsed_deny"]["targets"][0]);
+            for (shown, path) in [(proposal, proposed), (recorded, denied)] {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(shown["target_bytes"].as_str().expect("raw target bytes"))
+                    .unwrap();
+                assert_eq!(bytes, path.as_os_str().as_bytes());
+            }
+        });
     }
 
     /// A deleted or symlinked working-tree file is not the committed file.

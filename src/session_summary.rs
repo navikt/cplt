@@ -106,6 +106,10 @@ struct State {
     exit_code: Option<u8>,
     exit_reason: Option<&'static str>,
     signal: Option<i32>,
+    stop_cause: Option<&'static str>,
+    child_exit_code: Option<i32>,
+    child_signal: Option<i32>,
+    child_is_bwrap: bool,
     /// The agent process was spawned (not only the sandbox prepared).
     spawned: bool,
     /// The audit's "Session ended (exit N)" line already said the code.
@@ -159,7 +163,7 @@ pub fn path_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Drop the path (it was refused). Nothing is written afterwards.
+/// Whether the launch path was entered.
 pub fn launched() -> bool {
     with(|s| s.launched)
 }
@@ -212,6 +216,52 @@ pub fn finish(code: u8) {
         // error is already printed, so `exit_line` stays quiet.
         s.exit_reason = Some(exit_reason(s.spawned, s.signal));
     });
+}
+
+pub fn supervised_child_started(bubblewrap: bool) {
+    if bubblewrap {
+        with(|s| s.child_is_bwrap = true);
+    } else {
+        agent_spawned();
+    }
+}
+
+pub fn supervised_child_exited(code: Option<i32>, signal: Option<i32>) {
+    with(|s| {
+        s.child_exit_code = code;
+        s.child_signal = signal;
+        if !s.child_is_bwrap {
+            s.signal = signal;
+        }
+    });
+}
+
+/// Store the result from the launch owner; publish it after teardown in main.
+pub fn supervised_launch_result(code: u8) {
+    with(|s| s.exit_code = Some(code));
+}
+
+pub fn finish_supervised(stop: Option<u8>, reason: Option<&'static str>) -> u8 {
+    with(|s| {
+        let child_result = s.child_exit_code.is_some() || s.child_signal.is_some();
+        let code = if reason == Some("supervisor-lost") || !child_result {
+            stop.or(s.exit_code).unwrap_or(1)
+        } else {
+            s.exit_code.unwrap_or(1)
+        };
+        s.exit_code = Some(code);
+        s.stop_cause = reason;
+        s.exit_reason = if reason == Some("supervisor-lost")
+            || (!child_result && reason == Some("supervisor-error"))
+        {
+            reason
+        } else if s.child_is_bwrap {
+            Some("bubblewrap-supervisor")
+        } else {
+            Some(exit_reason(s.spawned, s.signal))
+        };
+        code
+    })
 }
 
 fn exit_reason(spawned: bool, signal: Option<i32>) -> &'static str {
@@ -439,6 +489,18 @@ fn render(s: &State, suffixes: &[String]) -> serde_json::Value {
     m.insert("duration_s".into(), json!(since_start().as_secs()));
     m.insert("exit_code".into(), json!(s.exit_code));
     m.insert("agent_exit_reason".into(), json!(s.exit_reason));
+    if let Some(cause) = s.stop_cause {
+        m.insert("stop_cause".into(), json!(cause));
+    }
+    if let Some(code) = s.child_exit_code {
+        m.insert("child_exit_code".into(), json!(code));
+    }
+    if let Some(signal) = s.child_signal {
+        m.insert("child_signal".into(), json!(signal));
+    }
+    if s.child_is_bwrap {
+        m.insert("child_status_source".into(), json!("bubblewrap-supervisor"));
+    }
     let net: Map<String, Value> = ["blocklist", "not-allowed", "private", "upstream-fail"]
         .iter()
         .map(|r| ((*r).to_string(), json!(s.net.get(r).copied().unwrap_or(0))))
@@ -537,7 +599,7 @@ pub fn write_if_requested() {
 }
 
 /// The one-line exit reason for a non-zero session, with the last hint shown.
-/// `None` on exit 0 and on setup failure, whose error `main` already printed.
+/// `None` on exit 0 and when a setup or supervisor failure already has a diagnostic.
 pub fn exit_line() -> Option<String> {
     with(|s| exit_line_for(s))
 }
@@ -548,7 +610,12 @@ fn exit_line_for(s: &State) -> Option<String> {
             return None;
         }
         let what = match (s.exit_reason?, s.exit_code?, s.signal) {
-            (_, 0, _) | ("sandbox-setup-failed", ..) => return None,
+            (_, 0, _) | ("sandbox-setup-failed" | "supervisor-error", ..) => return None,
+            ("supervisor-lost", ..) => Some("supervisor pipe closed".into()),
+            ("bubblewrap-supervisor", code, _) => Some(match s.child_signal {
+                Some(sig) => format!("bubblewrap supervisor killed by signal {sig}"),
+                None => format!("bubblewrap supervisor exited with code {code}"),
+            }),
             ("signal", _, Some(sig)) => Some(format!("agent killed by signal {sig}")),
             // Already said by the audit's "Session ended (exit N)" line.
             _ if s.exit_reported => None,
@@ -828,6 +895,57 @@ mod tests {
         assert_eq!(dns_host("a b\u{1b}[2K"), None);
         assert_eq!(dns_host(&"a".repeat(254)), None);
         assert_eq!(dns_host(""), None);
+    }
+
+    #[test]
+    fn supervised_wait_failure_has_no_agent_exit_status() {
+        crate::supervisor::test_hooks::isolated(
+            "session_summary::tests::supervised_wait_failure_has_no_agent_exit_status",
+            || {
+                with(|s| {
+                    *s = state();
+                    s.spawned = true;
+                });
+                assert_eq!(finish_supervised(Some(1), Some("supervisor-error")), 1);
+                with(|s| {
+                    assert_eq!(render(s, &[])["agent_exit_reason"], "supervisor-error");
+                    assert_eq!(exit_line_for(s), None);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn supervisor_error_preserves_recorded_agent_exit() {
+        crate::supervisor::test_hooks::isolated(
+            "session_summary::tests::supervisor_error_preserves_recorded_agent_exit",
+            || {
+                with(|s| *s = state());
+                supervised_child_started(false);
+                supervised_child_exited(Some(7), None);
+                supervised_launch_result(7);
+                assert_eq!(finish_supervised(Some(1), Some("supervisor-error")), 7);
+                with(|s| {
+                    assert_eq!(render(s, &[])["agent_exit_reason"], "exit");
+                    assert_eq!(
+                        exit_line_for(s).as_deref(),
+                        Some("agent exited with code 7")
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn bubblewrap_supervisor_exit_line_reports_the_child_signal() {
+        let mut s = state();
+        s.exit_reason = Some("bubblewrap-supervisor");
+        s.exit_code = Some(137);
+        s.child_signal = Some(9);
+        assert_eq!(
+            exit_line_for(&s).as_deref(),
+            Some("bubblewrap supervisor killed by signal 9")
+        );
     }
 
     #[test]

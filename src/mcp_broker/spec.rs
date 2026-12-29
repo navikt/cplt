@@ -1864,4 +1864,46 @@ pub(crate) mod tests {
         let found = load_with_gate(dir.path(), &[], &[], |_| None, false);
         assert!(found.rejected[0].reason.contains("not brokered yet"));
     }
+
+    /// #1115 item 4: `cplt mcp status` shows the gh-token spec's row from
+    /// `remote_refused`, so a drop by the session policy must reach it.
+    #[test]
+    fn drop_writable_reports_the_refused_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), gh_root().to_string()).unwrap();
+        let drop_all = |f: &mut Detected| {
+            drop_writable(f, Path::new("/nohome"), |_| Some(PathBuf::from("/w")));
+        };
+        let load = || load_with_gate(dir.path(), &[], &[], |_| None, true);
+
+        // A stdio spec dropped in the same pass is not the remote's reason.
+        let mut f = load();
+        let remote = f.remotes[0].file.display().to_string();
+        let mut stdio = f.remotes[0].clone();
+        stdio.file = PathBuf::from("/specs/stdio.json");
+        f.specs.push(stdio.clone());
+        drop_all(&mut f);
+        assert_eq!(f.rejected.len(), 2);
+        let r = f.remote_refused.expect("the dropped remote is reported");
+        assert_eq!(r.file, remote);
+        assert!(r.reason.contains("/w is writable"), "{}", r.reason);
+
+        // Only a stdio spec dropped: no remote was refused.
+        let mut f = Detected {
+            specs: vec![stdio],
+            ..Default::default()
+        };
+        drop_all(&mut f);
+        assert!(f.rejected.len() == 1 && f.remote_refused.is_none());
+
+        // A refusal from load time is kept.
+        let mut f = load();
+        f.remote_refused = Some(Rejected {
+            file: "first.json".into(),
+            reason: "r".into(),
+            fix: "f".into(),
+        });
+        drop_all(&mut f);
+        assert_eq!(f.remote_refused.unwrap().file, "first.json");
+    }
 }

@@ -190,7 +190,7 @@ pub fn cplt_state_file(home: &Path, name: &str) -> PathBuf {
 
 /// Every directory holding cplt state: the config dir (`CPLT_CONFIG` can move
 /// it), the resolved state root, and the legacy root.
-fn cplt_state_dirs(home: &Path) -> [Option<PathBuf>; 4] {
+pub(crate) fn cplt_state_dirs(home: &Path) -> [Option<PathBuf>; 4] {
     [
         config::config_dir(),
         // The XDG root even when this launch pinned state away from it.
@@ -221,6 +221,23 @@ pub fn cplt_state_ancestor_grant(home: &Path, path: &Path) -> Option<PathBuf> {
         .into_iter()
         .flatten()
         .find(|dir| canon(dir).starts_with(&resolved) || dir.starts_with(path))
+}
+
+/// The scratch base, when `path` is that directory or inside it. Links and
+/// `..` are resolved first. Every session's scratch directory is in there, so
+/// no session may be granted access to it.
+#[must_use]
+pub fn scratch_base_grant(home: &Path, path: &Path) -> Option<PathBuf> {
+    let base = crate::scratch::ScratchDir::base(home);
+    let canon = resolver(home);
+    (canon(path).starts_with(canon(&base)) || path.starts_with(&base)).then_some(base)
+}
+
+/// Whether a write grant on `path` covers the scratch base from above.
+#[must_use]
+pub fn covers_scratch_base(home: &Path, path: &Path) -> bool {
+    let canon = resolver(home);
+    canon(&crate::scratch::ScratchDir::base(home)).starts_with(canon(path))
 }
 
 /// nav-pilot's state directory, relative to `$HOME`.
@@ -1169,9 +1186,14 @@ pub fn current_uid() -> u32 {
 /// - `/run/user/<uid>/systemd` — systemd's private socket
 ///   (`.../systemd/private`), same escape without going through D-Bus.
 /// - Docker/Podman daemon sockets — socket access is effectively host root.
+/// - `/run/WSL` — WSL2's interop sockets (#1349). The kernel hands every PE
+///   binary to `/init`, which asks the server behind `/run/WSL/<pid>_interop`
+///   to start it as a Windows process. The whole directory is masked, since
+///   WSL adds a socket per session and any of them will do. WSL creates it at
+///   boot, and the call site drops it on hosts that do not have it.
 ///
 /// `allow_docker` punches through the container-runtime entries only (#155):
-/// the D-Bus and systemd masks are never lifted. On Linux `--allow-docker` was
+/// the D-Bus, systemd and WSL masks are never lifted. On Linux `--allow-docker` was
 /// previously a documented no-op; it now means three things — *do not mask
 /// the daemon sockets*, *grant Landlock read+write on them* (see
 /// [`linux_docker_socket_paths`]) so `connect(2)` still works once the kernel
@@ -1199,6 +1221,7 @@ pub fn socket_mask_paths(
         .flat_map(|d| [d.join("bus"), d.join("systemd")])
         .collect();
     paths.push(PathBuf::from("/run/dbus/system_bus_socket"));
+    paths.push(PathBuf::from("/run/WSL"));
     match docker {
         DockerAccess::Off => paths.extend(linux_docker_socket_paths(home, uid, xdg_runtime_dir)),
         DockerAccess::Rootless => {
@@ -1350,6 +1373,43 @@ pub fn linux_podman_state_dirs(
         PathBuf::from("/var/run/libpod"),
     ];
     drop_rootful_overlaps(home, uid, &rootful, dirs)
+}
+
+/// The store lock directory pnpm 12 keeps in `$XDG_RUNTIME_DIR` (#1347), or
+/// nothing.
+///
+/// Only that one. pnpm's `pnpm-dir-locks-<uid>` next to it also guards host
+/// resources outside the store, such as the global bin directory, and pnpm
+/// works without it.
+///
+/// Granted rather than redirected: host pnpm uses the same store, and the two
+/// exclude each other only through the same lock files. Nothing when pnpm
+/// itself would not use the runtime dir (its `secure_user_lock_dir` then takes
+/// `/tmp`), so `XDG_RUNTIME_DIR=/run` or a shared dir grants nothing.
+///
+/// Resolved, because the rule is opened without following symlinks. An entry
+/// that is not the user's own real directory is left out: an earlier session
+/// may have put it there.
+pub fn linux_pnpm_lock_dirs(uid: u32, xdg_runtime_dir: Option<&Path>) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(root) = xdg_runtime_dir
+        .filter(|p| p.is_absolute())
+        .and_then(|p| p.canonicalize().ok())
+    else {
+        return Vec::new();
+    };
+    let usable = root
+        .metadata()
+        .is_ok_and(|m| m.uid() == uid && m.mode() & 0o300 == 0o300 && m.mode() & 0o022 == 0);
+    if !usable {
+        return Vec::new();
+    }
+    let dir = root.join(format!("pnpm-store-operation-locks-{uid}"));
+    let ours = match dir.symlink_metadata() {
+        Ok(m) => m.is_dir() && m.uid() == uid,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if ours { vec![dir] } else { Vec::new() }
 }
 
 /// Drop every candidate that equals, contains or sits under a rootful, Docker
@@ -2917,19 +2977,14 @@ pub const HOME_TOOL_DIRS: &[HomeToolDir] = &[
         write: true,
     },
     HomeToolDir {
-        path: ".gradle/daemon",
-        process_exec: false,
-        map_exec: true,
-        write: true,
-    },
-    HomeToolDir {
         path: ".gradle/.tmp",
         process_exec: false,
         map_exec: true,
         write: true,
     },
     // Measured with Gradle 8.14.8, `gradle build test` with forked javac and
-    // test workers in a fresh GRADLE_USER_HOME: these two plus the five above.
+    // test workers in a fresh GRADLE_USER_HOME: these two, the four above, and
+    // `daemon/`, which `gradle_daemon_dirs` keeps for the host.
     HomeToolDir {
         path: ".gradle/notifications",
         process_exec: false,
@@ -3132,8 +3187,8 @@ pub const HOME_TOOL_DIRS: &[HomeToolDir] = &[
 /// (`~/.gradle`, `~/.m2`, `~/.npm`, ...) and those children.
 ///
 /// Runs in the parent before launch. A sandboxed build cannot create them
-/// itself any more, and the backends skip grants for missing paths. Only
-/// one level is created, and `create_dir` does not follow a final symlink.
+/// itself any more, and the backends skip grants for missing paths. A symlink
+/// at any component stops creation.
 ///
 /// With `sandbox.readonly_host_tool_paths` on, the [`HOST_TOOL_RO_OVERLAYS`]
 /// are created the same way, because Bubblewrap can only bind a path that
@@ -3141,10 +3196,30 @@ pub const HOME_TOOL_DIRS: &[HomeToolDir] = &[
 /// gets no pin, so a staged directory renamed into its place would bring the
 /// read-only children with it.
 pub fn ensure_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) {
-    split_tool_dirs(home, readonly_host_tool_paths, &mut |p| {
-        let _ = std::fs::create_dir(p);
-        p.is_dir()
-    });
+    split_tool_dirs(home, readonly_host_tool_paths, None);
+}
+
+/// `daemon/` in the Gradle user home: `~/.gradle`, and `$GRADLE_USER_HOME`
+/// when it is somewhere else.
+///
+/// It is state of the Gradle daemons started outside the sandbox, so the
+/// sandbox gets neither read nor write there, whatever the user grants around
+/// it. Gradle in the sandbox keeps its own registry (`sandbox_env`).
+#[must_use]
+pub fn gradle_daemon_dirs(home: &Path) -> Vec<PathBuf> {
+    gradle_daemon_dirs_in(home, &crate::gradle_init::gradle_user_home(home))
+}
+
+fn gradle_daemon_dirs_in(home: &Path, user_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".gradle/daemon")];
+    if let Ok(user_home) = std::path::absolute(user_home) {
+        // Resolved: directory setup refuses a symlink on the way.
+        let dir = crate::config::canonicalize_deepest(&user_home).join("daemon");
+        if dir != crate::config::canonicalize_deepest(&home.join(".gradle")).join("daemon") {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// The dirs [`ensure_split_tool_dirs`] would create, without creating any.
@@ -3152,42 +3227,31 @@ pub fn ensure_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) {
 /// grants them only once they exist (#1227).
 pub fn missing_split_tool_dirs(home: &Path, readonly_host_tool_paths: bool) -> Vec<PathBuf> {
     let mut missing = Vec::new();
-    split_tool_dirs(home, readonly_host_tool_paths, &mut |p| {
-        if p.is_dir() {
-            return true;
-        }
-        // Something that is not a dir blocks the real create too.
-        if p.symlink_metadata().is_ok() {
-            return false;
-        }
-        // `create_dir` makes one level: the parent must exist, or be planned.
-        let parent_ok = p
-            .parent()
-            .is_some_and(|d| d.is_dir() || missing.iter().any(|m| m == d));
-        if !parent_ok {
-            return false;
-        }
-        if !missing.iter().any(|m| m == p) {
-            missing.push(p.to_path_buf());
-        }
-        true
-    });
+    split_tool_dirs(home, readonly_host_tool_paths, Some(&mut missing));
     missing
 }
 
-/// Walks the dirs to create; `mk` creates one (or plans it) and says whether
-/// it is a dir afterwards.
-fn split_tool_dirs(home: &Path, readonly_host_tool_paths: bool, mk: &mut dyn FnMut(&Path) -> bool) {
-    let overlays = HOST_TOOL_RO_OVERLAYS
-        .iter()
-        .filter(|_| readonly_host_tool_paths);
-    for (child, overlay) in HOME_TOOL_DIRS
-        .iter()
-        .filter(|d| d.write)
-        .map(|d| (d.path, false))
-        .chain(overlays.map(|p| (*p, true)))
-    {
-        let Some((parent, _)) = child.rsplit_once('/') else {
+fn split_tool_dirs(
+    home: &Path,
+    readonly_host_tool_paths: bool,
+    mut missing: Option<&mut Vec<PathBuf>>,
+) {
+    let mut warned = std::collections::HashSet::new();
+    let mut visit = |path: &Path, create_levels| {
+        let dry_run = missing.is_some();
+        let mut at = PathBuf::from("/");
+        if let Err(e) = walk_split_tool_dir(path, create_levels, missing.as_deref_mut(), &mut at)
+            && !dry_run
+            && warned.insert(at.clone())
+        {
+            crate::ui::warn(&format!(
+                "Skipping tool directory setup at {}: {e}",
+                at.to_string_lossy().escape_debug()
+            ));
+        }
+    };
+    for child in HOME_TOOL_DIRS.iter().filter(|d| d.write) {
+        let Some((parent, _)) = child.path.rsplit_once('/') else {
             continue;
         };
         let Some(root) = HOME_TOOL_DIRS.iter().find(|d| d.path == parent) else {
@@ -3195,42 +3259,109 @@ fn split_tool_dirs(home: &Path, readonly_host_tool_paths: bool, mk: &mut dyn FnM
         };
         // A read-only root is created too: the sandbox can no longer create
         // it, and a first `npm install` on a fresh machine would fail.
-        let parent_ok = if !root.write || overlay {
-            mk(&home.join(parent))
-        } else {
-            home.join(parent).is_dir()
-        };
-        if parent_ok {
-            mk(&home.join(child));
+        visit(&home.join(child.path), if root.write { 1 } else { 2 });
+    }
+    // Bubblewrap can only mask a directory that exists at launch.
+    for dir in gradle_daemon_dirs(home) {
+        let ours = dir.starts_with(home.join(".gradle"));
+        if ours || dir.parent().is_some_and(Path::is_dir) {
+            visit(&dir, if ours { 2 } else { 1 });
         }
     }
     // Bubblewrap skips a missing path, so every keyed overlay must exist.
-    // One component at a time; a symlinked component stops the walk.
     if readonly_host_tool_paths {
         for path in host_tool_ro_overlay_paths(home) {
-            let Ok(rel) = path.strip_prefix(home) else {
-                // Under an external `XDG_*` dir: only the last level.
-                if path
-                    .parent()
-                    .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-                {
-                    mk(&path);
-                }
-                continue;
-            };
-            let mut cur = home.to_path_buf();
-            for c in rel.components() {
-                cur.push(c);
-                let ok = match cur.symlink_metadata() {
-                    Ok(m) => m.is_dir(),
-                    Err(_) => mk(&cur),
-                };
-                if !ok {
-                    break;
-                }
-            }
+            // For an external XDG path, only create the last level.
+            let create_levels = path.strip_prefix(home).map_or(1, |rel| {
+                rel.components()
+                    .rev()
+                    .take_while(|c| matches!(c, Component::Normal(_)))
+                    .count()
+            });
+            visit(&path, create_levels);
         }
     }
+}
+
+/// Walk from `/` without following symlinks. Create relative to the open parent
+/// so replacing a checked path with a symlink cannot redirect the write.
+fn walk_split_tool_dir(
+    path: &Path,
+    create_levels: usize,
+    missing: Option<&mut Vec<PathBuf>>,
+    at: &mut PathBuf,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let create_from = parts.clone().count().saturating_sub(create_levels);
+    let mut dir = open_split_tool_dir(libc::AT_FDCWD, c"/")?;
+    let mut parts = parts.enumerate();
+    while let Some((i, part)) = parts.next() {
+        at.push(part);
+        let name = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        dir = match open_split_tool_dir(dir.as_raw_fd(), &name) {
+            Ok(next) => next,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if i < create_from {
+                    return Ok(());
+                }
+                if let Some(missing) = missing {
+                    for path in std::iter::once(at.clone()).chain(parts.map(|(_, part)| {
+                        at.push(part);
+                        at.clone()
+                    })) {
+                        if !missing.contains(&path) {
+                            missing.push(path);
+                        }
+                    }
+                    return Ok(());
+                }
+                // SAFETY: `dir` is live and `name` is a single C string component.
+                if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+                // Another launch may have created it; only a plain directory counts.
+                open_split_tool_dir(dir.as_raw_fd(), &name)?
+            }
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(())
+}
+
+fn open_split_tool_dir(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // Traversing a directory needs search permission, not read permission.
+    #[cfg(target_os = "linux")]
+    let search = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    let search = libc::O_SEARCH;
+    // SAFETY: `name` is NUL-terminated and the caller holds `dirfd` (or uses AT_FDCWD).
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            search | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh descriptor owned by this function.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 /// Read-only twins of the writable [`HOME_TOOL_DIRS`] entries that
@@ -3676,11 +3807,6 @@ pub const HOST_EXEC_TOOL_PATHS: &[HostExecPath] = &[
         path: ".gradle/native",
         host_use: "native-platform JNI libraries a host Gradle loads into its JVM",
         handling: HostExec::Gap("Gradle extracts them on first run"),
-    },
-    HostExecPath {
-        path: ".gradle/daemon",
-        host_use: "daemon registry and logs; a host client only talks to a daemon it can reach",
-        handling: HostExec::Gap("every build writes daemon state"),
     },
     HostExecPath {
         path: ".gradle/.tmp",
@@ -6688,19 +6814,47 @@ mod tests {
                 );
             }
         }
+        let home = tempfile::tempdir().unwrap();
+        let overlays = host_tool_ro_overlays(home.path(), true);
         for r in HOST_EXEC_APP_DIRS {
             let a = APP_DIRS
                 .iter()
                 .find(|a| a.application == r.application)
                 .unwrap();
-            if matches!(r.handling, HostExec::ReadOnly) {
-                for k in r.kinds {
-                    assert!(
-                        !a.write.contains(k),
-                        "{} {k:?} is host-executed but writable",
-                        r.application
-                    );
+            match r.handling {
+                HostExec::ReadOnly => {
+                    for k in r.kinds {
+                        assert!(
+                            !a.write.contains(k),
+                            "{} {k:?} is host-executed but writable",
+                            r.application
+                        );
+                    }
                 }
+                HostExec::Keyed(_) => {
+                    let paths: Vec<PathBuf> = r
+                        .kinds
+                        .iter()
+                        .filter_map(|k| {
+                            k.resolve(a.qualifier, a.organization, a.application, home.path())
+                        })
+                        .collect();
+                    assert!(
+                        !paths.is_empty(),
+                        "{} {:?} is keyed but resolves to no overlay path",
+                        r.application,
+                        r.kinds
+                    );
+                    for p in &paths {
+                        assert!(
+                            overlays.contains(p),
+                            "{} overlay {} missing from host_tool_ro_overlays",
+                            r.application,
+                            p.display()
+                        );
+                    }
+                }
+                HostExec::Gap(_) => {}
             }
         }
         for o in HOST_TOOL_RO_OVERLAYS {
@@ -6911,7 +7065,6 @@ mod tests {
                 ".gradle/caches",
                 ".gradle/wrapper",
                 ".gradle/native",
-                ".gradle/daemon",
                 ".gradle/.tmp",
                 ".gradle/notifications",
                 ".gradle/workers"
@@ -6921,13 +7074,55 @@ mod tests {
         assert_eq!(writable(".yarn"), [".yarn/berry"]);
     }
 
+    #[test]
+    fn gradle_daemon_dirs_cover_a_relocated_user_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let default = home.join(".gradle/daemon");
+        assert_eq!(
+            gradle_daemon_dirs_in(&home, &home.join(".gradle")),
+            std::slice::from_ref(&default)
+        );
+        // A link back to the default is not a second directory.
+        std::fs::create_dir(home.join(".gradle")).unwrap();
+        std::os::unix::fs::symlink(home.join(".gradle"), home.join("link")).unwrap();
+        assert_eq!(
+            gradle_daemon_dirs_in(&home, &home.join("link")),
+            std::slice::from_ref(&default)
+        );
+        assert_eq!(
+            gradle_daemon_dirs_in(&home, &home.join("other")),
+            [default, home.join("other/daemon")]
+        );
+    }
+
+    /// Bubblewrap masks only what exists, so a launch makes the directory, but
+    /// never the relocated user home itself.
+    #[test]
+    fn ensure_split_tool_dirs_creates_the_gradle_daemon_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let guh = home.join("guh");
+        crate::with_env_lock_no_xdg(|| {
+            temp_env::with_var("GRADLE_USER_HOME", Some(&guh), || {
+                ensure_split_tool_dirs(&home, false);
+                assert!(home.join(".gradle/daemon").is_dir());
+                assert!(!guh.exists());
+                std::fs::create_dir(&guh).unwrap();
+                ensure_split_tool_dirs(&home, false);
+                assert!(guh.join("daemon").is_dir());
+            });
+        });
+    }
+
     /// `cplt check` lists what a launch would create, writing nothing (#1227).
     #[test]
     fn missing_split_tool_dirs_lists_what_ensure_creates_without_creating() {
         crate::with_env_lock_no_xdg(|| {
             for ro in [false, true] {
                 let tmp = tempfile::tempdir().unwrap();
-                let h = tmp.path();
+                let home = tmp.path().canonicalize().unwrap();
+                let h = home.as_path();
                 std::fs::create_dir(h.join(".gradle")).unwrap();
                 let missing = missing_split_tool_dirs(h, ro);
                 assert!(missing.iter().any(|p| p == &h.join(".m2/repository")));
@@ -6955,9 +7150,52 @@ mod tests {
     }
 
     #[test]
+    fn ensure_split_tool_dirs_does_not_follow_symlinked_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let target = root.join("target");
+        let xdg = root.join("linked-xdg");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(target.join("share")).unwrap();
+        for link in [home.join(".nuget"), home.join(".gradle"), xdg.clone()] {
+            std::os::unix::fs::symlink(&target, link).unwrap();
+        }
+        let data = xdg.join("share");
+        temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("XDG_CACHE_HOME", Some(home.join(".cache").as_os_str())),
+                ("XDG_DATA_HOME", Some(data.as_os_str())),
+            ],
+            || {
+                let missing = missing_split_tool_dirs(&home, true);
+                ensure_split_tool_dirs(&home, true);
+                let mut entries = std::fs::read_dir(&target).unwrap();
+                assert_eq!(entries.next().unwrap().unwrap().file_name(), "share");
+                assert!(entries.next().is_none());
+                assert!(
+                    std::fs::read_dir(target.join("share"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+                );
+                for dir in [home.join(".gradle"), home.join(".nuget"), data.clone()] {
+                    assert!(
+                        !missing.iter().any(|p| p.starts_with(&dir)),
+                        "{}",
+                        dir.display()
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
     fn ensure_split_tool_dirs_creates_children_of_existing_roots_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let h = tmp.path();
+        let home = tmp.path().canonicalize().unwrap();
+        let h = home.as_path();
         std::fs::create_dir(h.join(".gradle")).unwrap();
         // A symlink planted where a child goes is left alone, not followed.
         std::fs::create_dir(h.join("elsewhere")).unwrap();
@@ -7003,6 +7241,7 @@ mod tests {
             "/run/podman",
             "/fake/user/.docker/desktop/docker.sock",
             "/run/user/1000/bus",
+            "/run/WSL",
         ] {
             assert!(
                 rootless.contains(&PathBuf::from(kept)),
@@ -7054,6 +7293,82 @@ mod tests {
                 "{xdg}/libpod is rootful Podman's"
             );
         }
+    }
+
+    /// #1347: only the store lock dir, never `pnpm-dir-locks`, and only where
+    /// pnpm itself would use the runtime dir; anywhere else it takes `/tmp`.
+    #[test]
+    fn pnpm_lock_dirs_need_a_runtime_dir_pnpm_accepts() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let uid = current_uid();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("run");
+        std::fs::create_dir(&root).unwrap();
+        let mode = |m| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o700);
+        let expected = [root.join(format!("pnpm-store-operation-locks-{uid}"))];
+        assert_eq!(linux_pnpm_lock_dirs(uid, Some(&root)), expected);
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(
+            linux_pnpm_lock_dirs(uid, Some(&link)),
+            expected,
+            "a linked runtime dir is granted at its real path"
+        );
+
+        let none = |xdg: Option<&Path>, why: &str| {
+            assert!(linux_pnpm_lock_dirs(uid, xdg).is_empty(), "{why}");
+        };
+        none(None, "unset");
+        none(Some(Path::new("src")), "relative");
+        none(Some(&root.join("missing")), "missing");
+        assert!(
+            linux_pnpm_lock_dirs(uid + 1, Some(&root)).is_empty(),
+            "owned by another user"
+        );
+        let file = base.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        none(Some(&file), "a file");
+        for m in [0o720, 0o702, 0o500, 0o600] {
+            mode(m);
+            none(Some(&root), &format!("mode {m:o}"));
+        }
+        mode(0o700);
+    }
+
+    /// An earlier session can write to the lock dir's name only if something
+    /// else granted it, but whatever sits there must not carry the grant away.
+    #[test]
+    fn pnpm_lock_dirs_skip_an_entry_that_is_not_a_real_dir() {
+        let uid = current_uid();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let store = root.join(format!("pnpm-store-operation-locks-{uid}"));
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let none = |why: &str| {
+            assert!(linux_pnpm_lock_dirs(uid, Some(&root)).is_empty(), "{why}");
+        };
+
+        std::os::unix::fs::symlink(&target, &store).unwrap();
+        none("symlink to a dir");
+        std::fs::remove_file(&store).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), &store).unwrap();
+        none("dangling symlink");
+        std::fs::remove_file(&store).unwrap();
+        std::fs::write(&store, "").unwrap();
+        none("file");
+        std::fs::remove_file(&store).unwrap();
+        let c = std::ffi::CString::new(store.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        none("FIFO");
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        assert_eq!(linux_pnpm_lock_dirs(uid, Some(&root)), [store]);
     }
 
     /// The banner must not claim rootful sockets are masked when nothing

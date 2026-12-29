@@ -345,6 +345,264 @@ fn submodule_content_filter_does_not_execute_in_parent() {
     );
 }
 
+/// Turn `f.repo` into a partial clone whose promisor remote is `url`, and
+/// delete the loose blob behind `HEAD:.cplt.toml`, so reading it makes git
+/// lazily fetch the object from that remote.
+fn make_promisor_with_missing_config_blob(f: &Fixture, url: &str) {
+    for (key, value) in [
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", url),
+    ] {
+        assert!(git(&f.repo, &["config", key, value]), "git config {key}");
+    }
+    let out = git_cmd(&f.repo)
+        .args(["rev-parse", "HEAD:.cplt.toml"])
+        .output()
+        .expect("git rev-parse");
+    assert!(out.status.success());
+    let oid = String::from_utf8(out.stdout).unwrap();
+    let oid = oid.trim();
+    let loose = f.repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    std::fs::remove_file(&loose).expect("the fixture's objects are loose");
+}
+
+/// The parent reads the committed `.cplt.toml` with `git cat-file`. In a
+/// partial clone a missing object makes git fetch it from the promisor remote,
+/// and `remote.<name>.uploadpack` names the program that fetch runs. Lazy
+/// fetches are off and every transport is refused, so nothing runs.
+#[test]
+fn promisor_uploadpack_is_not_executed_by_the_repo_config_load() {
+    let Some(f) = fixture() else {
+        eprintln!("skipping: git unavailable");
+        return;
+    };
+    make_promisor_with_missing_config_blob(&f, &f.repo.display().to_string());
+    set_key(&f, "remote.origin.uploadpack");
+    assert!(git(&f.repo, &["config", "protocol.file.allow", "always"]));
+
+    let _ = cplt::repo_config::load_repo_config(&f.repo);
+    let out = cplt::git::output(&f.repo, &["cat-file", "blob", "HEAD:.cplt.toml"]);
+
+    assert!(
+        !f.marker.exists(),
+        "remote.origin.uploadpack payload executed in the parent process"
+    );
+    assert!(
+        out.is_some_and(|o| !o.status.success()),
+        "the missing blob must stay missing, not be fetched"
+    );
+}
+
+/// The same lazy fetch through an `ext::` URL, which the repository's own
+/// `protocol.ext.allow` would enable: the transport itself is the command.
+#[test]
+fn promisor_ext_transport_is_not_executed_by_the_repo_config_load() {
+    let Some(f) = fixture() else {
+        eprintln!("skipping: git unavailable");
+        return;
+    };
+    let url = format!("ext::{} %S", f.payload.display());
+    make_promisor_with_missing_config_blob(&f, &url);
+    assert!(git(&f.repo, &["config", "protocol.ext.allow", "always"]));
+
+    let _ = cplt::repo_config::load_repo_config(&f.repo);
+
+    assert!(
+        !f.marker.exists(),
+        "ext:: transport payload executed in the parent process"
+    );
+}
+
+/// An executable script at `dir/name` that creates `marker` and fails.
+fn plant(dir: &Path, name: &str, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Run `cmd` in its own process group and kill the whole group after 10 s.
+/// With a guard reverted, a lazy fetch hands the payload a protocol it never
+/// speaks and would wait forever; the test must fail, not hang, and must not
+/// read a killed git as a refused one.
+fn run_bounded(mut cmd: std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let pgid = libc::pid_t::try_from(child.id()).unwrap();
+            // SAFETY: plain syscall on the group this test created.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            panic!("git was killed after 10 s: a hang is not a refusal");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `git --version` of the git under test, [`cplt::git::trusted_git`], as
+/// (major, minor).
+fn git_version() -> Option<(u32, u32)> {
+    let out = cplt::git::command(Path::new("/"), &["--version"])?
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut parts = text.split_whitespace().nth(2)?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// An empty `GIT_ALLOW_PROTOCOL` is a list holding the empty name, and `::foo`
+/// asks for the remote helper named `""`, so git ran `git-remote-` from
+/// `PATH`. The allowlist must refuse it on its own: lazy fetch is left on (as
+/// on git before 2.44) and the planted helper is put back on `PATH`, so no
+/// other guard can be what stopped it.
+#[test]
+fn an_empty_helper_name_is_not_an_allowed_transport() {
+    let Some(f) = fixture() else {
+        eprintln!("skipping: git unavailable");
+        return;
+    };
+    let bin = f.repo.parent().unwrap().join("helper-bin");
+    plant(&bin, "git-remote-", &f.marker);
+    let mut cmd = cplt::git::command(&f.repo, &["ls-remote", "::foo"]).unwrap();
+    cmd.env_remove("GIT_NO_LAZY_FETCH").env(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.display(),
+            cplt::git::TRUSTED_BIN_DIRS.join(":")
+        ),
+    );
+    run_bounded(cmd);
+    assert!(!f.marker.exists(), "git-remote- ran in the parent process");
+}
+
+/// The promisor lazy fetch on git that ignores `GIT_NO_LAZY_FETCH` (before
+/// 2.44, simulated by clearing it), with the repository's own
+/// `protocol.file.allow=always`, which beats the `-c protocol.allow=never`
+/// default. Only `GIT_ALLOW_PROTOCOL` stands between it and the payload.
+#[test]
+fn promisor_uploadpack_is_refused_by_the_allowlist_alone() {
+    let Some(f) = fixture() else {
+        eprintln!("skipping: git unavailable");
+        return;
+    };
+    make_promisor_with_missing_config_blob(&f, &f.repo.display().to_string());
+    set_key(&f, "remote.origin.uploadpack");
+    assert!(git(&f.repo, &["config", "protocol.file.allow", "always"]));
+    let mut cmd = cplt::git::command(&f.repo, &["cat-file", "blob", "HEAD:.cplt.toml"]).unwrap();
+    cmd.env_remove("GIT_NO_LAZY_FETCH");
+    run_bounded(cmd);
+    assert!(
+        !f.marker.exists(),
+        "remote.origin.uploadpack payload executed in the parent process"
+    );
+}
+
+/// `remote.origin.vcs=/` names the one helper `GIT_ALLOW_PROTOCOL=/` passes,
+/// and git runs `git remote-/`. With no such program, git would fall through
+/// to an alias the repository defines: `[alias "remote-/"] command`, or a near
+/// name under `help.autocorrect`. Lazy fetch is left on, as on git before
+/// 2.44.
+#[test]
+fn a_vcs_helper_alias_is_not_run_by_a_lazy_fetch() {
+    for (key, value) in [
+        ("alias.remote-/.command", None),
+        ("alias.remote-a", Some("help.autocorrect")),
+    ] {
+        let Some(f) = fixture() else {
+            eprintln!("skipping: git unavailable");
+            return;
+        };
+        make_promisor_with_missing_config_blob(&f, "x");
+        assert!(git(&f.repo, &["config", "remote.origin.vcs", "/"]));
+        let payload = format!("!{}", f.payload.display());
+        assert!(git(&f.repo, &["config", key, &payload]));
+        if let Some(autocorrect) = value {
+            assert!(git(&f.repo, &["config", autocorrect, "-1"]));
+        }
+        let mut cmd =
+            cplt::git::command(&f.repo, &["cat-file", "blob", "HEAD:.cplt.toml"]).unwrap();
+        cmd.env_remove("GIT_NO_LAZY_FETCH");
+        run_bounded(cmd);
+        assert!(!f.marker.exists(), "{key} ran in the parent process");
+    }
+}
+
+/// The other half: with a transport allowed, `GIT_NO_LAZY_FETCH` alone keeps
+/// the missing object from being fetched (git 2.44 and later).
+#[test]
+fn lazy_fetch_is_off_even_when_a_transport_is_allowed() {
+    let Some(f) = fixture() else {
+        eprintln!("skipping: git unavailable");
+        return;
+    };
+    if git_version().is_none_or(|v| v < (2, 44)) {
+        eprintln!("skipping: git before 2.44 ignores GIT_NO_LAZY_FETCH");
+        return;
+    }
+    make_promisor_with_missing_config_blob(&f, &f.repo.display().to_string());
+    set_key(&f, "remote.origin.uploadpack");
+    assert!(git(&f.repo, &["config", "protocol.file.allow", "always"]));
+    let mut cmd = cplt::git::command(&f.repo, &["cat-file", "blob", "HEAD:.cplt.toml"]).unwrap();
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    run_bounded(cmd);
+    assert!(
+        !f.marker.exists(),
+        "remote.origin.uploadpack payload executed in the parent process"
+    );
+}
+
+/// Child half of `the_shared_path_keeps_the_callers_path`: runs with the
+/// `PATH` the parent gives it, as cplt inherits one from the user's shell.
+#[test]
+#[ignore = "run by the_shared_path_keeps_the_callers_path"]
+fn callers_path_child() {
+    let Some(dir) = std::env::var_os("CPLT_TEST_HELPER_DIR") else {
+        return;
+    };
+    let cmd = cplt::git::command(Path::new(&dir), &["cplt-probe"]).unwrap();
+    run_bounded(cmd);
+}
+
+/// Parent-side git keeps the caller's `PATH`: a user-global filter such as
+/// git-lfs installed outside the trusted bin dirs (mise, nix, ~/.local/bin)
+/// must still be found. Pinning it broke `git diff --numstat` in the audit
+/// (`git-lfs: command not found`). A dashed `git-cplt-probe` stands in.
+#[test]
+fn the_shared_path_keeps_the_callers_path() {
+    let Some(f) = fixture() else {
+        eprintln!("skipping: git unavailable");
+        return;
+    };
+    let bin = f.repo.parent().unwrap().join("user-bin");
+    plant(&bin, "git-cplt-probe", &f.marker);
+    #[allow(clippy::disallowed_methods)] // this test binary, by absolute path
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "callers_path_child"])
+        .env("CPLT_TEST_HELPER_DIR", &f.repo)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the child did not run: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(f.marker.exists(), "git-cplt-probe was not found on PATH");
+}
+
 /// A `git` (or `xcrun`) planted on `PATH` never runs in the parent, now that
 /// macOS resolves past the xcrun shim once per process (#666). The committed
 /// `[deny]` path showing up in the profile proves the parent did run git: it
@@ -776,4 +1034,213 @@ fn writing_the_remote_head_symref_is_blocked_on_both_ref_backends() {
             "{format}: the read form must stay allowed"
         );
     }
+}
+
+/// A filter the user defines globally, `filter.<name>.clean = <program>`,
+/// with the program found on `PATH` in `bin` (it writes the fixture marker),
+/// and a repository routing every file through it. `HOME` is the scratch dir.
+fn global_filter_fixture(name: &str, layout: &str) -> Option<(Fixture, PathBuf)> {
+    let f = fixture()?;
+    let home = f.repo.parent().unwrap().join("home");
+    std::fs::create_dir_all(home.join(".config/git")).unwrap();
+    let filter = format!("[filter \"{name}\"]\n\tclean = cplt-filter-probe\n\trequired = true\n");
+    let extra = home.join("extra.gitconfig");
+    let gitconfig = match layout {
+        "include" => format!("[include]\n\tpath = {}\n", extra.display()),
+        "includeif" => format!(
+            "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+            std::fs::canonicalize(&f.repo).unwrap().display(),
+            extra.display()
+        ),
+        // git reads both; ~/.gitconfig existing must not hide the XDG file.
+        "xdg" => {
+            std::fs::write(home.join(".config/git/config"), &filter).unwrap();
+            "[user]\n\tname = t\n".to_owned()
+        }
+        "onbranch" => format!(
+            "[includeIf \"onbranch:evil\"]\n\tpath = {}\n",
+            extra.display()
+        ),
+        // A config git cannot parse: the filter list cannot be read.
+        "broken" => "[filter \"lfs\"\n".to_owned(),
+        _ => filter.clone(),
+    };
+    std::fs::write(&extra, &filter).unwrap();
+    std::fs::write(home.join(".gitconfig"), gitconfig).unwrap();
+    let bin = f.repo.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let probe = bin.join("cplt-filter-probe");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\n: > '{}'\nexec cat\n", f.marker.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(f.repo.join(".gitattributes"), format!("* filter={name}\n")).unwrap();
+    assert!(git(&f.repo, &["add", "-A"]));
+    assert!(git(&f.repo, &["commit", "-qm", "attrs"]));
+    Some((f, bin))
+}
+
+/// Child half of the global-filter tests: runs in a fresh process, so the
+/// once-per-process read of the global config sees this test's `HOME`.
+#[test]
+#[ignore = "run by the global filter tests"]
+fn global_filter_child() {
+    let Some(repo) = std::env::var_os("CPLT_TEST_REPO") else {
+        return;
+    };
+    let repo = PathBuf::from(repo);
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("refused") {
+        assert!(
+            cplt::git::command(&repo, &["status", "--porcelain"]).is_none(),
+            "a git query ran although its filters could not be listed"
+        );
+        return;
+    }
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("onbranch") {
+        // First query on `main`, where the filter is not defined; then the
+        // agent moves HEAD to the branch that switches it on.
+        let status = || {
+            let cmd = cplt::git::command(&repo, &["status", "--porcelain"]).unwrap();
+            cplt::git::output_bounded(cmd, cplt::git::GIT_TIMEOUT).unwrap();
+        };
+        std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+        status();
+        assert!(git(&repo, &["symbolic-ref", "HEAD", "refs/heads/evil"]));
+        std::fs::write(repo.join("data.txt"), "before\nafter\nmore\n").unwrap();
+        status();
+        return;
+    }
+    if std::env::var("CPLT_TEST_MODE").as_deref() == Ok("audit") {
+        {
+            let _ = cplt::audit::run(
+                &repo,
+                &[],
+                &[],
+                &[],
+                cplt::audit::AuditMode::Enabled,
+                "",
+                || {
+                    std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+                    0
+                },
+                || None,
+            );
+        }
+    } else {
+        {
+            std::fs::write(repo.join("data.txt"), "before\nafter\n").unwrap();
+            let cmd = cplt::git::command(&repo, &["status", "--porcelain"]).unwrap();
+            let out = cplt::git::output_bounded(cmd, cplt::git::GIT_TIMEOUT).unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("data.txt"),
+                "status lost the change: {out:?}"
+            );
+        }
+    }
+}
+
+fn run_global_filter_child(name: &str, mode: &str) -> Option<Fixture> {
+    run_filter_child(name, mode, "plain")
+}
+
+fn run_filter_child(name: &str, mode: &str, layout: &str) -> Option<Fixture> {
+    let (f, bin) = global_filter_fixture(name, layout)?;
+    let home = f.repo.parent().unwrap().join("home");
+    #[allow(clippy::disallowed_methods)] // this test binary, by absolute path
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "global_filter_child"])
+        .env("CPLT_TEST_REPO", &f.repo)
+        .env("CPLT_TEST_MODE", mode)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CEILING_DIRECTORIES", f.repo.parent().unwrap())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the child failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(f)
+}
+
+/// A user-global filter command resolves through `PATH`, which may hold a
+/// directory the agent can write. The audit's `git diff` must not run it.
+#[test]
+fn a_global_filter_is_not_run_by_the_audit() {
+    let Some(f) = run_global_filter_child("lfs", "audit") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter ran in the audit");
+}
+
+#[test]
+fn a_global_filter_is_not_run_by_git_status() {
+    let Some(f) = run_global_filter_child("lfs", "status") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter ran in git status");
+}
+
+/// A filter name with a dot and an `=` must still be neutralised: `-c`
+/// would split it at the `=`.
+#[test]
+fn a_global_filter_with_an_odd_name_is_not_run() {
+    let Some(f) = run_global_filter_child("a.b=c", "status") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "global filter with an odd name ran");
+}
+
+/// Filters git sees through `include.path`, the XDG config next to an
+/// existing `~/.gitconfig`, and `includeIf "gitdir:"` for this repository.
+#[test]
+fn a_filter_from_an_included_file_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "include") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "included filter ran");
+}
+
+#[test]
+fn a_filter_from_the_xdg_config_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "xdg") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "XDG filter ran");
+}
+
+#[test]
+fn a_filter_behind_include_if_gitdir_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "audit", "includeif") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "includeIf filter ran");
+}
+
+/// When the filter list cannot be read, the query is refused, not run with
+/// filters left on.
+#[test]
+fn an_unreadable_filter_list_refuses_the_query() {
+    let Some(f) = run_filter_child("lfs", "refused", "broken") else {
+        return;
+    };
+    assert!(!f.marker.exists());
+}
+
+/// `includeIf "onbranch:"` turns a filter on when the agent moves `HEAD`: a
+/// listing taken before the switch must not be reused after it.
+#[test]
+fn a_filter_switched_on_by_a_branch_change_is_not_run() {
+    let Some(f) = run_filter_child("lfs", "onbranch", "onbranch") else {
+        return;
+    };
+    assert!(!f.marker.exists(), "onbranch filter ran after HEAD moved");
 }

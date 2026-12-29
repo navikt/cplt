@@ -126,7 +126,7 @@ jobs:
 
       - name: Build release binary
         run: |
-          CPLT_LONG_VERSION="${{ needs.version.outputs.version }}" cargo build --release --target ${{ matrix.target }}
+          CPLT_LONG_VERSION="${{ needs.version.outputs.version }}" cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package
         run: |
@@ -321,7 +321,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Create release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # ratchet:softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # ratchet:softprops/action-gh-release@v3.1.1
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           target_commitish: ${{ needs.version.outputs.sha }}

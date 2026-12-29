@@ -17,7 +17,7 @@ mod tests {
     fn project() -> tempfile::TempDir {
         let project = tempfile::Builder::new()
             .prefix(".cplt-e2e-network-")
-            .tempdir_in(std::env::current_dir().unwrap())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         std::fs::write(project.path().join("tracked.txt"), "baseline\n").unwrap();
         for args in [
@@ -235,14 +235,16 @@ mod tests {
         assert!(stderr.contains("Little Snitch"), "{stderr}");
     }
 
-    /// Three requests to one dead upstream through a session's proxy.
+    /// Three requests to one dead upstream through a session's proxy. The proxy
+    /// resolves the target before it dials the upstream, so the target is an IP
+    /// literal: the result must not depend on what the machine's DNS answers.
     fn unreachable_upstream_session(quiet: &str) -> String {
         let project = project();
         let output = command(&project)
             .args([quiet, "--with-proxy", "--proxy-upstream", &dead_upstream()])
             .args([
                 "exec", "--", "/bin/sh", "-c",
-                "for i in 1 2 3; do /usr/bin/curl --silent --show-error --max-time 5 --proxy \"$HTTPS_PROXY\" --noproxy '' https://example.com/; done",
+                "for i in 1 2 3; do /usr/bin/curl --silent --show-error --max-time 5 --proxy \"$HTTPS_PROXY\" --noproxy '' https://203.0.113.7/; done",
             ])
             .output()
             .unwrap();
@@ -257,25 +259,29 @@ mod tests {
         assert!(!stderr.contains("the proxy could not reach"), "{stderr}");
     }
 
+    /// Doctor resolves the probed host here before it dials the upstream. Pi adds
+    /// no hosts of its own, so the only candidate is an IP literal and the test
+    /// does not depend on what the machine's DNS answers.
     #[test]
     fn doctor_reports_unreachable_upstream_as_blocking() {
         let project = project();
+        let allowlist = project.path().join("allowed-domains.txt");
+        std::fs::write(&allowlist, "203.0.113.7\n").unwrap();
         let output = cplt_cmd()
             .current_dir(project.path())
             .env("NO_COLOR", "1")
             .env_remove("CPLT_TEST_SKIP_NET_PROBE")
-            .args([
-                "--with-proxy",
-                "--proxy-upstream",
-                &dead_upstream(),
-                "doctor",
-            ])
+            .args(["--agent", "pi", "--with-proxy", "--allowed-domains"])
+            .arg(&allowlist)
+            .args(["--proxy-upstream", &dead_upstream(), "doctor"])
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success(), "{out}");
-        assert!(out.contains("the proxy could not reach 127.0.0.1"), "{out}");
-        assert!(out.contains("blocking"), "{out}");
+        assert!(
+            out.contains("✗ the proxy could not reach 127.0.0.1"),
+            "this finding is the blocking one, not only a missing agent: {out}"
+        );
         assert_eq!(
             out.matches("--no-inject-github-token").count(),
             1,

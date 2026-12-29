@@ -2,7 +2,8 @@
 //!
 //! On macOS `.git/config` is write-denied, so the git gate strips `-u` from
 //! `git push -u` and the upstream is never recorded (#402). The gate appends
-//! `{cwd, argv}` for each stripped push to [`FILE`] in the session scratch dir.
+//! `{cwd, argv}` for each stripped push that succeeded to [`FILE`] in the
+//! session scratch dir.
 //! After the session, the unsandboxed parent reads that file and writes
 //! `branch.<b>.remote` and `branch.<b>.merge` for the entries that pass every
 //! check here.
@@ -761,7 +762,8 @@ mod tests {
         record(scratch.path(), &repo, &argv("push -u origin feat"));
         let s = scratch.path().to_path_buf();
         let r = repo.clone();
-        // `apply` runs `session_repo_facts` (2 calls) + `check` (1 call) = 3 * GIT_TIMEOUT.
+        // `apply` runs `session_repo_facts` (`remote`, then `rev-parse` twice) + `check` (1 call)
+        // = 4 * GIT_TIMEOUT.
         crate::untrusted::tests::bounded_within(std::time::Duration::from_secs(25), move || {
             apply(&s, &r, &[], &policy(), true);
         });

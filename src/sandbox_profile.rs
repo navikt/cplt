@@ -30,10 +30,10 @@ use super::policy::{
     STRICT_PREFERENCE_DOMAINS, SYSTEM_READ_FILES, TOOL_READ_DIRS, XCODE_SELECT_LINK,
     YARN_CONFIG_DIR, active_tool_dirs, ancestor_alternation, app_dirs, colima_socket_paths,
     copilot_default_pkg_dir, current_uid, cypress_app_data_dir_with_env, cypress_runtime_intent,
-    escape_regex, first_party_read_target, grant_is_refused, home_config_link_targets,
-    host_tool_ro_overlays, is_readonly_wrapper_lock_path, missing_home_config_link_targets,
-    nested_alternation, path_bin_dirs, playwright_runtime_intent, pnpm_config_dirs,
-    pnpm_credential_files, read_only_home_config, rel_is_glob, rel_regex,
+    escape_regex, first_party_read_target, gradle_daemon_dirs, grant_is_refused,
+    home_config_link_targets, host_tool_ro_overlays, is_readonly_wrapper_lock_path,
+    missing_home_config_link_targets, nested_alternation, path_bin_dirs, playwright_runtime_intent,
+    pnpm_config_dirs, pnpm_credential_files, read_only_home_config, rel_is_glob, rel_regex,
     validate_playwright_socket_dir, validate_sbpl_path,
 };
 
@@ -566,8 +566,15 @@ fn emit_process_rules(sb: &mut String) {
     sbpl!(sb, ";; Process execution");
     sbpl!(sb, "(allow process-exec)");
     sbpl!(sb, "(allow process-fork)");
+    // Let background jobs lower their own scheduling priority (zsh BG_NICE).
+    sbpl!(sb, "(allow system-sched (target self))");
     // Allow sending signals to processes in the same sandbox (e.g. Turbopack killing workers)
     sbpl!(sb, "(allow signal (target same-sandbox))");
+    // Apple Events make another app act with the user's full rights (System
+    // Events can restart the Mac with no TCC prompt). `(deny default)` already
+    // refuses them; state it so the profile shows it and no later allow is
+    // mistaken for covering it (GHSA-6wx7-2jp8-w78w).
+    sbpl!(sb, "(deny appleevent-send)");
     sbpl!(sb);
 
     // TTY/terminal control — needed for interactive CLIs (e.g. Node.js setRawMode)
@@ -1283,6 +1290,11 @@ fn emit_system_access(
     sbpl!(sb, "(allow ipc-posix-shm-read-data)");
     sbpl!(sb, "(allow ipc-posix-shm-write-data)");
     sbpl!(sb, "(allow ipc-posix-shm-write-create)");
+    // GraalVM's signal semaphore: https://github.com/oracle/graal/issues/12974
+    sbpl!(
+        sb,
+        r#"(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))"#
+    );
     sbpl!(sb);
 
     // Launch Services — a full sandbox escape, granted on purpose (#251).
@@ -3311,6 +3323,23 @@ fn emit_deny_rules(sb: &mut String, config: &SandboxConfig, home: &str) {
             .chain(&files)
             .filter_map(|s| s.get(1).map(PathBuf::from)),
     );
+    for dir in gradle_daemon_dirs(config.home_dir) {
+        let target = crate::config::canonicalize_deepest(&dir);
+        for p in std::collections::BTreeSet::from([&dir, &target]) {
+            if validate_sbpl_path(p).is_err() {
+                crate::ui::warn(&format!(
+                    "The macOS sandbox profile cannot name {} (it contains one of \" ( ) ; \\), \
+                     so a grant covering it also covers Gradle's daemon state. Rename the directory.",
+                    p.display()
+                ));
+                continue;
+            }
+            let p = p.display();
+            sbpl!(sb, "(deny file-read* (subpath \"{p}\"))");
+            sbpl!(sb, "(deny file-write* (subpath \"{p}\"))");
+        }
+        targets.push(target);
+    }
     // And HOME itself when it lies inside a writable tree: `~/.ssh` is denied
     // whether or not it exists, so pin every ancestor of it, HOME included.
     targets.push(crate::config::canonicalize_deepest(Path::new(config.home_dir)).join(".ssh"));
@@ -4598,6 +4627,26 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn self_scheduling_is_shared_by_agent_and_mcp_child_profiles() {
+        let agent = generate_profile(
+            &test_options(Path::new("/project"), Path::new("/home/u")),
+            &[],
+        );
+        let child = mcp_child_profile(Path::new("/home/u"), &[], false, None).unwrap();
+        for (name, profile) in [("agent", agent), ("MCP child", child)] {
+            let scheduling: Vec<_> = profile
+                .lines()
+                .filter(|line| line.contains("system-sched"))
+                .collect();
+            assert_eq!(
+                scheduling,
+                ["(allow system-sched (target self))"],
+                "{name} must grant scheduling exactly once and only for self"
+            );
+        }
+    }
+
     /// #1198: `--print-profile` creates nothing, so a root a launch would
     /// create (an agent dir, the scratch base) still gets its pin.
     #[test]
@@ -4732,6 +4781,20 @@ mod tests {
         });
     }
 
+    fn profile_tempdir(prefix: &str) -> tempfile::TempDir {
+        // Cargo only supplies CARGO_TARGET_TMPDIR to integration tests and benchmarks.
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target")),
+            std::path::PathBuf::from,
+        );
+        let base = target.join("tmp");
+        std::fs::create_dir_all(&base).expect("create fixture base");
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(base)
+            .expect("tempdir")
+    }
+
     /// `sandbox.protect_pnpm_config` under a write grant that covers pnpm's
     /// config dir (here `XDG_CONFIG_HOME` inside an `allow.write` tree): the
     /// dir is write-denied after that allow, and its ancestors inside the
@@ -4739,10 +4802,7 @@ mod tests {
     #[test]
     fn protect_pnpm_config_holds_under_a_covering_write_grant() {
         // Not under the system temp dir, which is a writable tree of its own.
-        let tmp = tempfile::Builder::new()
-            .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
+        let tmp = profile_tempdir(".cplt-pnpm-home-");
         let home = std::fs::canonicalize(tmp.path()).expect("canonical home");
         let tree = home.join("work");
         let xdg = tree.join("sub/.xdg");
@@ -4772,6 +4832,50 @@ mod tests {
         });
     }
 
+    /// Host Gradle daemon state stays closed under grants that cover it, in
+    /// the default and a relocated Gradle user home, linked or not.
+    #[test]
+    fn gradle_daemon_state_is_denied_under_covering_grants() {
+        let tmp = profile_tempdir(".cplt-gradle-home-");
+        let home = std::fs::canonicalize(tmp.path()).expect("canonical home");
+        let real = home.join("work/sub/gradle");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, home.join(".gradle")).expect("symlink");
+        let guh = home.join("work/guh");
+        crate::with_env_lock_no_xdg(|| {
+            temp_env::with_var("GRADLE_USER_HOME", Some(&guh), || {
+                let project = std::path::Path::new("/projects/app");
+                let grants = [home.join("work"), real.join("daemon")];
+                let mut opts = test_options(project, &home);
+                opts.extra_read = &grants;
+                opts.extra_write = &grants;
+                let p = generate_profile(&opts, &[]);
+                for dir in [
+                    home.join(".gradle/daemon"),
+                    real.join("daemon"),
+                    guh.join("daemon"),
+                ] {
+                    for op in ["file-read*", "file-write*"] {
+                        let deny = format!("(deny {op} (subpath \"{}\"))", dir.display());
+                        let deny_at = p.rfind(&deny).unwrap_or_else(|| panic!("missing {deny}"));
+                        for g in &grants {
+                            let allow = format!("(allow {op} (subpath \"{}\"))", g.display());
+                            let at = p.rfind(&allow).unwrap_or_else(|| panic!("no {allow}"));
+                            assert!(deny_at > at, "{deny} must follow {allow}");
+                        }
+                    }
+                }
+                for pinned in [&real, &home.join("work/sub"), &guh] {
+                    let rule = format!(
+                        "(deny file-write-unlink (literal \"{}\"))",
+                        pinned.display()
+                    );
+                    assert!(p.contains(&rule), "missing rename pin {rule}");
+                }
+            });
+        });
+    }
+
     /// `sandbox.protect_pnpm_config` with `~/.config` a link into the project
     /// and no `pnpm/` there yet: the dir write deny must land at the target
     /// the link would create it at, as the token-file denies do. At the link
@@ -4779,10 +4883,7 @@ mod tests {
     /// project grant would let the agent create `config/pnpm/config.yaml`.
     #[test]
     fn protect_pnpm_config_follows_a_linked_config_dir_that_has_no_pnpm_yet() {
-        let tmp = tempfile::Builder::new()
-            .prefix(".cplt-pnpm-link-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
+        let tmp = profile_tempdir(".cplt-pnpm-link-");
         let root = std::fs::canonicalize(tmp.path()).expect("canonical root");
         let home = root.join("home");
         let project = root.join("dotfiles");
@@ -4819,10 +4920,7 @@ mod tests {
         crate::with_env_lock_no_xdg(|| {
             // Not under the system temp dir: that is a writable tree of its own,
             // and would make `~/.local` a pinned ancestor rather than the root.
-            let tmp = tempfile::Builder::new()
-                .prefix(".cplt-shim-home-")
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-                .expect("tempdir");
+            let tmp = profile_tempdir(".cplt-shim-home-");
             let home = std::fs::canonicalize(tmp.path()).expect("canonical home");
             let project = std::path::Path::new("/projects/app");
             let local = home.join(".local");

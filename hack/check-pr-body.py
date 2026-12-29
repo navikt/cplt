@@ -46,7 +46,8 @@ def required_code_jobs(workflow: Path = CI_WORKFLOW) -> list[str]:
             jobs[key].append(line)
         elif in_jobs and line.strip() and not line.startswith(" "):
             in_jobs = False
-    m = re.search(r"^    needs:\s*\[(.*)\]\s*$", "\n".join(jobs["ci-ok"]), re.M)
+    m = next((match for line in jobs["ci-ok"]
+              if (match := re.fullmatch(r"    needs:\s*\[(.*)\]\s*", line))), None)
     if not m:
         raise ValueError("ci-ok `needs` is not a single-line flow list in ci.yaml")
     names: list[str] = []
@@ -57,9 +58,17 @@ def required_code_jobs(workflow: Path = CI_WORKFLOW) -> list[str]:
         nm = re.search(r"^    name:\s*(.+?)\s*$", body, re.M)
         template = nm.group(1).strip("\"'") if nm else need
         axes = re.findall(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", template)
+        matrix = re.search(r"^    strategy:[ \t]*\n(?:^ {6}[^\n]*\n|^\n)*?"
+                           r"^      matrix:[ \t]*\n((?:^ {8}[^\n]*\n?|^[ \t]*#[^\n]*\n?|^\n)*)", body, re.M)
+        matrix_body = matrix.group(1) if matrix else ""
+        for axis in re.findall(r"^        ([A-Za-z0-9_-]+):", matrix_body, re.M):
+            if axis in {"include", "exclude"}:
+                raise ValueError(f"job {need}: matrix {axis} is not supported")
+            if axis not in axes:
+                raise ValueError(f"job {need}: matrix axis {axis!r} is missing from name")
         expanded = [template]
         for axis in axes:
-            am = re.search(rf"^        {re.escape(axis)}:\s*\[(.*)\]\s*$", body, re.M)
+            am = re.search(rf"^        {re.escape(axis)}:[ \t]*\[(.*)\][ \t]*$", matrix_body, re.M)
             if not am:
                 raise ValueError(f"job {need}: matrix axis {axis!r} is not a single-line flow list")
             values = [v.strip().strip("\"'") for v in am.group(1).split(",")]

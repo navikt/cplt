@@ -20,10 +20,12 @@ fn hex(bytes: &[u8]) -> String {
 
 fn path(home: &Path, project: &Path, topic: &str) -> PathBuf {
     let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    crate::sandbox::cplt_state_file(home, "launch").join(format!(
-        "{}-{topic}",
-        &hex(project.to_string_lossy().as_bytes())[..32]
-    ))
+    scoped_path(home, &project.to_string_lossy(), topic)
+}
+
+fn scoped_path(home: &Path, scope: &str, topic: &str) -> PathBuf {
+    crate::sandbox::cplt_state_file(home, "launch")
+        .join(format!("{}-{topic}", &hex(scope.as_bytes())[..32]))
 }
 
 /// Launch-state files untouched this long belong to projects no longer used.
@@ -92,7 +94,11 @@ fn read(file: &Path) -> Option<String> {
 ///
 /// A match bumps the file's mtime, so [`prune`] keeps projects still in use.
 pub fn matches(home: &Path, project: &Path, topic: &str, content: &str) -> bool {
-    let Some(mut f) = open_regular(&path(home, project, topic), false) else {
+    matches_at(&path(home, project, topic), content)
+}
+
+fn matches_at(file: &Path, content: &str) -> bool {
+    let Some(mut f) = open_regular(file, false) else {
         return false;
     };
     let mut old = String::new();
@@ -126,12 +132,15 @@ pub fn record_fields(
     content: &str,
     fields: &[(String, String)],
 ) {
-    let file = path(home, project, topic);
+    record_at(&path(home, project, topic), content, fields);
+}
+
+fn record_at(file: &Path, content: &str, fields: &[(String, String)]) {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     write_regular(
-        &file,
+        file,
         &format!("{}{}", hex(content.as_bytes()), field_lines(fields)),
     );
 }
@@ -180,6 +189,18 @@ pub fn changed(home: &Path, project: &Path, topic: &str, content: &str) -> bool 
         return false;
     }
     record(home, project, topic, content);
+    true
+}
+
+/// [`changed`] keyed by an arbitrary `scope` instead of the project path: a
+/// repository identity, so every checkout and worktree of one repository shares
+/// the memory, or a fixed string for machine-wide notices (#1314).
+pub fn changed_scoped(home: &Path, scope: &str, topic: &str, content: &str) -> bool {
+    let file = scoped_path(home, scope, topic);
+    if matches_at(&file, content) {
+        return false;
+    }
+    record_at(&file, content, &[]);
     true
 }
 
@@ -314,6 +335,14 @@ mod tests {
         assert!(super::changed(home.path(), &a, "u", "x"));
         assert!(super::changed(home.path(), &a, "t", "y"));
         assert!(!super::changed(home.path(), &a, "t", "y"));
+        // #1314: one memory per scope, whatever checkout asks.
+        let h = home.path();
+        assert!(super::changed_scoped(h, "repo:r", "t", "x"));
+        assert!(!super::changed_scoped(h, "repo:r", "t", "x"));
+        assert!(super::changed_scoped(h, "repo:s", "t", "x"));
+        // A corrupted record can only make the notice show again.
+        std::fs::write(scoped_path(h, "repo:r", "t"), "garbage").unwrap();
+        assert!(super::changed_scoped(h, "repo:r", "t", "x"));
     }
 
     #[test]

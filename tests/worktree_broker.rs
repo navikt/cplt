@@ -37,12 +37,7 @@ struct Fixture {
 impl Fixture {
     /// A repository whose tracked files are `files`, plus a managed root.
     fn new(files: &[(&str, &str)]) -> Self {
-        // Under the lock: `home_temp_dir` reads the process-wide HOME, which
-        // another test may have pointed at its own temp dir.
-        let home = {
-            let _g = env_guard();
-            common::home_temp_dir("wt-broker-home")
-        };
+        let home = common::home_temp_dir("wt-broker-home");
         Self::in_home(home, files)
     }
 
@@ -464,7 +459,7 @@ fn attributes_cannot_transform_unchanged_protected_blobs() {
 fn a_long_home_uses_a_short_private_socket_directory() {
     let home = tempfile::Builder::new()
         .prefix(&format!(".cplt-long-{}-", "h".repeat(70)))
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let fx = Fixture::in_home(home, &tracked_files());
     let broker = with_home(fx.home.path(), || Broker::start(fx.ctx())).expect("short socket");
@@ -572,6 +567,8 @@ fn refuses_a_filter_driver_in_the_global_config() {
     .unwrap();
     let err = fx.add("wt1", "HEAD").expect_err("global filter refused");
     assert!(err.contains("content filter"), "{err}");
+    // Only cplt's own command-scope overrides are ignored, never this key.
+    assert!(err.contains("filter.evil.smudge"), "{err}");
     assert!(!fx.root.join("wt1").exists());
 }
 

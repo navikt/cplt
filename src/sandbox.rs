@@ -37,7 +37,7 @@ mod bubblewrap;
 /// The bounded nested-repository walk, shared with the session-end `.git`
 /// check in `audit` (#576) so both look at the same set.
 pub(crate) use policy::{NESTED_SCAN_LIMIT, WalkExtras, has_dot_git_or_is_bare, repo_walk};
-pub use policy::{gh_config_dir, gh_data_dir};
+pub use policy::{gh_config_dir, gh_data_dir, scratch_base_grant};
 #[path = "sandbox_env.rs"]
 mod env;
 
@@ -107,7 +107,7 @@ pub(crate) mod bubblewrap_probe {
 }
 #[path = "sandbox_exec.rs"]
 mod exec;
-pub use exec::{GH_TOKEN_DIR_ENV, SCRATCH_DIR_ENV, opencode_handover_planned};
+pub use exec::{GH_TOKEN_DIR_ENV, SCRATCH_DIR_ENV, opencode_handover_planned, stop_exit_code};
 #[path = "sandbox_landlock.rs"]
 pub(crate) mod landlock_mod;
 
@@ -197,7 +197,7 @@ pub(crate) use exec::which_binary;
 // Landlock policy types — cross-platform for testing.
 pub use landlock_mod::{
     FsAccess, FsRule, LandlockPolicy, NetRule, blocked_syscall_names, describe_policy,
-    ensure_podman_state_dirs, generate_policy, missing_podman_state_dirs,
+    ensure_runtime_state_dirs, generate_policy, missing_runtime_state_dirs,
 };
 // Kernel capability probe — used by integration tests (securityfs is
 // root-only on some hosts, so tests cannot read abi_version from there).
@@ -448,6 +448,9 @@ pub struct PreparedSandbox {
     /// Why the OpenCode handover must not read `auth.json` this session
     /// (#1057), judged against this session's policy.
     pub(crate) opencode_auth_refused: Option<String>,
+    /// Bubblewrap masks `/run/WSL` on a WSL host, so no Windows program can
+    /// start (#1349).
+    wsl_interop_hidden: bool,
     /// Directories [`PreparedSandbox::create_placeholder_dirs`] creates at
     /// launch where missing (see [`planned_protected_ancestors`]).
     placeholder_dirs: Vec<PathBuf>,
@@ -595,6 +598,11 @@ impl PreparedSandbox {
     /// The home directory this sandbox is configured for.
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Whether this run hides the socket WSL starts Windows programs through.
+    pub fn wsl_interop_hidden(&self) -> bool {
+        self.wsl_interop_hidden
     }
 
     /// What stands in for the Keychain grant this run, for the startup summary.
@@ -897,7 +905,7 @@ pub fn prepare(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
 ///
 /// `create_mask_placeholder` says whether `config.scratch_dir` is a real
 /// session dir the deny-mask placeholder may be created in. Inspect-only runs
-/// pass a would-be path under the agent-writable cache, so only a launch or
+/// pass a would-be path that may not exist, so only a launch or
 /// `cplt check`'s live probes set it.
 pub fn prepare_with_pnpm_shadow(
     config: &SandboxConfig,
@@ -948,6 +956,7 @@ fn prepare_locked(
 ) -> Result<PreparedSandbox, String> {
     validate_playwright_socket_capability(config.playwright_socket_dir)?;
     validate_hard_denied_grants(config)?;
+    refuse_trees_in_scratch_base(config)?;
     validate_pnpm_tool_dirs(config)?;
     // No silent grants: an explicit grant on a login or autostart path wins
     // over the built-in protection, so say so.
@@ -1160,21 +1169,56 @@ fn create_missing_dirs(wanted: &[PathBuf]) -> Vec<PathBuf> {
     created
 }
 
-/// The gitdirs a launch protects beyond the project's own.
+/// The gitdirs a launch protects beyond each root's own `.git`.
+///
+/// Those found on disk count even when git reports none or another one: git
+/// answers for a repository it can read, and one it cannot read may be
+/// repaired during the session. An error is a `.git` entry that leads nowhere
+/// (`discover::try_git_dir_of`).
 ///
 /// The named roots' resolved gitdirs join the write grants' here: they are
 /// granted (see `named_root_git_dirs`) and therefore need the same
 /// persistence denies and the same bubblewrap read-only binds.
-fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
-    let mut git_dirs = try_extra_git_dirs(config.extra_write)?;
+pub fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
+    let mut git_dirs = try_extra_git_dirs(config.extra_write, crate::discover::try_git_dir_of)?;
     for dir in config.named_root_git_dirs {
         if !git_dirs.contains(dir) {
             git_dirs.push(dir.clone());
         }
     }
+    let roots: Vec<&Path> = std::iter::once(config.project_dir)
+        .chain(config.named_roots.iter().map(PathBuf::as_path))
+        .chain(config.extra_write.iter().map(PathBuf::as_path))
+        .collect();
+    for root in &roots {
+        let mut on_disk = crate::discover::git_dirs_on_disk(root);
+        if on_disk.is_empty() && root.join(".git").symlink_metadata().is_ok() {
+            on_disk.extend(crate::discover::try_git_dir_of(root)?);
+        }
+        // Read from files a session may have written, so only denies inside
+        // what this launch makes writable, and never a path that stops it.
+        git_dirs.extend(on_disk.into_iter().filter(|dir| {
+            *dir != root.join(".git")
+                && roots.iter().any(|r| dir.starts_with(r))
+                && validate_sbpl_path(dir).is_ok()
+        }));
+    }
     git_dirs.sort();
     git_dirs.dedup();
     Ok(git_dirs)
+}
+
+/// The git directories [`launch_git_dirs`] leaves out because no sandbox rule
+/// can hold their name. The caller warns.
+pub fn unnameable_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| crate::discover::git_dirs_on_disk(root))
+        .filter(|dir| roots.iter().any(|r| dir.starts_with(r)) && validate_sbpl_path(dir).is_err())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 fn validate_pnpm_tool_dirs(config: &SandboxConfig) -> Result<(), String> {
@@ -1242,9 +1286,7 @@ fn validate_pnpm_tool_dirs(config: &SandboxConfig) -> Result<(), String> {
 ///   A linked entry's target is never created (see `prepare_impl`).
 /// - `~/.cache` itself sits in `$HOME`, which the sandbox cannot write, so
 ///   only the user can have linked it. It is refused under the same key, and
-///   otherwise its target must pass the same checks. The scratch directory,
-///   on by default, refuses a linked `~/.cache` on its own (`scratch::create`),
-///   so this only matters with `--no-scratch-dir`.
+///   otherwise its target must pass the same checks.
 ///
 /// Returns `(path as generated, canonical path)` for each grant, empty on
 /// macOS. Seatbelt matches the resolved path against rules on the literal
@@ -1709,7 +1751,7 @@ fn state_ancestor_refusal(what: &str, p: &Path, dir: &Path, home: &Path) -> Stri
             dir.display()
         )
     };
-    exposure_line(&format!("{what} {}", p.display()), dir, &remedy)
+    exposure_line(what, p, home, dir, &remedy)
 }
 
 /// The one warning line for a write grant at or above cplt's state dir. Warn,
@@ -1718,18 +1760,31 @@ fn state_ancestor_refusal(what: &str, p: &Path, dir: &Path, home: &Path) -> Stri
 /// pinned against rename); Landlock cannot deny below a granted tree, so on
 /// Linux the session ignores the managed layer and the parent quarantines what
 /// it adds to `managed.d` (see [`ManagedSnapshot`]).
-fn exposure_line(grant: &str, dir: &Path, remedy: &str) -> String {
+///
+/// The scratch base is named too when the grant covers it. It is not carved
+/// out: Landlock cannot, so the two platforms would differ.
+fn exposure_line(what: &str, p: &Path, home: &Path, dir: &Path, remedy: &str) -> String {
+    let grant = format!("{what} {}", p.display());
+    let scratch = if policy::covers_scratch_base(home, p) {
+        format!(
+            "It also makes {} writable, where every cplt session keeps its temporary \
+             files and guard wrappers. ",
+            crate::scratch::ScratchDir::base(home).display()
+        )
+    } else {
+        String::new()
+    };
     if cfg!(target_os = "macos") {
         format!(
             "{grant} covers cplt's state directory {}. The sandbox still denies writes \
-             there, but narrow the grant. {remedy}",
+             there, but narrow the grant. {scratch}{remedy}",
             dir.display()
         )
     } else {
         format!(
             "{grant} makes cplt's state directory {} writable in the sandbox, so this \
              session ignores the managed config and cplt quarantines anything it adds to \
-             managed.d. {remedy}",
+             managed.d. {scratch}{remedy}",
             dir.display()
         )
     }
@@ -1820,7 +1875,9 @@ pub fn state_ancestor_layers_warning(
                 .map(|(_, l)| layer_remedy(p, home, Some(*l)))
                 .collect();
             return Some(exposure_line(
-                &format!("allow.write {}", p.display()),
+                "allow.write",
+                p,
+                home,
                 &dir,
                 &remedies.join(" "),
             ));
@@ -1845,13 +1902,38 @@ pub fn state_ancestor_warning(
         .flatten()?;
     Some(if dir.starts_with(p) {
         exposure_line(
-            &format!("{key} {}", p.display()),
+            key,
+            p,
+            home_dir,
             &dir,
             &layer_remedy(p, home_dir, Some(layer)),
         )
     } else {
         state_ancestor_refusal(key, p, &dir, home_dir)
     })
+}
+
+fn scratch_base_refusal(what: &str, base: &Path, instead: &str) -> String {
+    format!(
+        "{what} is in cplt's scratch directory {}, which holds the temporary files of every \
+         session, so cplt does not give a session access to it. {instead}",
+        base.display()
+    )
+}
+
+/// Refuse a session whose project, or another tree it may write, is at or
+/// inside the scratch base. Grants are refused in [`validate_grant_path`].
+fn refuse_trees_in_scratch_base(config: &SandboxConfig) -> Result<(), String> {
+    for (tree, why) in writable_trees(config) {
+        if let Some(base) = policy::scratch_base_grant(config.home_dir, &tree) {
+            return Err(scratch_base_refusal(
+                &format!("{why} {}", tree.display()),
+                &base,
+                "Move it to a directory outside, or point cplt at another one.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse one grant that no launch can honour, with the reason.
@@ -1889,9 +1971,19 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
     // an explicit grant on one would be accepted and do nothing.
     if key == "allow.write" && policy::is_zsh_sibling_of_home(home_dir, p) {
         return Err(format!(
-            "allow.write names {}: these are zsh caches, which cplt keeps read-only. \
+            "allow.write names {}: cplt does not allow explicit write grants for zsh caches. \
              Grant the rc file or ~/.cache instead.",
             p.display()
+        ));
+    }
+    // Read and exec too: they show a session the others' directories, and
+    // Landlock does not cover `chmod` on what it finds there.
+    if let Some(base) = policy::scratch_base_grant(home_dir, p) {
+        return Err(scratch_base_refusal(
+            &format!("{key} {}", p.display()),
+            &base,
+            "A session can already use its own directory there, $TMPDIR. To share files \
+             between sessions, grant a directory outside it.",
         ));
     }
     if let Some(dir) = policy::cplt_state_dir_grant(home_dir, p) {
@@ -2065,7 +2157,9 @@ pub(crate) fn refuse_policy_write_into_state(
         let found = writes().find(|r| overlaps_state(&r.path, state) && !temp(&r.path));
         return Ok(found.map(|r| {
             exposure_line(
-                &format!("The write grant on {}", r.path.display()),
+                "The write grant on",
+                &r.path,
+                config.home_dir,
                 state,
                 "Narrow the grant that covers it.",
             )
@@ -2999,12 +3093,12 @@ pub fn session_writable_roots(
     project_dir: &Path,
     named_roots: &[PathBuf],
     allow_write: &[PathBuf],
-    scratch_dir: Option<&Path>,
+    scratch_bases: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = vec![project_dir.to_path_buf()];
     roots.extend(named_roots.iter().cloned());
     roots.extend(allow_write.iter().cloned());
-    roots.extend(scratch_dir.map(Path::to_path_buf));
+    roots.extend(scratch_bases.iter().cloned());
     roots.extend(always_writable_roots());
     #[cfg(not(target_os = "macos"))]
     roots.push(PathBuf::from("/tmp"));
@@ -3082,10 +3176,13 @@ const SYSTEM_TEMP_DIRS: &[&str] = &["/tmp"];
 /// PARENT process, with the granted repo's config in scope — so it routes
 /// through the hardened invoker (`git::command`, #211) like every other
 /// parent-side git invocation.
-fn try_extra_git_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+fn try_extra_git_dirs(
+    roots: &[PathBuf],
+    git_dir_of: fn(&Path) -> Result<Option<PathBuf>, String>,
+) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::new();
     for root in roots {
-        let Some(dir) = crate::discover::try_git_dir_of(root)? else {
+        let Some(dir) = git_dir_of(root)? else {
             continue;
         };
         // Ordinary repo — already covered by the `<root>/.git` denies.
@@ -3102,7 +3199,7 @@ fn try_extra_git_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
 #[cfg(test)]
 fn extra_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
-    try_extra_git_dirs(roots).expect("extra_git_dirs")
+    try_extra_git_dirs(roots, crate::discover::try_git_dir_of).expect("extra_git_dirs")
 }
 
 /// The real `.git` of every named root that does not keep it at `<root>/.git`.
@@ -3112,10 +3209,11 @@ fn extra_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// a linked worktree's objects and refs live in the main checkout's gitdir, and
 /// without it `git` inside the named root fails with `not a git repository`.
 /// Callers build the policy from it, so it is resolved once, parent-side,
-/// through the hardened invoker. Fails closed if `git` times out on a root
-/// and git-free fallback finds no gitdir.
+/// through the hardened invoker, and only a directory git confirms is granted.
+/// Fails closed if `git` times out on a root and git-free fallback finds no
+/// gitdir.
 pub fn named_root_git_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    try_extra_git_dirs(roots)
+    try_extra_git_dirs(roots, crate::discover::try_confirmed_git_dir_of)
 }
 
 /// The credential that stands in for the login Keychain this run, if any
@@ -3499,6 +3597,20 @@ fn copilot_keychain_acct_via(security: &Path) -> Result<Option<String>, String> 
     copilot_keychain_accts(&String::from_utf8_lossy(&out))
 }
 
+const MULTIPLE_COPILOT_ACCOUNTS_PREFIX: &str = "the Keychain holds ";
+const MULTIPLE_COPILOT_ACCOUNTS_SUFFIX: &str =
+    " Copilot accounts and cplt cannot tell which one Copilot uses";
+
+/// Whether a [`keychain_kept_reason`] string came from multiple `copilot-cli`
+/// Keychain items, so `cplt doctor` can attach a targeted fix hint without
+/// matching an unshared prose fragment.
+#[must_use]
+pub fn is_multiple_copilot_accounts_reason(why: &str) -> bool {
+    why.strip_prefix(MULTIPLE_COPILOT_ACCOUNTS_PREFIX)
+        .and_then(|rest| rest.split_once(MULTIPLE_COPILOT_ACCOUNTS_SUFFIX))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The single Copilot account in `security dump-keychain` output.
 fn copilot_keychain_accts(out: &str) -> Result<Option<String>, String> {
     let mut accts: Vec<String> = Vec::new();
@@ -3521,7 +3633,7 @@ fn copilot_keychain_accts(out: &str) -> Result<Option<String>, String> {
     match accts.len() {
         0 | 1 => Ok(accts.pop()),
         n => Err(format!(
-            "the Keychain holds {n} Copilot accounts and cplt cannot tell which one Copilot uses"
+            "{MULTIPLE_COPILOT_ACCOUNTS_PREFIX}{n}{MULTIPLE_COPILOT_ACCOUNTS_SUFFIX}"
         )),
     }
 }
@@ -3821,6 +3933,12 @@ pub fn exec_sandboxed(
     quiet: bool,
     on_launch: &dyn Fn(),
 ) -> u8 {
+    if !crate::supervisor::active() {
+        exec::install_signal_forwarding();
+    }
+    if let Some(code) = exec::stop_exit_code() {
+        return code;
+    }
     exec::exec(
         sandbox,
         copilot_bin,
@@ -3838,19 +3956,67 @@ pub fn exec_sandboxed(
     )
 }
 
+pub(crate) fn install_supervised_signal_forwarding() -> std::io::Result<()> {
+    exec::install_supervised_signal_forwarding()
+}
+
 // ── Platform-specific prepare implementations ─────────────────
+
+/// Builds outside cplt are kept apart from the sandbox, but not fully with
+/// `allow_localhost_any`. Says so when a host Gradle daemon runs at launch;
+/// `note` is added to the same warning.
+fn host_gradle_warning(
+    config: &SandboxConfig,
+    dirs: &[PathBuf],
+    note: impl FnOnce() -> String,
+) -> Option<String> {
+    // Under netns the sandbox has a loopback of its own (Linux only).
+    if !config.allow_localhost_any || (cfg!(target_os = "linux") && config.netns) {
+        return None;
+    }
+    let running = crate::gradle_init::running_daemons(dirs);
+    if running.is_empty() {
+        return None;
+    }
+    let mut versions: Vec<_> = running.into_iter().flatten().collect();
+    let which = match versions.len() {
+        0 => "",
+        1 => " with that version",
+        _ => " with each of those versions",
+    };
+    if versions.len() > 5 {
+        versions.truncate(5);
+        versions.push("...".into());
+    }
+    let versions = match versions.join(", ") {
+        v if v.is_empty() => v,
+        v => format!(" (Gradle {v})"),
+    };
+    Some(format!(
+        "A Gradle daemon started outside cplt is running{versions}. With \
+         allow_localhost_any on, builds outside cplt are not fully kept apart from the \
+         sandbox. Run `gradle --stop`{which} outside cplt first.{}",
+        note()
+    ))
+}
 
 #[cfg(target_os = "macos")]
 fn prepare_impl(
     config: &SandboxConfig,
     extra_git_dirs: &[PathBuf],
     pnpm_shadow_dir: Option<&Path>,
-    _inspect_only: bool,
+    inspect_only: bool,
     _create_mask_placeholder: bool,
     _canonical_grants: &[(PathBuf, PathBuf)],
     _base: &std::cell::OnceCell<LandlockPolicy>,
 ) -> Result<PreparedSandbox, String> {
     validate_config_paths(config)?;
+    if !inspect_only {
+        let dirs = policy::gradle_daemon_dirs(config.home_dir);
+        if let Some(w) = host_gradle_warning(config, &dirs, String::new) {
+            crate::ui::warn(&w);
+        }
+    }
     // Interpolated into the profile like every other path — same injection check.
     for p in extra_git_dirs {
         policy::validate_sbpl_path(p).map_err(|e| format!("Granted repo .git dir: {e}"))?;
@@ -3896,6 +4062,7 @@ fn prepare_impl(
         proxy_port: config.proxy_port,
         state_exposed: false,
         opencode_auth_refused: None,
+        wsl_interop_hidden: false,
         placeholder_dirs: Vec::new(),
         agent: config.agent,
         allow_localhost: config.localhost_ports.to_vec(),
@@ -3991,8 +4158,8 @@ fn report_unix_socket_regime(
         // A present socket that got no mask (#805): say so, never "0 masked".
         crate::ui::warn(&format!(
             "UNIX-socket connect is NOT kernel-enforced (needs Landlock ABI v9 / kernel 7.1), \
-             and {n} known escape socket(s) (D-Bus, systemd, container runtimes) could not be \
-             masked{}: the agent can reach them.",
+             and {n} known escape socket(s) (D-Bus, systemd, WSL interop, container runtimes) could \
+             not be masked{}: the agent can reach them.",
             masks
                 .and_then(bubblewrap::DenyMasks::placeholder_error)
                 .map(|e| format!(" ({e})"))
@@ -4006,14 +4173,14 @@ fn report_unix_socket_regime(
         ui::info(
             "UNIX-socket connect is NOT kernel-enforced (needs Landlock ABI v9 / kernel 7.1). \
              Bubblewrap masks no escape sockets: none of the ones it would mask (D-Bus, \
-             systemd, container runtimes not allowed by a docker key) exist or are visible \
+             systemd, WSL interop, container runtimes not allowed by a docker key) exist or are visible \
              to this user. Any other pathname socket on the host stays reachable.",
         );
     } else if bwrap_active {
         ui::info(&format!(
             "UNIX-socket connect is NOT kernel-enforced (needs Landlock ABI v9 / kernel 7.1). \
              Bubblewrap masks {socket_masks} known escape socket(s) (D-Bus, systemd, \
-             container runtimes); any other pathname socket on the host stays reachable."
+             WSL interop, container runtimes); any other pathname socket on the host stays reachable."
         ));
     } else {
         crate::ui::warn(&unix_sockets_unrestricted(
@@ -4209,9 +4376,78 @@ fn hidden_by_private_mount(path: &Path, rules: &[landlock_mod::FsRule]) -> bool 
             .any(|r| path.starts_with(&r.path))
 }
 
+/// `allow.exec` grants for Windows programs, which cannot start while
+/// bubblewrap hides the WSL interop sockets (#1349).
+///
+/// shortcut: finds grants on `/mnt/<drive>` and `.exe` files, not a directory
+/// elsewhere that holds one. Look inside when someone reports it.
+#[cfg(any(target_os = "linux", test))]
+fn windows_exec_grants_warning(exec: &[PathBuf], interop_hidden: bool) -> Option<String> {
+    if !interop_hidden {
+        return None;
+    }
+    let grants: Vec<String> = exec
+        .iter()
+        .filter(|p| {
+            // The join makes a grant of the drive itself, `/mnt/c`, count.
+            crate::agent::is_windows_interop_path(&p.join("x"))
+                || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        })
+        .map(|p| strip_control(&p.display().to_string()))
+        .collect();
+    (!grants.is_empty()).then(|| {
+        format!(
+            "allow.exec cannot start Windows programs in this run: {}. Bubblewrap hides the \
+             WSL interop socket they need. Run them from a terminal outside cplt. See \
+             docs/known-impacts.md.",
+            grants.join(", ")
+        )
+    })
+}
+
+/// One warning per runtime dir whose MCP broker mask hides `allow.*` grants
+/// (#1383).
+#[cfg(target_os = "linux")]
+fn broker_hidden_grants_warnings(
+    grants: &[(&str, &[PathBuf])],
+    runtime_dirs: &[PathBuf],
+    masks: &bubblewrap::DenyMasks,
+    broker_active: bool,
+) -> Vec<String> {
+    if !broker_active {
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = runtime_dirs
+        .iter()
+        .map(|d| crate::config::canonicalize_deepest(d))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.iter()
+        .filter_map(|dir| {
+            let hidden: Vec<String> = grants
+                .iter()
+                .flat_map(|(key, paths)| paths.iter().map(move |p| (key, p)))
+                .filter(|(_, p)| masks.hides_grant(dir, &crate::config::canonicalize_deepest(p)))
+                .map(|(key, p)| format!("{key} {}", strip_control(&p.display().to_string())))
+                .collect();
+            (!hidden.is_empty()).then(|| {
+                format!(
+                    "The MCP broker hides the runtime dir {} from the sandbox, so these grants \
+                     have no effect inside it in this run: {}. To use them, pass \
+                     --no-mcp-broker <id> for each brokered server, or set \
+                     sandbox.mcp_broker = false.",
+                    strip_control(&dir.display().to_string()),
+                    hidden.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// Env-derived text (paths, bwrap's error) without control characters, for
 /// a line printed to the terminal.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn strip_control(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '?' } else { c })
@@ -4371,8 +4607,9 @@ fn unix_sockets_unrestricted(probe_failed: bool) -> String {
     format!(
         "UNIX sockets are NOT restricted in this run: Landlock cannot gate connect(2) \
          below ABI v9 (kernel 7.1) and Bubblewrap is not active, so nothing masks them. \
-         An agent can reach the D-Bus session bus or a container daemon socket and \
-         execute code outside the sandbox. {}",
+         An agent can reach the D-Bus session bus, a container daemon socket or, on WSL2, \
+         the interop socket that starts Windows programs, and execute code outside the \
+         sandbox. {}",
         if probe_failed {
             "Bubblewrap is installed but its probe failed; run `cplt doctor` for the user \
              namespace / AppArmor fix that closes the known paths."
@@ -4777,6 +5014,36 @@ fn unmasked_credential_warnings(
         .collect()
 }
 
+/// What the Gradle warning adds when the sandbox can still read the host's
+/// daemon state: Landlock has no deny below the granted Gradle user home.
+#[cfg(target_os = "linux")]
+fn unmasked_gradle_note(
+    dirs: &[PathBuf],
+    rules: &[landlock_mod::FsRule],
+    masks: Option<&bubblewrap::DenyMasks>,
+) -> String {
+    let readable = |dir: &Path| {
+        rules.iter().any(|r| {
+            r.access.read && std::fs::canonicalize(&r.path).is_ok_and(|p| dir.starts_with(p))
+        })
+    };
+    let fix = if masks.is_some() {
+        "Bubblewrap could not mask it there."
+    } else {
+        "Install bubblewrap to hide it."
+    };
+    dirs.iter()
+        .filter(|d| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_some()))
+        .filter(|d| readable(d) && !masks.is_some_and(|m| m.covers(d)))
+        .map(|d| {
+            format!(
+                " Its state in {} is readable in this run. {fix}",
+                d.display()
+            )
+        })
+        .collect()
+}
+
 /// Create the planned missing home Git config files (#553) and return what
 /// was made, or with `inspect_only`, what a launch would make.
 #[cfg(target_os = "linux")]
@@ -4823,7 +5090,9 @@ struct BwrapPlan {
     nested_repos: Vec<PathBuf>,
     nested_capped: bool,
     credential_links: Vec<landlock_mod::CredentialLink>,
+    /// Resolved credentials and `host_gradle_dirs`: what the pins keep in place.
     credential_targets: Vec<PathBuf>,
+    host_gradle_dirs: Vec<PathBuf>,
     ro_protect: Vec<PathBuf>,
     pins: Vec<PathBuf>,
     host_run: Vec<PathBuf>,
@@ -4884,8 +5153,15 @@ fn bwrap_plan(
     // there, and pins the directories above it so `mv ssh ssh2 && mkdir ssh`
     // cannot swap in a fresh one under the link.
     let credential_links = landlock_mod::credential_links(config.home_dir, &policy.fs_rules);
-    let credential_targets: Vec<PathBuf> =
-        credential_links.iter().map(|l| l.target.clone()).collect();
+    let host_gradle_dirs: Vec<PathBuf> = policy::gradle_daemon_dirs(config.home_dir)
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .collect();
+    let credential_targets: Vec<PathBuf> = credential_links
+        .iter()
+        .map(|l| l.target.clone())
+        .chain(host_gradle_dirs.iter().cloned())
+        .collect();
     let (ro_protect, pins, host_run) =
         overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
 
@@ -4893,8 +5169,8 @@ fn bwrap_plan(
     // directories, but Bubblewrap can shadow them at the mount level — denied
     // files read as EACCES, denied dirs read as empty (macOS gives EACCES for
     // both; the content is unreachable either way).
-    // Built-in UNIX-socket masks (Finding A): D-Bus, systemd's private socket
-    // and — unless --allow-docker — the container-runtime sockets. Each is an
+    // Built-in UNIX-socket masks (Finding A): D-Bus, systemd's private socket,
+    // WSL's interop sockets and — unless --allow-docker — the container-runtime sockets. Each is an
     // escape *out of* the sandbox, and below kernel 7.1 Landlock cannot gate
     // connect(2) to a pathname socket at all, so a bwrap mount mask is the only
     // thing that can take them away. Non-existent entries are dropped here so
@@ -4923,6 +5199,8 @@ fn bwrap_plan(
         config.extra_deny,
         &socket_masks,
         &credential_links,
+        &landlock_mod::pnpm_lock_dirs(config),
+        &host_gradle_dirs,
         config.scratch_dir,
         create_mask_placeholder,
     );
@@ -4932,6 +5210,7 @@ fn bwrap_plan(
         nested_capped,
         credential_links,
         credential_targets,
+        host_gradle_dirs,
         ro_protect,
         pins,
         host_run,
@@ -5507,6 +5786,7 @@ fn prepare_impl(
         nested_capped,
         credential_links,
         credential_targets,
+        host_gradle_dirs,
         mut ro_protect,
         mut pins,
         mut host_run,
@@ -5720,6 +6000,13 @@ fn prepare_impl(
     for w in unmasked_credential_warnings(&credential_links, masks) {
         ui::warn(&w);
     }
+    if !inspect_only
+        && let Some(w) = host_gradle_warning(config, &host_gradle_dirs, || {
+            unmasked_gradle_note(&host_gradle_dirs, &policy.fs_rules, masks)
+        })
+    {
+        ui::warn(&w);
+    }
 
     // #524: the read-only bind on a dotfiles target is bwrap's; Landlock
     // alone leaves it writable through the tree it sits in. Say so rather
@@ -5826,6 +6113,29 @@ fn prepare_impl(
         bwrap_wrapper.is_some().then_some(&deny_masks),
         deny_masks.socket_mask_count(),
     );
+    let wsl_interop_hidden = bwrap_wrapper.is_some()
+        && crate::agent::is_wsl()
+        && deny_masks.covers(Path::new("/run/WSL"));
+    if let Some(warning) = windows_exec_grants_warning(config.extra_exec, wsl_interop_hidden) {
+        ui::warn(&warning);
+    }
+    // A broker run always has bubblewrap: `mcp_backstop` refused it otherwise.
+    for warning in broker_hidden_grants_warnings(
+        &[
+            ("allow.read", config.extra_read),
+            ("allow.write", config.extra_write),
+            ("allow.exec", config.extra_exec),
+            ("allow.socket", config.extra_socket),
+        ],
+        &policy::linux_runtime_dirs(
+            policy::current_uid(),
+            policy::xdg_runtime_dir_env().as_deref(),
+        ),
+        &deny_masks,
+        config.mcp_socket.is_some(),
+    ) {
+        ui::warn(&warning);
+    }
 
     // #386: a configured deny the backend cannot honour refuses the launch
     // when `sandbox.refuse_unenforced` is on (new configs); unset keeps the
@@ -5931,6 +6241,7 @@ fn prepare_impl(
         proxy_port: config.proxy_port,
         state_exposed: false,
         opencode_auth_refused: None,
+        wsl_interop_hidden,
         placeholder_dirs: Vec::new(),
         agent: config.agent,
         allow_localhost: config.localhost_ports.to_vec(),
@@ -6196,6 +6507,28 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn supervised_preflight_requires_spawn_authorization() {
+        use crate::supervisor::{authorize, test_hooks::isolated};
+
+        isolated(
+            "sandbox::tests::supervised_preflight_requires_spawn_authorization",
+            || {
+                let home = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let mut config = test_config(home.path(), &[]);
+                config.project_dir = project.path();
+                let sandbox = prepare(&config).unwrap();
+                let result = authorize(|| preflight(&sandbox)).unwrap();
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Failed to run sandbox-exec: supervised launch cancelled"
+                );
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn keychain_probe_gets_only_the_helper_env() {
         let before = crate::clean_env::helper_env_calls();
         // A stub, never the real keychain.
@@ -6298,6 +6631,19 @@ mod tests {
             &[rule("/tmp/ro", false)]
         ));
         assert_eq!(strip_control("a\x1b[31mb\nc"), "a?[31mb?c");
+    }
+
+    #[test]
+    fn windows_exec_grants_are_named_only_while_interop_is_hidden() {
+        let grants = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+        for path in ["/mnt/c", "/mnt/c/tools", "/opt/tool.exe", "/opt/TOOL.EXE"] {
+            let exec = grants(&["/opt/homebrew", path]);
+            let warning = windows_exec_grants_warning(&exec, true).unwrap();
+            assert!(warning.contains(&format!("run: {path}. ")), "{warning}");
+            assert_eq!(windows_exec_grants_warning(&exec, false), None);
+        }
+        let ordinary = grants(&["/mnt/data/tools", "/mnt/wsl/tools", "/opt/exe"]);
+        assert_eq!(windows_exec_grants_warning(&ordinary, true), None);
     }
 
     #[test]
@@ -6451,6 +6797,95 @@ mod tests {
         let unmasked = bubblewrap::build_deny_masks(&[], &[], &[], None);
         let w = unmasked_credential_warnings(&links, Some(&unmasked));
         assert!(w.len() == 1 && w[0].contains("could not mask"), "{w:?}");
+    }
+
+    #[test]
+    fn host_gradle_warning_needs_a_shared_loopback_and_a_running_daemon() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().canonicalize().unwrap();
+        let dirs = [home.join(".gradle/daemon")];
+        std::fs::create_dir_all(dirs[0].join("8.14.8")).unwrap();
+        let daemon = crate::gradle_init::tests::Process::start(&[
+            "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+        ]);
+        let log = format!("8.14.8/daemon-{}.out.log", daemon.0.id());
+        std::fs::write(dirs[0].join(log), "").unwrap();
+
+        let mut config = test_config(&home, &[]);
+        let warning = |c: &SandboxConfig| host_gradle_warning(c, &dirs, || " NOTE".into());
+        let off = warning(&config);
+        config.allow_localhost_any = true;
+        let on = warning(&config);
+        config.netns = true;
+        let netns = warning(&config);
+        config.netns = false;
+        let add = |version: &str| {
+            let dir = dirs[0].join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("daemon-{}.out.log", daemon.0.id())), "").unwrap();
+        };
+        add("9.2.1");
+        let two = warning(&config).unwrap();
+        ["7.1", "7.2", "7.3", "7.4"].into_iter().for_each(add);
+        let many = warning(&config).unwrap();
+        std::fs::remove_dir_all(&dirs[0]).unwrap();
+        add("a name in words");
+        let unnamed = warning(&config).unwrap();
+        drop(daemon);
+        let ended = warning(&config);
+
+        assert_eq!(off, None, "allow_localhost_any is off");
+        let on = on.expect("a daemon is running");
+        assert!(
+            on.contains("(Gradle 8.14.8)") && on.ends_with(" NOTE"),
+            "{on}"
+        );
+        assert!(on.contains("`gradle --stop` with that version"), "{on}");
+        assert!(
+            two.contains("(Gradle 8.14.8, 9.2.1)") && two.contains("with each of those versions"),
+            "{two}"
+        );
+        assert!(many.contains("7.4, 8.14.8, ...)"), "{many}");
+        assert!(
+            unnamed.contains("is running. With") && unnamed.contains("`gradle --stop` outside"),
+            "{unnamed}"
+        );
+        assert_eq!(netns.is_none(), cfg!(target_os = "linux"), "{netns:?}");
+        assert_eq!(ended, None, "only files left behind");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readable_gradle_daemon_state_is_noted_unless_masked() {
+        let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = base.path().canonicalize().unwrap();
+        let dirs = [home.join(".gradle/daemon")];
+        std::fs::create_dir_all(&dirs[0]).unwrap();
+        let rules = [landlock_mod::FsRule {
+            nofollow: false,
+            path: home.join(".gradle"),
+            access: landlock_mod::FsAccess {
+                read: true,
+                write: false,
+                execute: false,
+                ioctl: false,
+                create_dirs: false,
+            },
+        }];
+        let masks =
+            |host: &[PathBuf]| bubblewrap::plan_deny_masks(&[], &[], &[], &[], host, None, true);
+
+        assert!(
+            unmasked_gradle_note(&dirs, &rules, None).is_empty(),
+            "nothing to note before Gradle has run on the host"
+        );
+        std::fs::create_dir(dirs[0].join("8.14")).unwrap();
+        let w = unmasked_gradle_note(&dirs, &rules, None);
+        assert!(w.contains("Install bubblewrap"), "{w:?}");
+        let w = unmasked_gradle_note(&dirs, &rules, Some(&masks(&[])));
+        assert!(w.contains("could not mask"), "{w:?}");
+        assert!(unmasked_gradle_note(&dirs, &rules, Some(&masks(&dirs))).is_empty());
+        assert!(unmasked_gradle_note(&dirs, &[], None).is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -6895,6 +7330,49 @@ mod tests {
         assert!(refuse_unreadable_hooks_path(&test_config(tmp.path(), &[])).is_ok());
     }
 
+    /// The git directory a root's own `.git` file names is protected whether
+    /// or not git can read it, unless it lies outside every writable root. A
+    /// `.git` file that leads nowhere refuses the launch.
+    #[test]
+    fn launch_git_dirs_come_from_disk_when_git_cannot_read_them() {
+        crate::with_env_lock_no_xdg(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let project = base.join("p");
+            for d in ["p/.bare/refs", "p/objects", "outside/refs"] {
+                std::fs::create_dir_all(base.join(d)).unwrap();
+            }
+            let config = SandboxConfig {
+                project_dir: &project,
+                ..test_config(&base, &[])
+            };
+            assert_eq!(launch_git_dirs(&config), Ok(vec![]), "no repository");
+            std::fs::write(project.join(".git"), "gitdir: .bare\n").unwrap();
+            assert_eq!(launch_git_dirs(&config), Ok(vec![project.join(".bare")]));
+            std::fs::write(project.join(".git"), "gitdir: ../outside\n").unwrap();
+            assert_eq!(launch_git_dirs(&config), Ok(vec![]), "outside every root");
+            std::fs::write(project.join(".git"), "gitdir: .gone\n").unwrap();
+            let err = launch_git_dirs(&config).unwrap_err();
+            assert!(err.contains("does not lead to a git directory"), "{err}");
+            std::fs::create_dir(project.join("a\"b")).unwrap();
+            std::fs::write(project.join(".git"), "gitdir: a\"b\n").unwrap();
+            assert_eq!(
+                launch_git_dirs(&config),
+                Ok(vec![]),
+                "a name no rule can hold"
+            );
+            let roots = std::slice::from_ref(&project);
+            assert_eq!(unnameable_git_dirs(roots), [project.join("a\"b")]);
+            std::fs::write(project.join(".git"), "gitdir: .bare\n").unwrap();
+            assert_eq!(unnameable_git_dirs(roots), Vec::<PathBuf>::new());
+            // A bare repository with only its `config` left.
+            std::fs::remove_file(project.join(".git")).unwrap();
+            let config_text = "[core]\n\trepositoryformatversion = 0\n";
+            std::fs::write(project.join("config"), config_text).unwrap();
+            assert_eq!(launch_git_dirs(&config), Ok(vec![project.clone()]));
+        });
+    }
+
     pub(super) fn test_config<'a>(home_dir: &'a Path, grants: &'a [PathBuf]) -> SandboxConfig<'a> {
         SandboxConfig {
             project_dir: Path::new("/project"),
@@ -6989,6 +7467,75 @@ mod tests {
             .unwrap();
         let text = describe(&sandbox);
         assert!(text.rfind(";; Broker staging is private").unwrap() > text.rfind(&grant).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn caller_loss_between_bwrap_and_landlock_prevents_fallback_spawn() {
+        use crate::{session_summary, supervisor};
+        supervisor::test_hooks::isolated(
+            "sandbox::tests::caller_loss_between_bwrap_and_landlock_prevents_fallback_spawn",
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path();
+                let project = home.join("project");
+                std::fs::create_dir(&project).unwrap();
+                let mut sandbox = prepare(&SandboxConfig {
+                    project_dir: &project,
+                    use_bubblewrap: Some(false),
+                    agent: Agent::Shell,
+                    ..test_config(home, &[])
+                })
+                .unwrap();
+                sandbox.bwrap_wrapper = Some(bubblewrap::BubblewrapWrapper {
+                    bwrap_path: home.join("absent-bwrap"),
+                    bwrap_args: Vec::new(),
+                    fs_rules: Vec::new(),
+                    net_rules: Vec::new(),
+                    bind_rules: Vec::new(),
+                    restrict_net_connect: false,
+                    restrict_net_bind: false,
+                    strict: false,
+                    deny_mask_count: 0,
+                    socket_mask_count: 0,
+                    proc_limited_on_fallback: false,
+                    ro_overlays_on_fallback: Vec::new(),
+                    proxy_forced: false,
+                    plain_file: None,
+                });
+                let path = home.join("summary.json");
+                session_summary::begin("shell");
+                session_summary::set_path(session_summary::Target::open(&path).unwrap());
+                let fallback = std::cell::Cell::new(false);
+                let code = super::exec::exec(
+                    &sandbox,
+                    Path::new("/bin/sh"),
+                    &["-c".into(), "exit 7".into()],
+                    &project,
+                    &[],
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    &crate::config::GhGuardPolicy::default(),
+                    &crate::config::GitGuardPolicy::default(),
+                    true,
+                    &|| {
+                        assert!(!fallback.replace(true));
+                        supervisor::test_hooks::lose_caller();
+                    },
+                );
+                assert!(fallback.get(), "the dispatcher must try the Landlock path");
+                assert_eq!(code, 143);
+                session_summary::write_if_requested();
+                let value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(
+                    value.get("startup_ms").is_none(),
+                    "Landlock spawned: {value}"
+                );
+            },
+        );
     }
 
     /// #1017: with the OAuth guard on, v2's explicit service port is bindable.
@@ -8382,10 +8929,12 @@ mod tests {
             },
             "the file mask must reach doctor's probe"
         );
-        assert!(
-            !home.join(".cache").exists(),
-            "the probe's scratch dir and the ancestors it made are removed"
-        );
+        for dir in [".cache", ".cplt-scratch"] {
+            assert!(
+                !home.join(dir).exists(),
+                "the probe removes the directories it made: {dir}"
+            );
+        }
     }
 
     /// #553: files are created only once Bubblewrap will wrap the run. With
@@ -8453,6 +9002,40 @@ mod tests {
             !prepared.policy.fs_rules.iter().any(proc_rule),
             "the fallback policy must not grant /proc"
         );
+    }
+
+    /// #1252: `ro_overlays_on_fallback` reaches the bwrap wrapper after
+    /// `prepare` when `readonly_host_tool_paths` is on, so a spawn-time
+    /// fallback to plain Landlock still warns about every overlay path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ro_overlays_on_fallback_reaches_the_wrapper() {
+        if bubblewrap::check_availability().is_none() {
+            assert!(
+                std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+                "sandbox required by CPLT_TEST_REQUIRE_SANDBOX but bwrap is unavailable"
+            );
+            eprintln!("skipped: bwrap not installed");
+            return;
+        }
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+        let home = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+
+        let off = test_config(&home, &[]);
+        let prepared_off = prepare(&off).expect("prepare");
+        let w_off = prepared_off.bwrap_wrapper.as_ref().expect("bwrap active");
+        assert!(
+            w_off.ro_overlays_on_fallback.is_empty(),
+            "key off must not populate ro_overlays_on_fallback"
+        );
+
+        let mut on = test_config(&home, &[]);
+        on.readonly_host_tool_paths = true;
+        let prepared_on = prepare(&on).expect("prepare");
+        let w_on = prepared_on.bwrap_wrapper.as_ref().expect("bwrap active");
+        let expected = crate::env_read_lock(|| host_tool_ro_overlays(&home, true));
+        assert!(!expected.is_empty());
+        assert_eq!(w_on.ro_overlays_on_fallback, expected);
     }
 
     /// What a launch under Bubblewrap does with the plan: create each entry,
@@ -9112,7 +9695,10 @@ mod tests {
         let h = Path::new("/h");
         for f in [".zshrc.zwc", ".zcompdump", ".zcompdump-host-5.9"] {
             let err = validate_grant_path("allow.write", &h.join(f), h).unwrap_err();
-            assert!(err.contains("zsh caches"), "{err}");
+            assert!(
+                err.contains("cplt does not allow explicit write grants for zsh caches"),
+                "{err}"
+            );
         }
         assert!(validate_grant_path("allow.read", &h.join(".zshrc.zwc"), h).is_ok());
         assert!(validate_grant_path("allow.write", &h.join("x/.zshrc.zwc"), h).is_ok());
@@ -9159,6 +9745,60 @@ mod tests {
         config.agent_dirs = &agent;
         let warn = keep_cplt_state_out_of_grants(&config).unwrap().unwrap();
         assert!(warn.contains("cplt's state directory"), "{warn}");
+    }
+
+    #[test]
+    fn a_grant_in_the_scratch_base_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let base = h.join(".cplt-scratch");
+        std::fs::create_dir_all(base.join("s")).unwrap();
+        std::fs::create_dir_all(h.join("work")).unwrap();
+        std::os::unix::fs::symlink(&base, h.join("link")).unwrap();
+        for p in [
+            base.clone(),
+            base.join("s"),
+            base.join("not-there-yet"),
+            h.join("link/s"),
+            h.join("work/../.cplt-scratch/s"),
+        ] {
+            for key in ["allow.read", "allow.write", "allow.exec", "allow.socket"] {
+                let err = validate_grant_path(key, &p, &h).unwrap_err();
+                assert!(err.contains("scratch directory"), "{key} {p:?}: {err}");
+                assert!(err.contains("grant a directory outside"), "{err}");
+            }
+        }
+        for key in ["allow.read", "allow.write", "allow.exec"] {
+            assert!(validate_grant_path(key, &h.join("work"), &h).is_ok());
+            assert!(validate_grant_path(key, &h.join(".cplt-scratch-x"), &h).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_project_in_the_scratch_base_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let project = h.join(".cplt-scratch/s/proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let link = h.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        for dir in [&project, &link] {
+            let mut config = test_config(&h, &[]);
+            config.project_dir = dir;
+            let err = prepare(&config).err().expect("must be refused");
+            assert!(err.contains("the project directory"), "{err}");
+            assert!(err.contains("scratch directory"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_grant_that_covers_the_scratch_base_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let warn = |p: &Path| state_ancestor_warning("allow.write", p, &h, GrantLayer::Global);
+        assert!(validate_grant_path("allow.write", &h, &h).is_ok());
+        assert!(warn(&h).unwrap().contains(".cplt-scratch writable"));
+        assert!(!warn(&h.join(".config")).unwrap().contains(".cplt-scratch"));
     }
 
     /// #1095 review: each source of a state-dir ancestor gets its own remedy,
@@ -10493,6 +11133,7 @@ mod account_tests {
     fn unix_socket_warning_tells_probe_failure_from_missing_bwrap() {
         let missing = unix_sockets_unrestricted(false);
         assert!(missing.ends_with("Install bubblewrap to close the known paths."));
+        assert!(missing.contains("on WSL2, the interop socket"), "{missing}");
         let failed = unix_sockets_unrestricted(true);
         assert!(!failed.contains("Install bubblewrap"));
         assert!(failed.ends_with(

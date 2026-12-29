@@ -47,14 +47,31 @@
 //! | `diff.<d>.textconv` | `diff --quiet` (via `.gitattributes`) | `--no-textconv` |
 //! | `filter.<f>.clean` | `status`, `diff` (via `.gitattributes`) | refuse — see below |
 //! | `filter.<f>.process` | `status`, `diff` (via `.gitattributes`) | refuse — see below |
+//! | `remote.<r>.uploadpack`, `ext::` URLs | any object read, via a partial clone's lazy fetch | `GIT_NO_LAZY_FETCH`, no transport — see below |
+//!
+//! # Lazy fetches
+//!
+//! In a partial clone (`extensions.partialClone` plus `remote.<r>.promisor`),
+//! any command that reads a missing object (`cat-file`, `rev-parse
+//! <rev>^{commit}`, `diff`) fetches it from the promisor remote first. The
+//! remote's URL and `uploadpack` are repository config, so the fetch runs a
+//! program of the repository's choosing: `remote.<r>.uploadpack` for a local
+//! path, the URL itself for `ext::`. Neither has a fixed key `-c` could name.
+//! [`distrust_repo_config`] turns lazy fetching off (`GIT_NO_LAZY_FETCH`, git
+//! 2.44 and later) and, for older git, refuses every transport
+//! (`GIT_ALLOW_PROTOCOL` set to [`NO_PROTOCOL`]; the repository's own
+//! `protocol.<name>.allow` cannot override it, unlike `protocol.allow`), so
+//! the fetch dies before it starts a program. The object then reads as missing.
 //!
 //! Not reachable by any subcommand cplt runs, but overridden anyway because the
 //! cost is nil and the next subcommand someone adds must not reopen the hole:
 //! `core.hooksPath`, `core.pager`, `core.editor`, `sequence.editor`,
-//! `core.sshCommand`, `core.gitProxy`, `core.alternateRefsCommand`,
-//! `credential.helper`, `uploadpack.packObjectsHook`, `gpg.program`.
+//! `core.sshCommand`, `core.gitProxy`, `core.askPass`,
+//! `core.alternateRefsCommand`, `credential.helper`,
+//! `uploadpack.packObjectsHook`, `gpg.program`.
 //!
-//! Confirmed *not* a vector: `alias.*` (git refuses to let an alias shadow a
+//! Confirmed *not* a vector: `alias.*`, except `remote-/` (see
+//! [`refuse_transport`]) (git refuses to let an alias shadow a
 //! builtin, and every subcommand cplt runs is a builtin), `filter.<f>.smudge`
 //! (checkout only), `merge.<m>.driver` (merge only), `diff.<d>.command`
 //! (external diff, ignored by `--numstat` and `--quiet`).
@@ -461,9 +478,24 @@ pub const CONFIG_OVERRIDES: &[(&str, &str, &str)] = &[
         "Alternates enumeration only. Cost: none.",
     ),
     (
+        "core.askPass",
+        "",
+        "Empty skips SSH_ASKPASS too, so a credential prompt falls through to \
+         GIT_TERMINAL_PROMPT=0 and fails. The parent authenticates nothing. \
+         Cost: none.",
+    ),
+    (
         "credential.helper",
         "",
         "Empty resets the helper list. The parent authenticates nothing. \
+         Cost: none.",
+    ),
+    (
+        "protocol.allow",
+        "never",
+        "Default only: the repository's own protocol.<name>.allow beats it, \
+         so GIT_ALLOW_PROTOCOL (NO_PROTOCOL) is the guard, not this. Kept so \
+         a caller that drops the env var still starts from no transport. \
          Cost: none.",
     ),
     (
@@ -618,7 +650,9 @@ thread_local! {
 /// `core.hooksPath` and `detect` reads `commit.gpgsign`, both to decide what the
 /// sandbox must allow. Blanking global config would silently break sandbox path
 /// detection for every hooks user, and buys nothing: the threat is the
-/// *repository's* config, not the user's.
+/// *repository's* config, not the user's. The sandbox grants `~/.gitconfig`
+/// and `~/.config/git/config` read-only (`sandbox_policy::HOME_CONFIG_FILES`),
+/// and `-c` beats global config as well.
 fn harden(cmd: &mut Command) {
     #[cfg(test)]
     HARDENED_COMMANDS.with(|n| n.set(n.get() + 1));
@@ -626,6 +660,22 @@ fn harden(cmd: &mut Command) {
     // Only the helper allowlist: no inherited GIT_* (same reasoning as
     // `gh_proxy::detect_current_repo`) and no token from the user's shell.
     crate::clean_env::helper_env(cmd);
+    distrust_repo_config(cmd);
+}
+
+/// Treat the repository's own git config as untrusted input for `cmd`.
+///
+/// For a parent-side git that runs in, or on, a repository the agent can
+/// write. It sets the environment below and prepends `--no-pager` and the
+/// [`CONFIG_OVERRIDES`], so it must be applied before the subcommand is added.
+/// It does not clear the inherited environment; [`command`] does that first,
+/// and a caller that keeps some `GIT_*` on purpose must vet them itself.
+///
+/// A call that needs the network sets `GIT_ALLOW_PROTOCOL` to the protocols
+/// it uses after this, and never lets the repository's config name the
+/// remote: see `gh_proxy::ls_remote_default_branch`, which runs from `/` on a
+/// URL.
+pub fn distrust_repo_config(cmd: &mut Command) {
     cmd
         // Skip /etc/gitconfig. Matches the sandboxed child's hardening
         // (`sandbox_policy::HARDENING_ENV_VARS`). Cost: a site-wide
@@ -640,41 +690,220 @@ fn harden(cmd: &mut Command) {
         // every site: read-only queries never take the index lock.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null());
+    refuse_transport(cmd);
+    // Every caller pipes stdout, so no pager would start; this makes it
+    // independent of that, `pager.<cmd>` included.
+    cmd.arg("--no-pager");
     for (key, value, _) in CONFIG_OVERRIDES {
         cmd.arg("-c").arg(format!("{key}={value}"));
     }
 }
 
-/// Broker checkout reads only private administration. Do not route this through
-/// command(): its content-filter probe would discover an ambient repository.
-/// No common config, global config, hooks or transport may enter this command.
-#[allow(clippy::disallowed_methods)] // trusted_git resolves outside agent-writable paths
-pub(crate) fn private_checkout_command(
-    private: &Path,
-    worktree: &Path,
-    sha: &str,
-) -> Option<Command> {
-    let mut cmd = private_data_command(private, worktree)?;
-    cmd.args(["read-tree", "--reset", "-u", sha]);
-    Some(cmd)
+/// No lazy fetch and no transport for `cmd`: the part of
+/// [`distrust_repo_config`] that changes no config value the git gate reads.
+/// It adds `-c` arguments, so apply it before the subcommand.
+///
+/// For a parent-side query that must read the repository's config exactly as
+/// the sandboxed git will see it, such as the git guard's launch facts, and so
+/// cannot take the [`CONFIG_OVERRIDES`]. Such a query must not run anything
+/// that could reach the program-naming keys those override.
+pub fn refuse_transport(cmd: &mut Command) {
+    cmd
+        // A partial clone fetches a missing object from its promisor remote,
+        // running whatever `remote.<r>.uploadpack` or an `ext::` URL names.
+        // See "Lazy fetches" above. Git 2.44 and later.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // No transport: the lazy-fetch guard for git before 2.44, and for
+        // any other fetch the repository's config could start. Wins over
+        // `protocol.<name>.allow` in that config. See [`NO_PROTOCOL`].
+        .env("GIT_ALLOW_PROTOCOL", NO_PROTOCOL)
+        .env("GIT_PROTOCOL_FROM_USER", "0");
+    // `remote.<r>.vcs=/` names the one helper the allowlist passes, and git
+    // runs it as `git remote-/`. No `git-remote-/` file can exist, but git
+    // then tries an alias: `[alias "remote-/"] command = !cmd` directly, or
+    // `help.autocorrect` turning the unknown `remote-/` into a near alias such
+    // as `alias.remote-a`. Both run `cmd` in the parent. Command-scope `-c`
+    // beats repository config and reaches the `git remote-/` child through
+    // `GIT_CONFIG_PARAMETERS`. The empty `alias.remote-/.command` alone stops
+    // both (`expansion of alias 'remote-/' failed; '' is not a git
+    // command`); `help.autocorrect=0` covers a git ever autocorrecting past a
+    // failed alias; on a git without subsection aliases it may be the only guard. Neither key is one the git gate reads, so the
+    // guard's launch queries take them too. An old-style `alias.remote-/` is
+    // not a valid key.
+    for (key, value) in HELPER_LOOKUP_OVERRIDES {
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
+    // `PATH` is deliberately the caller's; the content filters git would
+    // look up on it are turned off by [`neutralise_filters`]. With no transport allowed, git
+    // starts no `git-remote-<helper>` from it. The
+    // calls that allow a transport (`gh_proxy::ls_remote_default_branch`,
+    // the clone fallback in main.rs) pin `PATH` themselves.
 }
 
-/// Private checkout and raw blob verification share the same config isolation.
+/// Turn off every content filter `cmd` would see, whatever config defines it.
+///
+/// A filter's command (`filter.lfs.process = git-lfs filter-process`) is
+/// resolved through `PATH`, and `PATH` may hold a directory the agent can
+/// write ahead of the real one, so a parent-side git that reads or writes
+/// working-tree content could run a planted program outside the sandbox. An
+/// empty `process`/`clean`/`smudge` with `required=false` makes git pass
+/// content through unchanged (checked on git 2.54 and 2.56). Cost: the audit
+/// sees LFS-tracked files as pointer changes.
+///
+/// The names come from `git config --includes --name-only --get-regexp`
+/// run as `cmd` itself would be: same program, environment, working
+/// directory and the first `leading` arguments (everything before the
+/// subcommand). So global, XDG, `include.path` and `includeIf` files are all
+/// seen exactly as the real command sees them. Repository-defined names are
+/// neutralised too; [`content_filter_probe`] still refuses those.
+///
+/// Call it on the fully built command, right before it runs: a change to its
+/// environment or working directory afterwards would make the listing stale.
+/// Never cached for the same reason: `includeIf "onbranch:"` depends on
+/// `HEAD`, which the agent moves.
+///
+/// Set through `GIT_CONFIG_COUNT`, appended to any entries already on `cmd`,
+/// not `-c`: `-c` splits at the first `=`, and a subsection name may hold one.
+///
+/// Fails closed: if the listing cannot be read, the caller must not run `cmd`.
+pub fn neutralise_filters(cmd: &mut Command, leading: usize) -> std::io::Result<()> {
+    let names = filter_names_for(cmd, leading)?;
+    append_config(cmd, &filter_overrides(&names));
+    Ok(())
+}
+
+fn filter_overrides(names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .flat_map(|name| {
+            [
+                ("process", ""),
+                ("clean", ""),
+                ("smudge", ""),
+                ("required", "false"),
+            ]
+            .map(|(key, value)| (format!("filter.{name}.{key}"), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Append `pairs` to the `GIT_CONFIG_COUNT` entries already set on `cmd`.
+pub fn append_config(cmd: &mut Command, pairs: &[(String, String)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let start: usize = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "GIT_CONFIG_COUNT")
+        .and_then(|(_, v)| v?.to_str()?.parse().ok())
+        .unwrap_or(0);
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", start + i), key)
+            .env(format!("GIT_CONFIG_VALUE_{}", start + i), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (start + pairs.len()).to_string());
+}
+
+/// The filter names git would see for `cmd`.
+#[allow(clippy::disallowed_methods)] // `cmd`'s own program, already resolved
+fn filter_names_for(cmd: &Command, leading: usize) -> std::io::Result<Vec<String>> {
+    let mut list = Command::new(cmd.get_program());
+    list.env_clear();
+    for (k, v) in cmd.get_envs() {
+        if let Some(v) = v {
+            list.env(k, v);
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        list.current_dir(dir);
+    }
+    list.args(cmd.get_args().take(leading))
+        .args([
+            "config",
+            "--includes",
+            "--name-only",
+            "-z",
+            "--get-regexp",
+            r"^filter\.",
+        ])
+        .stdin(Stdio::null());
+    let out = output_bounded(list, GIT_TIMEOUT).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("could not list git content filters: {e}"))
+    })?;
+    // `--get-regexp` exits 1 when nothing matches.
+    let names = match out.status.code() {
+        Some(0) => parse_filter_names(&String::from_utf8_lossy(&out.stdout)),
+        Some(1) if out.stdout.is_empty() => Vec::new(),
+        _ => {
+            return Err(std::io::Error::other(format!(
+                "could not list git content filters: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    };
+    Ok(names)
+}
+
+/// `filter.<name>.<key>` NUL-separated keys to the distinct `<name>`s. The
+/// name may hold dots, so the key is the part after the last one.
+fn parse_filter_names(keys: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for key in keys.split('\0') {
+        if let Some((name, _)) = key
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// The `-c` overrides [`refuse_transport`] adds. See there.
+pub const HELPER_LOOKUP_OVERRIDES: &[(&str, &str)] =
+    &[("help.autocorrect", "0"), ("alias.remote-/.command", "")];
+
+/// The `GIT_ALLOW_PROTOCOL` value that allows no transport.
+///
+/// Not the empty string: git splits an empty value into a list holding one
+/// empty name, and a `::<url>` URL asks for the remote helper named `""`, so
+/// it passes and git runs `git-remote-` from `PATH` (git 2.56.1: `fatal:
+/// remote helper '' aborted session`). `/` is no URL scheme and no `::`
+/// helper name, so no transport passes (`fatal: transport '' not allowed`).
+/// The one thing it does name is `remote.<r>.vcs=/`: git then runs `git
+/// remote-/`, which finds no program but would fall through to an alias,
+/// so [`refuse_transport`] also neutralises `help.autocorrect` and
+/// `alias.remote-/`.
+pub const NO_PROTOCOL: &str = "/";
+
+/// Broker checkout and raw blob verification: reads only private
+/// administration. Do not route this through command(): its content-filter
+/// probe would discover an ambient repository. No common config, global
+/// config, hooks or transport may enter this command.
+///
+/// `finish` sets the working directory and adds the subcommand; the filter
+/// listing runs after it, on the finished command (`read-tree -u` runs smudge
+/// filters, a blob check clean filters).
 #[allow(clippy::disallowed_methods)] // trusted_git resolves outside agent-writable paths
-pub(crate) fn private_data_command(private: &Path, worktree: &Path) -> Option<Command> {
-    let mut cmd = Command::new(trusted_git()?);
+pub(crate) fn private_data_command(
+    private: &Path,
+    worktree: &Path,
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, String> {
+    let mut cmd = Command::new(trusted_git().ok_or("no trusted git binary")?);
     harden(&mut cmd);
+    // `harden` already refuses lazy fetches and every transport.
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .arg("-c")
-        .arg("protocol.allow=never")
         .arg("--git-dir")
         .arg(private)
         .arg("--work-tree")
         .arg(worktree);
-    Some(cmd)
+    let leading = cmd.get_args().count();
+    finish(&mut cmd);
+    neutralise_filters(&mut cmd, leading).map_err(|e| e.to_string())?;
+    Ok(cmd)
 }
 
 /// The tokens **before** the subcommand — the only position a git global flag
@@ -710,15 +939,20 @@ fn reads_worktree_content(args: &[&str]) -> bool {
         // Plain `ls-files` lists the index and never refreshes it, so no
         // filter runs. Options that stat or compare the worktree do not
         // get the exemption.
-        Some("ls-files") => args.iter().any(|a| {
-            a.starts_with("-m")
-                || a.starts_with("-d")
-                || a.starts_with("-k")
-                || a.starts_with("--modified")
-                || a.starts_with("--deleted")
-                || a.starts_with("--killed")
-                || a.starts_with("--debug")
-                || a.starts_with("--eol")
+        Some("ls-files") => args.iter().any(|a| match a.strip_prefix("--") {
+            Some(long) => ["modified", "others", "deleted", "killed", "debug", "eol"]
+                .iter()
+                .any(|f| long.starts_with(f)),
+            // Combined short flags (`-om`) count too.
+            None => a
+                .strip_prefix('-')
+                .is_some_and(|short| short.contains(['m', 'o', 'd', 'k'])),
+        }),
+        // `cat-file` reads blobs, but these options run filters or textconv.
+        Some("cat-file") => args.iter().any(|a| {
+            ["--filters", "--textconv", "--path"]
+                .iter()
+                .any(|f| a.starts_with(f))
         }),
         Some(sub) => !CONTENT_FREE_SUBCOMMANDS.contains(&sub),
         // No subcommand at all (`git --version`): nothing to read. Still
@@ -765,6 +999,40 @@ fn insert_diff_flags<'a>(args: &[&'a str]) -> Vec<&'a str> {
 #[must_use]
 #[allow(clippy::disallowed_methods)] // the sanctioned path itself: trusted_git() is what every other site routes through
 pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
+    match build(project_dir, args, |_| {}) {
+        Ok(cmd) => Some(cmd),
+        Err(GitOutputError::Io(e)) => {
+            crate::ui::warn(&format!("skipping a git query: {e}"));
+            None
+        }
+        Err(GitOutputError::Refused) => None,
+    }
+}
+
+/// [`command`], with `finish` applied to the built command before the
+/// content-filter listing, for a caller that must change its environment.
+/// The error says why no command was built.
+pub fn command_with(
+    project_dir: &Path,
+    args: &[&str],
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, String> {
+    build(project_dir, args, finish).map_err(|e| match e {
+        GitOutputError::Io(e) => e.to_string(),
+        GitOutputError::Refused => {
+            "git query refused (see the warning above), or no trusted git binary".into()
+        }
+    })
+}
+
+/// [`command`], telling a refusal from a failed filter listing, which
+/// [`try_output`] reports as an I/O error like a timed-out git.
+#[allow(clippy::disallowed_methods)] // the sanctioned path itself
+fn build(
+    project_dir: &Path,
+    args: &[&str],
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, GitOutputError> {
     if leading_globals(args)
         .iter()
         .any(|a| is_refused_leading_global(a))
@@ -776,37 +1044,96 @@ pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
             "refusing git invocation with a value-taking global flag: {args:?}. \
              Put config overrides in git::CONFIG_OVERRIDES instead."
         ));
-        return None;
+        return Err(GitOutputError::Refused);
     }
     if reads_worktree_content(args) {
         match content_filter_probe(project_dir) {
             Some(false) => {}
             Some(true) => {
                 warn_refused_once();
-                return None;
+                return Err(GitOutputError::Refused);
             }
             None => {
                 crate::ui::warn(&probe_timeout_message(project_dir));
-                return None;
+                return Err(GitOutputError::Refused);
             }
         }
     }
-    let mut cmd = Command::new(trusted_git()?);
+    let mut cmd = Command::new(trusted_git().ok_or(GitOutputError::Refused)?);
     harden(&mut cmd);
-    for arg in insert_diff_flags(args) {
-        cmd.arg(arg);
+    let args = insert_diff_flags(args);
+    let (globals, rest) = args.split_at(leading_globals(&args).len());
+    cmd.args(globals).current_dir(project_dir);
+    let leading = cmd.get_args().count();
+    cmd.args(rest);
+    finish(&mut cmd);
+    // Listed on the finished command, and only when it can reach content:
+    // one spawn per such query, none for the launch's config reads.
+    if !rest.is_empty() && reads_worktree_content(&args) {
+        neutralise_filters(&mut cmd, leading).map_err(GitOutputError::Io)?;
     }
-    cmd.current_dir(project_dir);
-    Some(cmd)
+    Ok(cmd)
 }
 
 /// Upper bound on any parent-side `git` invocation that reads repository files
 /// or configuration. Matches `audit::GIT_TIMEOUT`.
 pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long stdout/stderr reader threads get to deliver remaining bytes once
-/// the child has exited. A descendant that kept a pipe open must not hang us.
+/// How long a pipe may keep delivering bytes once the child has exited. A
+/// descendant that goes on writing to it must not hang us.
 const READ_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Read `pipe` until it closes or, once `exited` is set, until it is empty.
+///
+/// What a child wrote is in the pipe by the time it has exited, so an empty
+/// pipe is then the end of its output. End of file may come much later: a
+/// process that inherited the write end keeps it open.
+fn drain(
+    mut pipe: impl std::io::Read + std::os::fd::AsRawFd,
+    exited: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `pipe` owns for the whole call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    let mut deadline = None;
+    loop {
+        // Before the read: an empty pipe is the end only if git had already
+        // exited when it was found empty.
+        let done = exited.load(std::sync::atomic::Ordering::Acquire);
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if done {
+                    return Ok(out);
+                }
+                let mut wait = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd. Wakes on data and on close; the
+                // limit is how soon `exited` is noticed on a held pipe.
+                unsafe { libc::poll(&raw mut wait, 1, 10) };
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+        if done {
+            let now = std::time::Instant::now();
+            if now > *deadline.get_or_insert(now + READ_GRACE) {
+                return Err(Error::new(ErrorKind::TimedOut, "timed out draining git"));
+            }
+        }
+    }
+}
 
 /// Run `cmd` to completion, killing and reaping it if it outlives `timeout`.
 ///
@@ -814,8 +1141,9 @@ const READ_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// command cannot fill a pipe buffer and deadlock while waiting, and stdin is
 /// `/dev/null` so a prompt can never block on the terminal.
 ///
-/// On timeout the child is SIGKILLed and reaped (no zombie) and an
-/// `ErrorKind::TimedOut` error is returned.
+/// `Ok` means the child exited by itself and its output is complete. On timeout
+/// it is SIGKILLed and reaped (no zombie) and an `ErrorKind::TimedOut` error is
+/// returned; a child that a signal ended is an error too, never a status.
 pub fn output_bounded(
     mut cmd: Command,
     timeout: std::time::Duration,
@@ -825,57 +1153,42 @@ pub fn output_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let Some(mut stdout) = child.stdout.take() else {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
-            "missing child stdout pipe",
+            "missing child output pipe",
         ));
     };
-    let Some(mut stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "missing child stderr pipe",
-        ));
-    };
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = std::io::Read::read_to_end(&mut stdout, &mut buf).map(|_| buf);
-        let _ = out_tx.send(res);
-    });
-    let (err_tx, err_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = std::io::Read::read_to_end(&mut stderr, &mut buf).map(|_| buf);
-        let _ = err_tx.send(res);
-    });
+    let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = exited.clone();
+    let stdout = std::thread::spawn(move || drain(stdout, &flag));
+    let flag = exited.clone();
+    let stderr = std::thread::spawn(move || drain(stderr, &flag));
 
-    let Some(status) = crate::audit::wait_timeout(&mut child, timeout) else {
+    let status = crate::audit::wait_timeout(&mut child, timeout);
+    // Set on a timeout too, so the readers end.
+    exited.store(true, std::sync::atomic::Ordering::Release);
+    let read = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        reader
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("git output reader panicked")))
+    };
+    let (stdout, stderr) = (read(stdout), read(stderr));
+    let Some(status) = status else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("git timed out after {timeout:?}"),
         ));
     };
-    let stdout = out_rx.recv_timeout(READ_GRACE).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out draining git stdout",
-        )
-    })??;
-    let stderr = err_rx.recv_timeout(READ_GRACE).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out draining git stderr",
-        )
-    })??;
+    if status.code().is_none() {
+        return Err(std::io::Error::other(format!("git was killed ({status})")));
+    }
     Ok(std::process::Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 
@@ -919,7 +1232,7 @@ pub fn try_output(
     project_dir: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, GitOutputError> {
-    let cmd = command(project_dir, args).ok_or(GitOutputError::Refused)?;
+    let cmd = build(project_dir, args, |_| {})?;
     output_bounded(cmd, GIT_TIMEOUT).map_err(GitOutputError::Io)
 }
 
@@ -942,7 +1255,10 @@ pub fn output(project_dir: &Path, args: &[&str]) -> Option<std::process::Output>
 ///
 /// Hardened like every other call: `dir` may be inside a hostile repo.
 pub fn project_root(dir: &Path) -> Result<PathBuf, Option<String>> {
-    let cmd = command(dir, &["rev-parse", "--show-toplevel"]).ok_or(None)?;
+    let cmd = build(dir, &["rev-parse", "--show-toplevel"], |_| {}).map_err(|e| match e {
+        GitOutputError::Io(e) => Some(e.to_string()),
+        GitOutputError::Refused => None,
+    })?;
     let output = output_bounded(cmd, GIT_TIMEOUT).map_err(|e| Some(e.to_string()))?;
     if output.status.success() {
         let path = String::from_utf8(output.stdout).map_err(|_| None)?;
@@ -976,13 +1292,13 @@ pub fn repo_defines_content_filter(project_dir: &Path) -> bool {
 /// The directory can be agent-named: escape it before it reaches the terminal.
 fn probe_timeout_message(dir: &Path) -> String {
     format!(
-        "git config probe timed out after {}s; refusing to run git in {}",
+        "git config probe did not finish (limit {}s); refusing to run git in {}",
         CONFIG_PROBE_TIMEOUT.as_secs(),
         crate::audit::escape_path(&dir.to_string_lossy())
     )
 }
 
-/// [`repo_defines_content_filter`], with `None` when the probe timed out, so
+/// [`repo_defines_content_filter`], with `None` when the probe did not finish, so
 /// the caller can say so instead of claiming a filter exists.
 #[allow(clippy::disallowed_methods)] // git resolved by trusted_git() immediately above
 fn content_filter_probe(project_dir: &Path) -> Option<bool> {
@@ -997,7 +1313,7 @@ fn content_filter_probe(project_dir: &Path) -> Option<bool> {
     // config (#963). A probe that does not finish refuses, like a found filter.
     let out = match output_bounded(cmd, CONFIG_PROBE_TIMEOUT) {
         Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return None,
+        Err(e) if did_not_finish(&e) => return None,
         Err(_) => return Some(false),
     };
     if !out.status.success() {
@@ -1018,6 +1334,13 @@ fn content_filter_probe(project_dir: &Path) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// Whether an [`output_bounded`] error means git started but timed out or was
+/// killed. Any other error means it did not start.
+fn did_not_finish(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Other)
 }
 
 const CONFIG_PROBE_TIMEOUT: std::time::Duration = GIT_TIMEOUT;
@@ -1052,6 +1375,57 @@ fn warn_refused_once() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_global_filters_adds_no_config() {
+        #[allow(clippy::disallowed_methods)] // never spawned
+        let mut cmd = Command::new("/usr/bin/true");
+        append_config(&mut cmd, &filter_overrides(&[]));
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn filter_names_keep_dots_and_odd_characters() {
+        let names =
+            parse_filter_names("filter.lfs.process\0filter.lfs.required\0filter.a.b c=d.clean\0");
+        assert_eq!(names, ["lfs", "a.b c=d"]);
+        #[allow(clippy::disallowed_methods)] // never spawned
+        let mut cmd = Command::new("/usr/bin/true");
+        append_config(&mut cmd, &filter_overrides(&names));
+        let env: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.unwrap().to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(env["GIT_CONFIG_COUNT"], "8");
+        assert_eq!(env["GIT_CONFIG_KEY_5"], "filter.a.b c=d.clean");
+        assert_eq!(env["GIT_CONFIG_VALUE_5"], "");
+        assert_eq!(env["GIT_CONFIG_VALUE_7"], "false");
+    }
+
+    #[test]
+    fn append_config_keeps_earlier_entries() {
+        #[allow(clippy::disallowed_methods)] // never spawned
+        let mut cmd = Command::new("/usr/bin/true");
+        append_config(&mut cmd, &filter_overrides(&["lfs".to_owned()]));
+        append_config(&mut cmd, &[("protocol.allow".into(), "never".into())]);
+        let get = |k: &str| {
+            cmd.get_envs()
+                .find(|(n, _)| *n == k)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("5"));
+        assert_eq!(
+            get("GIT_CONFIG_KEY_0").as_deref(),
+            Some("filter.lfs.process")
+        );
+        assert_eq!(get("GIT_CONFIG_KEY_4").as_deref(), Some("protocol.allow"));
+    }
+
     /// Parent-side git must go through [`command`], which applies the
     /// config overrides and env clearing. A raw `Command::new` naming git
     /// anywhere else in non-test code fails here unless listed: the listed
@@ -1139,6 +1513,68 @@ mod tests {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // absolute system shell
+    fn shell(script: &str, timeout_ms: u64) -> std::io::Result<std::process::Output> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        output_bounded(cmd, std::time::Duration::from_millis(timeout_ms))
+    }
+
+    /// The output is complete once the child has exited, also while another
+    /// process still holds the pipes.
+    #[test]
+    fn output_bounded_does_not_wait_for_a_pipe_another_process_holds() {
+        let started = std::time::Instant::now();
+        let out = shell(
+            "sleep 8 & head -c 300000 /dev/zero; echo err >&2; exit 3",
+            30_000,
+        )
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout.len(), 300_000);
+        assert_eq!(out.stderr, b"err\n");
+    }
+
+    /// Output of a child that did not exit by itself is never returned.
+    #[test]
+    fn output_bounded_fails_when_the_child_was_killed() {
+        let killed = shell("echo partial; kill -9 $$", 30_000).unwrap_err();
+        assert!(killed.to_string().contains("killed"), "{killed}");
+        assert!(did_not_finish(&killed));
+        let late = shell("echo partial; exec sleep 8", 300).unwrap_err();
+        assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
+        assert!(did_not_finish(&late));
+        #[allow(clippy::disallowed_methods)] // never starts
+        let missing = output_bounded(Command::new("/nonexistent/git"), GIT_TIMEOUT).unwrap_err();
+        assert!(!did_not_finish(&missing));
+    }
+
+    /// A process that goes on writing after the child exited does not hold the
+    /// caller up.
+    #[test]
+    fn drain_gives_up_on_a_pipe_that_never_runs_empty() {
+        struct Endless(std::io::PipeReader);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        impl std::os::fd::AsRawFd for Endless {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.0.as_raw_fd()
+            }
+        }
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let err = crate::untrusted::tests::bounded(move || {
+            drain(Endless(reader), &std::sync::atomic::AtomicBool::new(true))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn project_root_refuses_fifo_git_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -1200,7 +1636,9 @@ mod tests {
             ("core.sshCommand", ""),
             ("core.gitProxy", ""),
             ("core.alternateRefsCommand", ""),
+            ("core.askPass", ""),
             ("credential.helper", ""),
+            ("protocol.allow", "never"),
             ("uploadpack.packObjectsHook", ""),
             ("gpg.program", "false"),
             ("submodule.recurse", "false"),
@@ -1631,6 +2069,73 @@ mod tests {
     }
 
     #[test]
+    fn content_reading_flags_lose_the_exemption() {
+        assert!(!reads_worktree_content(&["ls-files", "-z", "--cached"]));
+        for flags in [
+            ["-m"],
+            ["--modified"],
+            ["-o"],
+            ["--others"],
+            ["-d"],
+            ["--deleted"],
+            ["-k"],
+            ["--killed"],
+            ["-om"],
+            ["-zd"],
+            ["--eol"],
+            ["--debug"],
+        ] {
+            let args = [&["ls-files"][..], &flags[..]].concat();
+            assert!(reads_worktree_content(&args), "{args:?}");
+        }
+        for flags in [
+            ["--filters"],
+            ["--filters=HEAD:x"],
+            ["--textconv"],
+            ["--path"],
+            ["--path=x"],
+        ] {
+            let args = [&["cat-file"][..], &flags[..], &["HEAD:x"][..]].concat();
+            assert!(reads_worktree_content(&args), "{args:?}");
+        }
+    }
+
+    /// `finish` can move the command to another repository; the filters must
+    /// be listed for the one git will actually run in.
+    #[test]
+    fn filters_are_listed_on_the_finished_command() {
+        let empty = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("tempdir");
+        let git = trusted_git().expect("git");
+        #[allow(clippy::disallowed_methods)] // resolved trusted git, test setup
+        let ok = Command::new(git)
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("git init")
+            .success();
+        assert!(ok);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join(".git/config"))
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, b"[filter \"followup\"]\n\tclean = cat\n")
+            })
+            .expect("write config");
+        let target = repo.path().to_path_buf();
+        let cmd = command_with(empty.path(), &["status"], |c| {
+            c.current_dir(&target);
+        })
+        .expect("built");
+        let neutralised = cmd
+            .get_envs()
+            .any(|(_, v)| v.is_some_and(|v| v == "filter.followup.clean"));
+        assert!(neutralised, "{:?}", cmd.get_envs().collect::<Vec<_>>());
+    }
+
+    #[test]
     fn recognises_content_filter_keys() {
         assert!(is_content_filter_key("filter.lfs.clean"));
         assert!(is_content_filter_key("filter.lfs.process"));
@@ -1736,6 +2241,12 @@ mod tests {
         // re-open what CONFIG_OVERRIDES closes.
         for name in GIT_ENV_CLEARED {
             let entry = envs.iter().find(|(k, _)| k == name);
+            // Set by `neutralise_filters` when the runner's config defines a
+            // filter (git-lfs on CI images): then it holds only those.
+            if *name == "GIT_CONFIG_COUNT" && get("GIT_CONFIG_COUNT").is_some() {
+                assert!(get("GIT_CONFIG_KEY_0").unwrap().starts_with("filter."));
+                continue;
+            }
             assert!(
                 !matches!(entry, Some((_, Some(_)))),
                 "{name} must be cleared, got {entry:?}"
@@ -1745,11 +2256,22 @@ mod tests {
         assert_eq!(get("GIT_ATTR_NOSYSTEM").as_deref(), Some("1"));
         assert_eq!(get("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
         assert_eq!(get("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
+        assert_eq!(get("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+        assert_eq!(get("GIT_ALLOW_PROTOCOL").as_deref(), Some(NO_PROTOCOL));
+        assert_eq!(get("GIT_PROTOCOL_FROM_USER").as_deref(), Some("0"));
         // Every override reaches the command line.
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        assert!(args.iter().any(|a| a == "--no-pager"), "{args:?}");
+        // Spelled out, not read from the const: dropping one must fail here.
+        for pair in ["help.autocorrect=0", "alias.remote-/.command="] {
+            assert!(
+                args.iter().any(|a| a == pair),
+                "{pair} missing from {args:?}"
+            );
+        }
         for (key, value, _) in CONFIG_OVERRIDES {
             assert!(
                 args.iter().any(|a| a == &format!("{key}={value}")),

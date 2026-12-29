@@ -20,13 +20,14 @@ mod common;
 
 #[cfg(target_os = "macos")]
 mod e2e_tests {
+    use crate::require_sandbox;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use crate::common::{
         bare_origin_repo, binary_path, cplt_cmd, cplt_cmd_with_ambient_config, cplt_local,
         fake_agent, git_cmd, git_ok, hold_port, home_temp_dir, make_config_home,
-        processes_with_env, project_dir, sandbox_usable, scratch_home, shim_cmd, signal_group,
+        processes_with_binary, project_dir, sandbox_usable, scratch_home, shim_cmd, signal_group,
         temp_repo,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,19 +70,6 @@ mod e2e_tests {
                 eprintln!(
                     "SKIPPED (copilot): copilot CLI not found in PATH — test genuinely requires the real Copilot binary"
                 );
-                return;
-            }
-        };
-    }
-
-    /// Skip guard — call at the top of tests that invoke sandbox-exec.
-    ///
-    /// Skips when already inside a sandbox (nested sandbox-exec is denied by
-    /// macOS). Under `CPLT_TEST_REQUIRE_SANDBOX=1` [`sandbox_usable`] panics
-    /// instead, so a broken `sandbox-exec` on the CI runner turns the job red.
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_usable() {
                 return;
             }
         };
@@ -467,7 +455,7 @@ mod e2e_tests {
     fn e2e_opencode_print_profile_creates_no_config_files() {
         let tmp = tempfile::Builder::new()
             .prefix(".cplt-ocpp-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("tempdir");
         let xdg = tmp.path().join("xdg");
         let output = cplt_cmd()
@@ -764,6 +752,7 @@ mod e2e_tests {
     fn e2e_launcher_procargs_hold_no_exported_value() {
         require_sandbox!();
         let home = crate::common::make_config_home("clean-env");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         // Needle and marker are assembled in the script: the parent's argv
         // carries the script text, so a literal would always match.
@@ -777,7 +766,7 @@ raw = b.raw[: n.value]
 print("parent-is-cplt" if b"--__cplt-" + b"env-fd" in raw else "parent-unknown")
 print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 '"#;
-        let out = crate::common::cplt_local(&home, repo.path())
+        let out = crate::common::cplt_local(home, repo.path())
             .args([
                 "--yes",
                 "--no-validate",
@@ -808,9 +797,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_no_process_started_by_a_launch_carries_an_exported_value() {
         require_sandbox!();
         let home = crate::common::make_config_home("clean-env-scan");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         for _ in 0..3 {
-            let mut child = crate::common::cplt_local(&home, repo.path())
+            let mut child = crate::common::cplt_local(home, repo.path())
                 .args([
                     "--yes",
                     "--no-validate",
@@ -914,8 +904,9 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_launcher_procargs_read_by_the_harness_hold_no_exported_value() {
         require_sandbox!();
         let home = crate::common::make_config_home("clean-env-ps");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
-        let mut child = crate::common::cplt_local(&home, repo.path())
+        let mut child = crate::common::cplt_local(home, repo.path())
             .args([
                 "--yes",
                 "--no-validate",
@@ -957,9 +948,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         const HINT: &str = "git push to https://github.com will fail";
         const FIX: &str = "cplt config set gh_guard.enabled true";
         let home = crate::common::make_config_home("push-hint");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let run = |args: &[&str]| {
-            let (out, err, _) = crate::common::launch(&home, repo.path(), args);
+            let (out, err, _) = crate::common::launch(home, repo.path(), args);
             format!("{out}{err}")
         };
         let session = ["--agent", "shell", "--yes", "--", "-c", "true"];
@@ -1054,11 +1046,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_push_hint_credential_helper_repeats_the_fix() {
         const LINE: &str = "cplt: git can't authenticate to https://github.com inside the sandbox";
         let home = crate::common::make_config_home("push-hint-helper");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let fill = "printf 'protocol=https\\nhost=github.com\\npath=navikt/probe.git\\n\\n' \
                     | git credential fill; git config --get-regexp '^credential' || true";
         let run = |args: &[&str]| {
-            let (out, err, _) = crate::common::launch(&home, repo.path(), args);
+            let (out, err, _) = crate::common::launch(home, repo.path(), args);
             (out, err)
         };
         let (out, err) = run(&[
@@ -1100,9 +1093,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     #[test]
     fn e2e_doctor_counts_exported_token_and_marks_write_ops() {
         let home = crate::common::make_config_home("doctor-token");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let doctor = |args: &[&str]| {
-            let mut cmd = crate::common::cplt_local(&home, repo.path());
+            let mut cmd = crate::common::cplt_local(home, repo.path());
             let o = cmd
                 .env("GH_TOKEN", "ghp_probe")
                 .args(args)
@@ -1132,9 +1126,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_push_hint_counts_gh_helper_when_token_is_passed() {
         const HINT: &str = "git push to https://github.com will fail";
         let home = crate::common::make_config_home("push-hint-token");
+        let home = home.path();
         let repo = crate::common::temp_repo("navikt/probe");
         let _ = crate::common::launch(
-            &home,
+            home,
             repo.path(),
             &["config", "set", "gh_guard.enabled", "false", "--force"],
         );
@@ -1143,7 +1138,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             &["config", "credential.helper", "!gh auth git-credential"]
         ));
         let run = |pass: bool, deny: bool| {
-            let mut cmd = crate::common::cplt_local(&home, repo.path());
+            let mut cmd = crate::common::cplt_local(home, repo.path());
             cmd.env("GH_TOKEN", "ghp_probe")
                 .args(["--agent", "shell", "--yes"]);
             if pass {
@@ -1230,6 +1225,39 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stdout.contains("`--verbose` adds absolute paths and is not paste-safe"),
             "the header ends with the paste hint.\nstdout: {stdout}"
         );
+    }
+
+    /// Doctor checks the same roots as a launch does.
+    #[test]
+    fn e2e_doctor_reports_a_git_file_that_leads_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (plain, broken) = (base.join("plain"), base.join("broken"));
+        for d in [&plain, &broken] {
+            std::fs::create_dir(d).unwrap();
+        }
+        git_ok(&plain, &["init", "-q"]);
+        std::fs::write(broken.join(".git"), "").unwrap();
+        let unresolved = "does not lead to a git directory";
+        for (flag, cwd, reason) in [
+            (None, &broken, unresolved),
+            (Some("--allow-write"), &plain, unresolved),
+            // Refused while the arguments are read, as at a launch.
+            (Some("--repo-dir"), &plain, "--repo-dir"),
+        ] {
+            let mut cmd = cplt_cmd();
+            cmd.args(["--agent", "shell"]);
+            if let Some(flag) = flag {
+                cmd.arg(flag).arg(&broken);
+            }
+            let output = cmd.arg("doctor").current_dir(cwd).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.code(), Some(1), "{flag:?}: {stdout}");
+            assert!(
+                stdout.contains(reason) && stdout.contains("\n1 blocking"),
+                "{flag:?}: {stdout}"
+            );
+        }
     }
 
     /// #604: an allowlist that blocks the agent's hosts failed `cplt check`
@@ -1828,12 +1856,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     // ============================================================
 
     /// Create a fake copilot script that prints its environment and exits.
-    /// Placed inside the project dir (repo root) so the sandbox allows execution
-    /// (process-exec is denied in /tmp and /private/var/folders).
-    ///
-    /// Returns a `tempfile::TempDir` that removes the script directory on drop —
-    /// including on panic (Drop runs during unwind). The `.cplt-e2e-` prefix
-    /// keeps the single defensive `.gitignore` pattern effective on SIGKILL.
+    /// Stored under Cargo’s target directory so the sandbox can execute it.
     fn create_fake_copilot() -> tempfile::TempDir {
         fake_agent("copilot", "env | sort\n")
     }
@@ -2196,8 +2219,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             let out = cmd
                 .current_dir(fake_dir.path())
                 .env("HOME", home.path())
-                // The checkout's .cplt.toml is untrusted in this HOME, and
-                // pending keys always force the full table.
+                // The checkout's .cplt.toml is untrusted in this HOME unless
+                // accepted for the run.
                 .args([
                     "--yes",
                     "--no-validate",
@@ -2228,6 +2251,52 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         );
     }
 
+    /// #1316: unapproved `.cplt.toml` keys no longer force the table on every
+    /// launch. The warning about them stays; a changed profile and `--verbose`
+    /// still print the table; a forged state file only brings it back.
+    #[test]
+    fn e2e_pending_repo_config_does_not_repeat_the_table() {
+        require_sandbox!();
+        let (_, fake_dir) = cplt_cmd_with_fake_copilot();
+        let home = tempfile::tempdir().unwrap();
+        let launch = |extra: &[&str]| {
+            let (mut cmd, _keep) = cplt_cmd_with_fake_copilot();
+            let out = cmd
+                .current_dir(fake_dir.path())
+                .env("HOME", home.path())
+                .env("XDG_RUNTIME_DIR", home.path().join("run"))
+                .args(["--yes", "--no-validate", "--no-proxy"])
+                .args(extra)
+                .args(["--", "--version"])
+                .output()
+                .expect("binary should run");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let first = launch(&[]);
+        assert!(first.contains("Sandbox Configuration"), "{first}");
+        assert!(first.contains("Untrusted .cplt.toml"), "{first}");
+        let second = launch(&[]);
+        assert!(!second.contains("Sandbox Configuration"), "{second}");
+        assert!(second.contains("unchanged since last launch"), "{second}");
+        assert!(second.contains("Untrusted .cplt.toml"), "{second}");
+        let verbose = launch(&["--verbose"]);
+        assert!(verbose.contains("Sandbox Configuration"), "{verbose}");
+        let changed = launch(&["--allow-read", "/usr/share"]);
+        assert!(changed.contains("Sandbox Configuration"), "{changed}");
+        // Forged state (a symlink in the record's place) only shows the table
+        // again and is never written through.
+        let victim = home.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let dir = home.path().join(".config/cplt/launch");
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            std::fs::remove_file(e.path()).unwrap();
+            std::os::unix::fs::symlink(&victim, e.path()).unwrap();
+        }
+        let forged = launch(&["--allow-read", "/usr/share"]);
+        assert!(forged.contains("Sandbox Configuration"), "{forged}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
     /// Launched in a yarn 1 project, the child gets yarn 1's own switch.
     #[test]
     fn e2e_env_yarn1_project_gets_yarn_ignore_scripts() {
@@ -2235,7 +2304,9 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         let (mut cmd, fake_dir) = cplt_cmd_with_fake_copilot();
         std::fs::write(fake_dir.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
         let output = cmd
-            .args(["--yes", "--no-validate", "--", "--version"])
+            .args(["--yes", "--no-validate", "--project-dir"])
+            .arg(fake_dir.path())
+            .args(["--", "--version"])
             .current_dir(fake_dir.path())
             .output()
             .expect("binary should run");
@@ -2352,16 +2423,11 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         }
     }
 
-    /// Create a temp project dir inside the repo root (not /tmp, which denies exec).
-    ///
-    /// Backed by `tempfile::TempDir`, so it auto-deletes on drop — including on
-    /// panic (Drop runs during unwind). Callers keep the returned `TempDir`
-    /// alive for the duration of the test. The `.cplt-e2e-` prefix keeps the
-    /// single defensive `.gitignore` pattern effective on SIGKILL.
+    /// Create a project under Cargo’s target directory (execution is denied in `/tmp`).
     fn create_smoke_project(name: &str) -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
             .prefix(&format!(".cplt-e2e-smoke-{name}-"))
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create smoke project dir");
 
         // Initialize git so Copilot doesn't complain
@@ -2738,10 +2804,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     #[test]
     fn e2e_symlink_self_detection_fails_gracefully() {
         // Create a directory with only a copilot symlink pointing to cplt itself.
-        // TempDir (under the repo root, exec-allowed) auto-cleans on drop/panic.
+        // TempDir (under the Cargo target directory, exec-allowed) auto-cleans on drop/panic.
         let dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-symlink-test-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create symlink test dir");
 
         #[cfg(unix)]
@@ -3039,7 +3105,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     // PATH shims (#514): opt-in, `--shell-install --shims`
     // ============================================================
 
-    /// A fake agent under the checkout (exec is denied under /tmp), printing
+    /// A fake agent under Cargo's target directory, printing
     /// each argument on its own line so the argv can be compared exactly.
     fn fake_agent_dir(name: &str) -> tempfile::TempDir {
         fake_agent(
@@ -3501,12 +3567,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("SKIP: no /bin/zsh");
             return;
         }
-        // Under the checkout, like the fake agent: exec is denied under the
+        // Under Cargo’s target directory, like the fake agent: exec is denied under the
         // temp dir, and `command -v` skips a shim it could not exec, which
         // would pass this test whatever `.zshenv` did.
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-home-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let fake = fake_agent_dir("copilot");
         let out = install_shims(home.path(), fake.path());
@@ -3521,7 +3587,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         // make cplt's state dir writable (#1095).
         let proj = tempfile::Builder::new()
             .prefix(".cplt-e2e-proj-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let out = cplt_cmd()
             .arg("--project-dir")
@@ -3851,8 +3917,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// per-file re-allow; unset, none does; a `--deny-path` drops its file.
     #[test]
     fn e2e_print_profile_build_credentials_key() {
-        let home = std::fs::canonicalize(make_config_home("buildcreds-home")).unwrap();
-        let cfg = make_config_home("buildcreds-cfg");
+        let home_dir = make_config_home("buildcreds-home");
+        let home = std::fs::canonicalize(home_dir.path()).unwrap();
+        let cfg_dir = make_config_home("buildcreds-cfg");
+        let cfg = cfg_dir.path().to_path_buf();
         for rel in [".npmrc", ".gradle/gradle.properties", ".m2/settings.xml"] {
             let path = home.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3890,8 +3958,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         let unset = profile(None, &[]);
         let enabled = profile(Some(&on), &[]);
         let denied = profile(Some(&on), &["--deny-path", &npmrc]);
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&cfg);
 
         for rel in [".npmrc", ".gradle/gradle.properties", ".m2/settings.xml"] {
             assert!(!unset.contains(&reallow(rel)), "unset re-allows {rel}");
@@ -4279,7 +4345,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 
     #[test]
     fn e2e_config_set_creates_file_and_sets_value() {
-        let fake_home = make_config_home("set-create");
+        let fake_home_dir = make_config_home("set-create");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let config_path = fake_home.join(".config/cplt/config.toml");
         assert!(!config_path.exists());
 
@@ -4302,13 +4369,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             content.contains("quiet = true"),
             "file should contain the key: {content}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_get_returns_default() {
-        let fake_home = make_config_home("get-default");
+        let fake_home_dir = make_config_home("get-default");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "get", "sandbox.quiet"])
@@ -4325,13 +4391,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains("default"),
             "should indicate default value: {stderr}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_then_get_roundtrip() {
-        let fake_home = make_config_home("set-get");
+        let fake_home_dir = make_config_home("set-get");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Set a value
         let set_out = cplt_cmd()
@@ -4356,8 +4421,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         assert!(get_out.status.success());
         let stdout = String::from_utf8_lossy(&get_out.stdout);
         assert_eq!(stdout.trim(), "9090");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A quoted `~/` (so the shell leaves it alone) names the home directory,
@@ -4365,7 +4428,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// literal `./~/` is still project-relative and still refused.
     #[test]
     fn e2e_config_set_proxy_list_expands_quoted_tilde() {
-        let fake_home = make_config_home("set-list-tilde");
+        let fake_home_dir = make_config_home("set-list-tilde");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let set = |val: &str| {
             cplt_cmd()
                 .args(["config", "set", "proxy.allowed_domains", val])
@@ -4383,6 +4447,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             String::from_utf8_lossy(&out.stderr)
         );
 
+        // The scratch trees, the one older versions used included.
+        for base in [".cplt-scratch", "Library/Caches/cplt/tmp"] {
+            let out = set(&format!("~/{base}/list.txt"));
+            assert!(!out.status.success(), "~/{base} accepted");
+        }
+
         let out = set("./~/allowed-domains.txt");
         assert!(
             !out.status.success(),
@@ -4393,13 +4463,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_unset_reverts_to_default() {
-        let fake_home = make_config_home("set-unset");
+        let fake_home_dir = make_config_home("set-unset");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Set a value
         cplt_cmd()
@@ -4431,13 +4500,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             .expect("should run");
         let stdout = String::from_utf8_lossy(&get_out.stdout);
         assert_eq!(stdout.trim(), "false", "should revert to default");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_dangerous_requires_force() {
-        let fake_home = make_config_home("set-dangerous");
+        let fake_home_dir = make_config_home("set-dangerous");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Without --force should fail
         let output = cplt_cmd()
@@ -4465,13 +4533,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "should succeed with --force: {}",
             String::from_utf8_lossy(&output2.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_dangerous_false_no_force_needed() {
-        let fake_home = make_config_home("set-dangerous-false");
+        let fake_home_dir = make_config_home("set-dangerous-false");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "set", "sandbox.inherit_env", "false"])
@@ -4484,8 +4551,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "false should not require --force: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
@@ -4494,7 +4559,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         // are dangerous VALUES (they enable guarded toggles), so setting them
         // must trip the same --force safeguard as a dangerous bool.
         for preset in ["permissive", "full-trust"] {
-            let fake_home = make_config_home(&format!("set-preset-{preset}"));
+            let fake_home_dir = make_config_home(&format!("set-preset-{preset}"));
+            let fake_home = fake_home_dir.path().to_path_buf();
 
             // Without --force should fail and name what it enables.
             let output = cplt_cmd()
@@ -4525,8 +4591,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 "preset={preset} should succeed with --force: {}",
                 String::from_utf8_lossy(&output2.stderr)
             );
-
-            let _ = std::fs::remove_dir_all(&fake_home);
         }
     }
 
@@ -4534,7 +4598,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     fn e2e_config_set_safe_preset_no_force_needed() {
         // strict/standard are no-op-or-safer baselines — no --force required.
         for preset in ["strict", "standard"] {
-            let fake_home = make_config_home(&format!("set-safe-preset-{preset}"));
+            let fake_home_dir = make_config_home(&format!("set-safe-preset-{preset}"));
+            let fake_home = fake_home_dir.path().to_path_buf();
 
             let output = cplt_cmd()
                 .args(["config", "set", "sandbox.preset", preset])
@@ -4547,14 +4612,13 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 "preset={preset} should not require --force: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-
-            let _ = std::fs::remove_dir_all(&fake_home);
         }
     }
 
     #[test]
     fn e2e_config_set_invalid_key_fails() {
-        let fake_home = make_config_home("set-badkey");
+        let fake_home_dir = make_config_home("set-badkey");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "set", "sandbox.queit", "true"])
@@ -4565,13 +4629,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("quiet"), "should suggest 'quiet': {stderr}");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_get_invalid_key_fails() {
-        let fake_home = make_config_home("get-badkey");
+        let fake_home_dir = make_config_home("get-badkey");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         let output = cplt_cmd()
             .args(["config", "get", "nope"])
@@ -4580,13 +4643,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             .output()
             .expect("should run");
         assert!(!output.status.success());
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_preserves_comments() {
-        let fake_home = make_config_home("set-comments");
+        let fake_home_dir = make_config_home("set-comments");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Create a config with comments via init
         cplt_cmd()
@@ -4617,13 +4679,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             after.contains("quiet = true"),
             "new value should be present: {after}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_append_array() {
-        let fake_home = make_config_home("set-append");
+        let fake_home_dir = make_config_home("set-append");
+        let fake_home = fake_home_dir.path().to_path_buf();
 
         // Set initial array
         cplt_cmd()
@@ -4656,8 +4717,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         let stdout = String::from_utf8_lossy(&get_out.stdout);
         assert!(stdout.contains("8080"), "should have 8080: {stdout}");
         assert!(stdout.contains("9090"), "should have 9090: {stdout}");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     // ── config set with several values ───────────────────────────
@@ -4674,7 +4733,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 
     #[test]
     fn e2e_config_set_multi_value_global_and_unset() {
-        let fake_home = make_config_home("set-multi");
+        let fake_home_dir = make_config_home("set-multi");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5432", "55432", "8099"]);
         assert!(
             out.status.success(),
@@ -4698,7 +4758,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !content.contains("8099") && !content.contains("[5432") && !content.contains(" 5432"),
             "removed entries remain: {content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     fn config_unset_global(home: &Path, args: &[&str]) -> std::process::Output {
@@ -4714,7 +4773,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// #936: `config unset` mirrors `config set --unset`.
     #[test]
     fn e2e_config_unset_removes_array_element() {
-        let fake_home = make_config_home("unset-elem");
+        let fake_home_dir = make_config_home("unset-elem");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(
             &fake_home,
             &[
@@ -4741,12 +4801,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !content.contains("pnpm"),
             "removed entry remains: {content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_unset_removes_whole_key() {
-        let fake_home = make_config_home("unset-key");
+        let fake_home_dir = make_config_home("unset-key");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5432", "8099"]);
         assert!(
             out.status.success(),
@@ -4761,12 +4821,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         );
         let content = std::fs::read_to_string(fake_home.join(".config/cplt/config.toml")).unwrap();
         assert!(!content.contains("localhost"), "key remains: {content}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_unset_unknown_key_fails() {
-        let fake_home = make_config_home("unset-unknown");
+        let fake_home_dir = make_config_home("unset-unknown");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_unset_global(&fake_home, &["allow.nonsense"]);
         assert!(!out.status.success());
         // Errors name the form the user typed, not `set --unset`.
@@ -4777,12 +4837,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             err.contains("config unset takes a value only for array keys"),
             "{err}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_unset_duplicate_values_is_silent() {
-        let fake_home = make_config_home("set-unset-dup");
+        let fake_home_dir = make_config_home("set-unset-dup");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5", "8099"]);
         assert!(out.status.success());
         let out = config_set_global(&fake_home, &["allow.localhost", "--unset", "5", "5"]);
@@ -4795,12 +4855,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !content.contains("[5") && !content.contains(" 5,") && !content.contains(" 5]"),
             "5 remains: {content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_multi_value_rejects_scalar_key() {
-        let fake_home = make_config_home("set-multi-scalar");
+        let fake_home_dir = make_config_home("set-multi-scalar");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["sandbox.quiet", "true", "false"]);
         assert!(!out.status.success());
         assert!(
@@ -4809,19 +4869,18 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!fake_home.join(".config/cplt/config.toml").exists());
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// One bad value refuses the whole command: the good ones are not written.
     #[test]
     fn e2e_config_set_multi_value_one_bad_writes_nothing() {
-        let fake_home = make_config_home("set-multi-bad");
+        let fake_home_dir = make_config_home("set-multi-bad");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let out = config_set_global(&fake_home, &["allow.localhost", "5432", "notaport"]);
         assert!(!out.status.success(), "a bad port must fail");
         let content =
             std::fs::read_to_string(fake_home.join(".config/cplt/config.toml")).unwrap_or_default();
         assert!(!content.contains("5432"), "partial write: {content}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
@@ -4903,7 +4962,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// and see it in the effective config.
     #[test]
     fn e2e_config_set_multi_value_local() {
-        let fake_home = make_config_home("set-multi-local");
+        let fake_home_dir = make_config_home("set-multi-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let out = cplt_local(&fake_home, repo.path())
             .args([
@@ -4926,12 +4986,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             content.contains("5432") && content.contains("8099"),
             "{content}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[test]
     fn e2e_config_set_local_round_trip() {
-        let fake_home = make_config_home("set-local");
+        let fake_home_dir = make_config_home("set-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         let output = cplt_local(&fake_home, repo.path())
@@ -4964,8 +5024,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "config get should name the layer: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Launch with `--print-profile` from `repo` under `home`, optionally with
@@ -5001,7 +5059,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("unreadable-global");
+        let fake_home_dir = make_config_home("unreadable-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::fs::write(&config, "[sandbox]\nquiet = true\n").unwrap();
@@ -5014,14 +5073,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains(&*config.to_string_lossy()) && stderr.contains("Permission denied"),
             "the error must name the file and the OS error: {stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A symlink loop is not a missing file: `exists()` said "absent" and the
     /// launch ran on defaults without a word (#385).
     #[test]
     fn e2e_config_symlink_loop_stops_the_launch() {
-        let fake_home = make_config_home("loop-global");
+        let fake_home_dir = make_config_home("loop-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::os::unix::fs::symlink(&config, &config).unwrap();
@@ -5034,14 +5093,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 && stderr.contains("Too many levels of symbolic links"),
             "the error must name the file and the OS error: {stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The other side of the rule: a config file that is simply not there is
     /// still the ordinary no-config case.
     #[test]
     fn e2e_missing_config_still_launches_on_defaults() {
-        let fake_home = make_config_home("missing-global");
+        let fake_home_dir = make_config_home("missing-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         // ENOENT, and ENOTDIR: a path through a regular file cannot name a
@@ -5053,7 +5112,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             let (stderr, ok) = print_profile(&fake_home, repo.path(), Some(&missing));
             assert!(ok, "a missing config means defaults: {stderr}");
         }
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The per-repo local layer follows the same rule as the global file.
@@ -5064,7 +5122,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("unreadable-local");
+        let fake_home_dir = make_config_home("unreadable-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         assert!(
             cplt_local(&fake_home, repo.path())
@@ -5085,7 +5144,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains(&*file.to_string_lossy()) && stderr.contains("Permission denied"),
             "the error must name the file and the OS error: {stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Inside a cplt session the sandbox denies the config on purpose, so
@@ -5101,7 +5159,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("unreadable-wrapped");
+        let fake_home_dir = make_config_home("unreadable-wrapped");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::fs::write(&config, "[sandbox]\nquiet = true\n").unwrap();
@@ -5130,7 +5189,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         // Outside a session the same file gets no sandbox hint.
         let (stderr, ok) = print_profile(&fake_home, repo.path(), Some(&config));
         assert!(!ok && !stderr.contains(HINT), "{stderr}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `CPLT_CONFIG=<file>/` is ENOTDIR, but it names a real config: reading
@@ -5138,7 +5196,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// parent is not a directory (`/dev/null/nonexistent`) is absent.
     #[test]
     fn e2e_config_path_with_trailing_slash_stops_the_launch() {
-        let fake_home = make_config_home("slash-global");
+        let fake_home_dir = make_config_home("slash-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         std::fs::write(&config, "[sandbox]\nquiet = true\n").unwrap();
@@ -5148,7 +5207,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
 
         assert!(!ok, "a trailing slash must not hide the config: {stderr}");
         assert!(stderr.contains("Not a directory"), "{stderr}");
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `config set` on a file it cannot read must fail and leave the file
@@ -5160,7 +5218,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             eprintln!("skipped: root reads a mode-000 file");
             return;
         }
-        let fake_home = make_config_home("set-unreadable");
+        let fake_home_dir = make_config_home("set-unreadable");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         let config = fake_home.join("config.toml");
         let original = "[sandbox]\nquiet = true\nallow_localhost = [8080]\n";
@@ -5176,13 +5235,13 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A local config that loops is not a missing one (#385).
     #[test]
     fn e2e_local_config_symlink_loop_stops_the_launch() {
-        let fake_home = make_config_home("loop-local");
+        let fake_home_dir = make_config_home("loop-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
         assert!(
             cplt_local(&fake_home, repo.path())
@@ -5202,14 +5261,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 && stderr.contains("Too many levels of symbolic links"),
             "{stderr}"
         );
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `config show` must say which file each value came from — a local value
     /// reads `(local)`, a global one does not, and the local file is named.
     #[test]
     fn e2e_config_show_labels_local_and_global() {
-        let fake_home = make_config_home("show-local");
+        let fake_home_dir = make_config_home("show-local");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         assert!(
@@ -5254,16 +5313,16 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             "a global value must not be: {}",
             line("timeout ")
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Outside a repository the file would be keyed on whatever directory the
     /// user happened to stand in. Refuse, and name the alternative.
     #[test]
     fn e2e_config_set_local_outside_a_repository_refuses() {
-        let fake_home = make_config_home("local-no-repo");
-        let outside = make_config_home("local-no-repo-cwd");
+        let fake_home_dir = make_config_home("local-no-repo");
+        let fake_home = fake_home_dir.path().to_path_buf();
+        let outside_dir = make_config_home("local-no-repo-cwd");
+        let outside = outside_dir.path().to_path_buf();
 
         let output = cplt_local(&fake_home, &outside)
             .args(["config", "set", "--local", "sandbox.quiet", "true"])
@@ -5280,16 +5339,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             local_file(&fake_home).is_none(),
             "nothing may be written outside a repository"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// The `--force` gate is the same one the global path has: local config
     /// widens the sandbox, so a dangerous key is no less dangerous here.
     #[test]
     fn e2e_config_set_local_dangerous_key_needs_force() {
-        let fake_home = make_config_home("local-force");
+        let fake_home_dir = make_config_home("local-force");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/spleis");
 
         let output = cplt_local(&fake_home, repo.path())
@@ -5325,15 +5382,14 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         );
         let content = std::fs::read_to_string(local_file(&fake_home).unwrap()).unwrap();
         assert!(content.contains("allow_tmp_exec = true"), "{content}");
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// `sandbox.repo_dirs` is the one key that must never come from the global
     /// file: a machine-wide repository list would attach to every session.
     #[test]
     fn e2e_repo_dirs_needs_local() {
-        let fake_home = make_config_home("repo-dirs-global");
+        let fake_home_dir = make_config_home("repo-dirs-global");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/unleash");
 
         let output = cplt_local(&fake_home, repo.path())
@@ -5350,8 +5406,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                     .contains("repo_dirs"),
             "a refused set must not write"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A hand-written global `sandbox.repo_dirs` parses (it is the same serde
@@ -5359,7 +5413,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// ignored — a dropped repository list is a silent scope discrepancy.
     #[test]
     fn e2e_repo_dirs_in_global_config_warns_and_is_ignored() {
-        let fake_home = make_config_home("repo-dirs-global-file");
+        let fake_home_dir = make_config_home("repo-dirs-global-file");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/unleash");
         std::fs::create_dir_all(fake_home.join(".config/cplt")).unwrap();
         std::fs::write(
@@ -5381,8 +5436,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains("--local"),
             "the warning must say where it does belong: {stderr}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The acceptance journey for the whole multi-repo line of work: a human
@@ -5392,7 +5445,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     #[test]
     fn e2e_local_repo_dirs_put_a_nested_repo_in_scope_with_no_flag() {
         require_sandbox!();
-        let fake_home = make_config_home("repo-dirs-launch");
+        let fake_home_dir = make_config_home("repo-dirs-launch");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let launch = temp_repo("navikt/unleash");
         let inner = launch.path().join("bifrost");
         std::fs::create_dir(&inner).unwrap();
@@ -5454,8 +5508,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             stderr.contains("launch repository"),
             "the launch repo must be named too: {stderr}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// The #306 shape: a write that exits 0 and then fails every launch. The
@@ -5464,7 +5516,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// the refusal belongs where the user can still fix it.
     #[test]
     fn e2e_local_repo_dirs_write_refuses_what_the_launch_would_refuse() {
-        let fake_home = make_config_home("repo-dirs-write-validate");
+        let fake_home_dir = make_config_home("repo-dirs-write-validate");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let launch = temp_repo("navikt/unleash");
 
         let output = cplt_local(&fake_home, launch.path())
@@ -5510,8 +5563,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             !output.status.success(),
             "a plain directory must be refused"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// A git repository at `parent/<name>`, whose `origin` is
@@ -5549,7 +5600,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// that added the entry were rejected.
     #[test]
     fn e2e_local_repo_dirs_unset_survives_the_directory_being_deleted() {
-        let fake_home = make_config_home("repo-dirs-unset-gone");
+        let fake_home_dir = make_config_home("repo-dirs-unset-gone");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let parent = tempfile::tempdir().expect("tempdir");
         let launch = sibling_repo(parent.path(), "launch");
         let run = |args: &[&str]| {
@@ -5604,8 +5656,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 "--unset {value} must actually remove the entry"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Removing something that is not there is a no-op, and has to read as one.
@@ -5614,7 +5664,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// takes — and when several do, all of them are named and none is removed.
     #[test]
     fn e2e_local_repo_dirs_unset_names_the_entry_it_did_not_remove() {
-        let fake_home = make_config_home("repo-dirs-unset-hint");
+        let fake_home_dir = make_config_home("repo-dirs-unset-hint");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let parent = tempfile::tempdir().expect("tempdir");
         let launch = sibling_repo(parent.path(), "launch");
         // A space in the stored path: the suggested command below has to be
@@ -5714,8 +5765,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
                 && content.contains(&second.to_string_lossy().into_owned()),
             "an ambiguous removal must remove nothing: {content}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     /// Every value `config show` takes from the local file must say so. The
@@ -5724,7 +5773,8 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
     /// was not on the screen.
     #[test]
     fn e2e_config_show_marks_repo_dirs_and_dangerous_local_booleans() {
-        let fake_home = make_config_home("show-local-repo-dirs");
+        let fake_home_dir = make_config_home("show-local-repo-dirs");
+        let fake_home = fake_home_dir.path().to_path_buf();
         let launch = temp_repo("navikt/unleash");
         let inner = launch.path().join("bifrost");
         std::fs::create_dir(&inner).unwrap();
@@ -5782,8 +5832,6 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             docker.contains("DANGEROUS") && docker.contains("(local)"),
             "a dangerous-true value must still say which file set it: {docker}"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     // ── config set --repo e2e tests ──────────────────────────────
@@ -7003,12 +7051,12 @@ paths = [
 
     /// Create a fake copilot script that prints its argv (one per line) and exits.
     ///
-    /// Returns a `tempfile::TempDir` (under the repo root, exec-allowed) that
+    /// Returns a `tempfile::TempDir` (under the Cargo target directory, exec-allowed) that
     /// auto-deletes on drop, including on panic.
     fn create_fake_copilot_argv() -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-copilot-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = dir.path().join("copilot");
         // Print each argument on its own line, prefixed with "ARG:" for easy grep
@@ -10028,6 +10076,85 @@ paths = [
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// #1306: a launch after the commit that dropped the only `[deny]` names
+    /// the entry, says how to release it, and the sandbox still denies it.
+    #[test]
+    fn e2e_launch_warns_about_and_enforces_a_dropped_deny() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-drift", "[deny]\npaths = [\"secrets-dir\"]\n");
+        std::fs::create_dir(repo.join("secrets-dir")).unwrap();
+        std::fs::write(repo.join("secrets-dir/key"), "TOP-SECRET").unwrap();
+        let read = || {
+            let out = trust_cmd(&repo, &cfg)
+                .args(["--no-validate", "--no-quiet", "exec", "--"])
+                .args(["/bin/cat", "secrets-dir/key"])
+                .output()
+                .expect("exec runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let (out, err) = read();
+        assert!(!out.contains("TOP-SECRET"), "{out}");
+        assert!(!err.contains("no longer has these"), "no drift yet: {err}");
+
+        commit_config(&repo, "");
+        let (out, err) = read();
+        assert!(!out.contains("TOP-SECRET"), "a dropped deny lapsed: {out}");
+        assert!(
+            err.contains("no longer has these [deny] entries")
+                && err.contains("deny.paths \"secrets-dir\"")
+                && err.contains("cplt still enforces them. Run `cplt trust accept`"),
+            "{err}"
+        );
+
+        let hash = trust_hash(&repo, &cfg);
+        let accept = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "--hash", &hash])
+            .output()
+            .unwrap();
+        assert!(accept.status.success(), "{accept:?}");
+        let (out, err) = read();
+        assert!(out.contains("TOP-SECRET"), "released, so readable: {err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a second clone says once that its `[deny]` is not recorded, and
+    /// `cplt trust accept` there keeps what the first one recorded.
+    #[test]
+    fn e2e_second_clone_says_once_and_accept_keeps_the_record() {
+        require_sandbox!();
+        let (first, cfg) = make_trust_repo("deny-first", "[deny]\npaths = [\"first-dir\"]\n");
+        let (second, _) = make_trust_repo(
+            "deny-second",
+            "[propose]\nallow_localhost_any = true\n[deny]\npaths = [\"second-dir\"]\n",
+        );
+        for r in [&first, &second] {
+            let url = "https://github.com/example/deny-clones.git";
+            assert!(git_ok(r, &["remote", "add", "origin", url]));
+        }
+        launch(&first, &cfg);
+        let said = "the record for this origin belongs to";
+        assert!(launch(&second, &cfg).contains(said));
+        assert!(!launch(&second, &cfg).contains(said), "said once");
+        assert!(!store_text(&cfg).contains("second-dir"));
+
+        let out = trust_cmd(&second, &cfg)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let store = store_text(&cfg);
+        assert!(
+            store.contains("first-dir") && store.contains("second-dir"),
+            "{store}"
+        );
+        for r in [&first, &second] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
     /// #1306: the agent-writable working tree is never recorded.
     #[test]
     fn e2e_deny_record_ignores_working_tree() {
@@ -10088,7 +10215,7 @@ paths = [
         assert_eq!(v["state"], "pending", "{v}");
         assert_eq!(v["proposed"][0]["approved"], false, "{v}");
         assert!(
-            v["recorded_deny"].to_string().contains("secrets-dir"),
+            v["recorded"]["deny"].to_string().contains("secrets-dir"),
             "{v}"
         );
         let text = trust_cmd(&repo, &cfg).args(["trust"]).output().unwrap();
@@ -10358,6 +10485,29 @@ paths = [
         );
         assert!(err.contains("no longer has these [deny] entries"), "{err}");
 
+        // #1309: `trust show` still lists what the store records.
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show"])
+            .output()
+            .expect("show runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Recorded for this repository")
+                && err.contains("still enforced at launch")
+                && err.contains("secrets-dir")
+                && err.contains("allow_localhost_any")
+                && err.contains("restore .cplt.toml (for example: git checkout -- .cplt.toml), then run cplt trust accept"),
+            "{err}"
+        );
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(v["recorded"]["deny"]["paths"][0], "secrets-dir", "{v}");
+        assert_eq!(v["recorded"]["deny_enforced"], true, "{v}");
+        assert_eq!(v["recorded"]["keys"][0], "allow_localhost_any", "{v}");
+
         for (path, _) in trust_store_files(&config_file) {
             std::fs::write(path, "not = [toml").unwrap();
         }
@@ -10365,6 +10515,184 @@ paths = [
         assert!(err.contains("cannot be read"), "{err}");
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #1309: an unparsable `.cplt.toml` still lets `trust show` list the
+    /// recorded approval, with one line on what to fix.
+    #[test]
+    fn e2e_trust_show_lists_records_for_an_invalid_config() {
+        let (repo, config_file) = make_trust_repo(
+            "show-invalid",
+            "[propose]\nallow_localhost_any = true\n\n[deny]\nenv = [\"SECRET_X\"]\n",
+        );
+        let ok = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(ok.status.success(), "{ok:?}");
+        std::fs::write(repo.join(".cplt.toml"), "[propose\n").unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qam", "break"])
+            .output()
+            .unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show"])
+            .output()
+            .expect("show runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            err.contains("env SECRET_X") && err.contains("Failed to load .cplt.toml"),
+            "{err}"
+        );
+        assert_eq!(err.matches("Failed to load .cplt.toml").count(), 1, "{err}");
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(v["state"], "invalid", "{v}");
+        assert_eq!(v["recorded"]["deny"]["env"][0], "SECRET_X", "{v}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #1314: a lapsed approval gets one line naming the key and its command,
+    /// once per change on a validated launch, and the key stays unapplied.
+    /// Inspection (`--print-profile`) touches no state and prints every time.
+    #[test]
+    fn e2e_lapsed_approval_one_line_once_per_change() {
+        require_sandbox!();
+        let (repo, config_file) =
+            make_trust_repo("lapse-once", "[propose.allow]\nread = [\"link\"]\n");
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir(repo.join(d)).unwrap();
+        }
+        let point = |to: &str| {
+            let _ = std::fs::remove_file(repo.join("link"));
+            std::os::unix::fs::symlink(to, repo.join("link")).unwrap();
+        };
+        point("a");
+        let origin = "https://example.invalid/team/lapse-once.git";
+        git_cmd(&repo)
+            .args(["remote", "add", "origin", origin])
+            .output()
+            .unwrap();
+        let ok = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(ok.status.success(), "{ok:?}");
+        // A second clone of the same origin: its verdict is Foreign.
+        let clone = repo.parent().unwrap().join("clone");
+        git_cmd(repo.parent().unwrap())
+            .args(["clone", "-q", "repo", "clone"])
+            .output()
+            .unwrap();
+        git_cmd(&clone)
+            .args(["remote", "set-url", "origin", origin])
+            .output()
+            .unwrap();
+        // Its own HOME: the record must not be shared with parallel tests.
+        let home = tempfile::Builder::new()
+            .prefix(".cplt-e2e-1314-lapse-")
+            .tempdir_in(scratch_home())
+            .unwrap();
+        let run = |args: &[&str]| {
+            let out = trust_cmd(&repo, &config_file)
+                .env("HOME", home.path())
+                .args(args)
+                .output()
+                .expect("cplt runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let launch = |extra: &[&str]| {
+            let mut a = vec!["--no-validate"];
+            a.extend_from_slice(extra);
+            a.extend(["exec", "--", "/usr/bin/true"]);
+            run(&a).1
+        };
+        let line = "allow.read in .cplt.toml now points somewhere other than what you \
+                    approved, so it is not used. Approve again: cplt trust accept allow.read";
+        point("b");
+        let b = std::fs::canonicalize(repo.join("b")).unwrap();
+        let err = launch(&[]);
+        assert_eq!(err.matches(line).count(), 1, "{err}");
+        assert!(!err.contains("Untrusted .cplt.toml"), "{err}");
+        assert!(!err.contains("Review first"), "{err}");
+        assert!(!launch(&[]).contains(line), "second launch repeats");
+        let foreign = trust_cmd(&clone, &config_file)
+            .env("HOME", home.path())
+            .args(["--no-validate", "exec", "--", "/usr/bin/true"])
+            .output()
+            .expect("cplt runs");
+        assert!(foreign.status.success() || !foreign.stderr.is_empty());
+        assert!(
+            !launch(&[]).contains(line),
+            "a foreign clone must not reset the record"
+        );
+        let verbose = launch(&["--verbose"]);
+        assert!(verbose.contains("Review first: cplt trust"), "{verbose}");
+        for _ in 0..2 {
+            let (out, err) = run(&["--agent", "shell", "--print-profile"]);
+            assert!(err.contains(line), "inspection prints every time: {err}");
+            assert!(
+                !out.contains(b.to_str().unwrap()),
+                "lapsed grant applied: {out}"
+            );
+        }
+        assert!(
+            !launch(&[]).contains(line),
+            "inspection must not reset the record"
+        );
+        point("c");
+        assert!(launch(&[]).contains(line), "a new target must show again");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #1314: an ignored tool-dir variable is named once per value and
+    /// repository; each entry of a list value counts on its own.
+    #[test]
+    fn e2e_ignored_tool_dir_notice_once_per_value() {
+        require_sandbox!();
+        let home = tempfile::Builder::new()
+            .prefix(".cplt-e2e-1314-")
+            .tempdir_in(scratch_home())
+            .unwrap();
+        let base = std::fs::canonicalize(home.path()).unwrap();
+        let repo = |name: &str| {
+            let r = base.join(name);
+            std::fs::create_dir(&r).unwrap();
+            git_cmd(&r).args(["init", "-q"]).output().unwrap();
+            r
+        };
+        let (ra, rb) = (repo("repo-a"), repo("repo-b"));
+        let (one, two) = (base.join("one"), base.join("two"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        let pair = format!("{}:{}", one.display(), two.display());
+        let run = |dir: &Path, gopath: &str, extra: &[&str]| {
+            let out = cplt_cmd()
+                .env("HOME", &base)
+                .args(["--no-validate"])
+                .args(extra)
+                .args(["exec", "--", "/usr/bin/true"])
+                .env("GOPATH", gopath)
+                .current_dir(dir)
+                .output()
+                .expect("cplt runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            err.matches("Ignoring GOPATH").count()
+        };
+        let one_s = one.to_str().unwrap();
+        assert_eq!(run(&ra, one_s, &[]), 1, "first launch must name it");
+        assert_eq!(run(&ra, one_s, &[]), 0, "same value must stay silent");
+        assert_eq!(run(&ra, one_s, &["--verbose"]), 1, "--verbose shows it");
+        assert_eq!(run(&rb, one_s, &[]), 1, "another repository has its own");
+        assert_eq!(run(&ra, &pair, &[]), 2, "a new list value shows each entry");
+        assert_eq!(run(&ra, &pair, &[]), 0, "an unchanged list stays silent");
     }
 
     /// The `--hash` printed by `cplt trust` covers where a proposed symlink
@@ -10413,6 +10741,154 @@ paths = [
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The launch says so when an approved path now resolves elsewhere while
+    /// the text hash is unchanged (#1307), and stays silent before the retarget.
+    #[test]
+    fn e2e_launch_warns_when_an_approved_path_resolves_elsewhere() {
+        let (repo, config_file) =
+            make_trust_repo("launch-retarget", "[propose.allow]\nread = [\"link\"]\n");
+        std::fs::create_dir(repo.join("a")).unwrap();
+        std::fs::create_dir(repo.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", repo.join("link")).unwrap();
+        let accept = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(accept.status.success(), "{accept:?}");
+        let launch = |repo: &Path| {
+            let out = trust_cmd(repo, &config_file)
+                .args(["--print-profile"])
+                .output()
+                .expect("profile runs");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stderr).to_string()
+        };
+        let before = launch(&repo);
+        assert!(!before.contains("now points somewhere other"), "{before}");
+
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", repo.join("link")).unwrap();
+        let after = launch(&repo);
+        assert!(
+            after.contains(
+                "allow.read in .cplt.toml now points somewhere other than what you approved"
+            ) && after.contains("cplt trust accept allow.read"),
+            "{after}"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// An approval bound to another checkout of the same origin grants nothing
+    /// here, and its recorded `[deny]` entries are named, not applied (#1307).
+    #[test]
+    fn e2e_launch_names_recorded_deny_of_an_approval_for_another_checkout() {
+        let body = "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"secrets-dir\"]\n";
+        let (victim, config_file) = make_trust_repo("deny-other-victim", body);
+        let (other, _) = make_trust_repo(
+            "deny-other-checkout",
+            "[propose]\nallow_localhost_any = true\n",
+        );
+        for repo in [&victim, &other] {
+            git_cmd(repo)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/acme/deny-other.git",
+                ])
+                .output()
+                .unwrap();
+        }
+        let accept = trust_cmd(&victim, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(accept.status.success(), "{accept:?}");
+
+        let out = trust_cmd(&other, &config_file)
+            .args(["--print-profile"])
+            .output()
+            .expect("profile runs");
+        assert!(out.status.success(), "{out:?}");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            stderr.contains("has [deny] entries this checkout does not have")
+                && stderr.contains("deny.paths \"secrets-dir\""),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains("secrets-dir"),
+            "a foreign approval's deny must not apply here: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(victim.parent().unwrap());
+        let _ = std::fs::remove_dir_all(other.parent().unwrap());
+    }
+
+    /// The drift warning says which `[deny]` entries only one copy has and
+    /// whether each is enforced: an entry only the working tree has is NOT
+    /// enforced unless the approval on file still records it (#1307).
+    #[test]
+    fn e2e_drift_warning_splits_enforced_and_unenforced_deny() {
+        let (repo, config_file) = make_trust_repo(
+            "drift-deny",
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"keep\", \"gone\"]\n",
+        );
+        let accept = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(accept.status.success(), "{accept:?}");
+        // HEAD drops "gone" (still enforced through the approval) and keeps "keep".
+        std::fs::write(
+            repo.join(".cplt.toml"),
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"keep\"]\n",
+        )
+        .unwrap();
+        git_cmd(&repo).args(["add", ".cplt.toml"]).output().unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "drop gone"])
+            .output()
+            .unwrap();
+        // The working tree brings "gone" back (recorded) and adds "fresh"
+        // (never approved), and drops "keep" (committed, so enforced).
+        std::fs::write(
+            repo.join(".cplt.toml"),
+            "[propose]\nallow_localhost_any = true\n\n[deny]\npaths = [\"gone\", \"fresh\"]\n",
+        )
+        .unwrap();
+        let out = trust_cmd(&repo, &config_file)
+            .args(["--print-profile"])
+            .output()
+            .expect("profile runs");
+        assert!(out.status.success(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = |needle: &str| {
+            err.lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("no line with {needle:?}: {err}"))
+                .to_string()
+        };
+        let not_enforced = line("NOT enforced");
+        assert!(
+            not_enforced.contains("deny.paths \"fresh\"") && !not_enforced.contains("\"gone\""),
+            "{not_enforced}"
+        );
+        let kept = line("cplt recorded it and still enforces it");
+        assert!(
+            kept.contains("deny.paths \"gone\"") && !kept.contains("\"fresh\""),
+            "{kept}"
+        );
+        let head_only = line("which the working-tree copy does not");
+        assert!(head_only.contains("deny.paths \"keep\""), "{head_only}");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]
@@ -10835,11 +11311,11 @@ paths = [
         require_sandbox!();
         let (repo, config_file) = make_trust_repo("deny-env", "[deny]\nenv = [\"VAULT_TOKEN\"]\n");
 
-        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // Create fake copilot in a Cargo target TempDir (sandbox allows exec there;
         // auto-cleans on drop/panic).
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-deny-env-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\nenv | sort\n").unwrap();
@@ -10942,11 +11418,11 @@ paths = [
         let (repo, config_file) =
             make_trust_repo("accept-flag", "[propose]\nallow_localhost_any = true\n");
 
-        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // Create fake copilot in a Cargo target TempDir (sandbox allows exec there;
         // auto-cleans on drop/panic).
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-accept-flag-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
@@ -11140,11 +11616,11 @@ paths = [
         let (repo, config_file) =
             make_trust_repo("trust-locked", "[propose]\nallow_localhost_any = true\n");
 
-        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // Create fake copilot in a Cargo target TempDir (sandbox allows exec there;
         // auto-cleans on drop/panic).
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-trust-locked-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let cplt_binary = binary_path();
         let script = fake_dir.path().join("copilot");
@@ -11749,12 +12225,18 @@ paths = [
             .prefix(".cplt-e2e-1128-")
             .tempdir_in(scratch_home())
             .unwrap();
-        let gopath = std::fs::canonicalize(dir.path()).unwrap().join("gopath");
-        std::fs::create_dir(&gopath).unwrap();
-        for args in [
+        for (n, args) in [
             vec!["--no-validate", "exec", "--", "/usr/bin/true"],
             vec!["--agent", "shell", "doctor"],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A fresh value each: the notice prints once per value (#1314).
+            let gopath = std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join(format!("gopath{n}"));
+            std::fs::create_dir(&gopath).unwrap();
             let output = cplt_cmd()
                 .args(&args)
                 .env("GOPATH", &gopath)
@@ -11831,7 +12313,7 @@ paths = [
 
         let dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-multicall-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create multicall dir");
         let multicall = dir.path().join("multicall");
         std::fs::write(&multicall, "#!/bin/sh\necho \"argv0=$(basename \"$0\")\"\n").unwrap();
@@ -11949,11 +12431,11 @@ paths = [
     /// `pre-commit` hook), a `cw/` whose `commondir` names the bare `c0`, and
     /// a repository `evil` beside the project, outside it, and `outer` with a
     /// repository one level down, `outer/app`. Plus a scratch
-    /// HOME. Built in the checkout, not `/tmp`, where the sandbox denies exec.
+    /// HOME. Built under Cargo's target directory so the sandbox can execute it.
     fn nested_git_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::Builder::new()
             .prefix(".cplt-e2e-nested-git-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let (project, home) = (root.join("proj"), root.join("home"));
@@ -12905,10 +13387,10 @@ paths = [
     fn e2e_exec_bare_git_name_hits_the_git_guard() {
         require_sandbox!();
 
-        // Inside the checkout, not /tmp: the sandbox denies process-exec under
+        // Inside Cargo's target directory: the sandbox denies execution under
         // /private/tmp, so the git this pushes with must live in an
         // exec-allowed location — same reasoning as the guard e2e fixtures.
-        let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
 
         // The bare origin is outside the project dir, so grant write on it:
         // without the grant a fail-open push would be stopped by the sandbox
@@ -13766,34 +14248,17 @@ paths = [
     fn profile_cannot_be_swapped_by_another_session() {
         require_sandbox!();
 
-        let project = project_dir();
-        // Canary and fake agent both live in the TempDir, so an early panic
-        // cannot leave either behind in the checkout.
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-copilot-")
-            .tempdir_in(&project)
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let canary = fake_dir.path().join("canary");
         std::fs::write(&canary, "canary").expect("write canary");
         let script = fake_dir.path().join("copilot");
-        // Relative to the agent's cwd, which `configure_command` pins to the
-        // project dir. An absolute path would have to survive `sh` word
-        // splitting, and a checkout under "~/My Projects" would then fail the
-        // read for the wrong reason; the TempDir's own name never needs quoting.
-        let canary_rel = format!(
-            "{}/canary",
-            fake_dir
-                .path()
-                .file_name()
-                .expect("tempdir has a name")
-                .to_string_lossy()
-        );
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\nif cat {canary_rel} >/dev/null 2>&1; then echo READ_ALLOWED; \
-                 else echo READ_DENIED; fi\n"
-            ),
+            "#!/bin/sh\nif cat canary >/dev/null 2>&1; then echo READ_ALLOWED; \
+             else echo READ_DENIED; fi\n",
         )
         .expect("write fake copilot");
         {
@@ -13852,10 +14317,12 @@ paths = [
         let mut transcript = String::new();
         for attempt in 0..25 {
             let output = cplt_cmd()
-                .args(["--yes", "--deny-path"])
+                .args(["--yes", "--project-dir"])
+                .arg(fake_dir.path())
+                .arg("--deny-path")
                 .arg(&canary)
                 .args(["--", "--version"])
-                .current_dir(&project)
+                .current_dir(fake_dir.path())
                 .env("PATH", &new_path)
                 .output()
                 .expect("binary should run");
@@ -13917,7 +14384,7 @@ paths = [
         // the SBPL profile is consulted.
         let fake_dir = tempfile::Builder::new()
             .prefix(".cplt-e2e-fake-copilot-")
-            .tempdir_in(project_dir())
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake copilot dir");
         let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\ncat <&3 2>/dev/null\necho AGENT-RAN\n").unwrap();
@@ -14827,7 +15294,7 @@ paths = [
             };
             let bin = std::fs::canonicalize(bin).expect("CPLT_E2E_OPENCODE_V2");
             let home = home();
-            std::os::unix::fs::symlink(&bin, home.bin.join("opencode")).unwrap();
+            std::fs::copy(&bin, home.bin.join("opencode")).unwrap();
             Some(home)
         }
 
@@ -14846,19 +15313,12 @@ paths = [
             all
         }
 
-        /// No process of the session left (found by its fake HOME in the
-        /// environment).
         fn processes(home: &Home) -> Vec<String> {
-            let tag = format!("HOME={} ", home.h.display());
-            processes_with_env()
-                .iter()
-                .filter(|l| l.contains(&tag))
-                .map(|l| l.chars().take(200).collect())
-                .collect()
+            processes_with_binary(&home.bin.join("opencode"))
         }
 
-        fn assert_no_process(home: &Home) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+        fn assert_no_process(home: &Home, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
             loop {
                 let left = processes(home);
                 if left.is_empty() {
@@ -14867,6 +15327,22 @@ paths = [
                 assert!(Instant::now() < deadline, "left running: {left:#?}");
                 std::thread::sleep(Duration::from_millis(250));
             }
+        }
+
+        #[test]
+        fn assert_no_process_detects_running_binary() {
+            let home = home();
+            let bin = home.bin.join("opencode");
+            std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
+            let mut cmd = crate::common::native_cmd(&bin);
+            cmd.env("HOME", &home.h);
+            let mut child = cmd.arg("30").spawn().unwrap();
+            let result = std::panic::catch_unwind(|| assert_no_process(&home, Duration::ZERO));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let panic = result.expect_err("running binary went undetected");
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.contains("left running:") && message.contains(bin.to_str().unwrap()));
         }
 
         /// A smoke session (#1141): the binary copied into the fake HOME, so
@@ -14962,11 +15438,7 @@ paths = [
                 for r in reached {
                     assert!(log.contains(r), "stub never saw {r}: {log}\n{out}");
                 }
-                let tag = self.bin.display().to_string();
-                let left: Vec<_> = processes_with_env()
-                    .into_iter()
-                    .filter(|l| l.contains(&tag))
-                    .collect();
+                let left = processes_with_binary(&self.bin);
                 assert!(left.is_empty(), "left running: {left:#?}");
             }
         }
@@ -15102,7 +15574,7 @@ paths = [
         }
 
         fn scratch_dirs(home: &Home) -> Vec<PathBuf> {
-            std::fs::read_dir(home.h.join("Library/Caches/cplt/tmp"))
+            std::fs::read_dir(cplt::scratch::ScratchDir::base(&home.h))
                 .map(|d| d.flatten().map(|e| e.path()).collect())
                 .unwrap_or_default()
         }
@@ -15116,7 +15588,7 @@ paths = [
             run(&home, &["debug", "config"]);
             run(&home, &["session", "list"]);
             assert!(scratch_dirs(&home).is_empty(), "{:?}", scratch_dirs(&home));
-            assert_no_process(&home);
+            assert_no_process(&home, Duration::from_secs(15));
         }
 
         /// Host registrations point at listeners the test holds; the session
@@ -15150,7 +15622,7 @@ paths = [
                 l.set_nonblocking(true).unwrap();
                 assert!(l.accept().is_err(), "host service port was contacted");
             }
-            assert_no_process(&home);
+            assert_no_process(&home, Duration::from_secs(15));
         }
 
         /// Ctrl-C on a long-running session: the session dir and the service
@@ -15187,7 +15659,7 @@ paths = [
             signal_group(c.id(), "INT");
             c.wait().unwrap();
             assert!(scratch_dirs(&home).is_empty(), "{:?}", scratch_dirs(&home));
-            assert_no_process(&home);
+            assert_no_process(&home, Duration::from_secs(15));
         }
     }
 
@@ -15565,8 +16037,17 @@ mod agent_stubs {
         for rel in [".gradle/wrapper", ".konan", ".cache/pre-commit"] {
             let target = h.join(rel);
             std::fs::create_dir_all(&target).unwrap();
+            // Full text is under --verbose (#1314).
             let out = cmd(&[("PIP_CACHE_DIR", &target)])
-                .args(["--agent", "shell", "--yes", "--no-proxy", "--", "-c"])
+                .args([
+                    "--verbose",
+                    "--agent",
+                    "shell",
+                    "--yes",
+                    "--no-proxy",
+                    "--",
+                    "-c",
+                ])
                 .arg(format!("echo x > '{}/f'", target.display()))
                 .output()
                 .unwrap();
@@ -15634,7 +16115,10 @@ mod agent_stubs {
             c
         };
         let warning = |var: &str, val: &std::path::Path| {
-            let out = cmd(var, val).arg("--print-profile").output().unwrap();
+            let out = cmd(var, val)
+                .args(["--verbose", "--print-profile"])
+                .output()
+                .unwrap();
             String::from_utf8_lossy(&out.stderr)
                 .lines()
                 .find(|l| l.contains(&format!("Ignoring {var} =")))

@@ -401,8 +401,7 @@ strip_otlp_vendor_auth = true
 # inherit_env = false
 #
 # Enable per-session scratch directory for TMPDIR redirect (default: true).
-# Creates ~/.cache/cplt/tmp/{session}/ (Linux) or
-# ~/Library/Caches/cplt/tmp/{session}/ (macOS) with write+exec permissions
+# Creates ~/.cplt-scratch/{session}/ with write+exec permissions
 # so tools like `go test`, `mise` inline tasks, and `node-gyp` can work.
 # Cleaned up automatically on exit.
 # scratch_dir = true
@@ -874,6 +873,10 @@ pub(super) fn resolve_config_path(
 /// firmlink form matches nothing. A deny written that way would be silently
 /// inert; every overlap check would miss it too. Identity (dev, ino) decides,
 /// never the string alone. No-op off macOS and for any other path.
+///
+/// A short spelling that is itself a symlink back into the data volume (`/home`)
+/// is not a firmlink: there the kernel reports the long path, so it stays.
+/// So does a path with no short twin (`/System/Volumes/Data/usr/share`).
 fn firmlink_canonical(path: &Path) -> PathBuf {
     #[cfg(unix)]
     if let Ok(rest) = path.strip_prefix("/System/Volumes/Data") {
@@ -881,6 +884,7 @@ fn firmlink_canonical(path: &Path) -> PathBuf {
         let short = Path::new("/").join(rest);
         if let (Ok(a), Ok(b)) = (std::fs::metadata(path), std::fs::metadata(&short))
             && (a.dev(), a.ino()) == (b.dev(), b.ino())
+            && std::fs::canonicalize(&short).is_ok_and(|c| c == short)
         {
             return short;
         }
@@ -906,6 +910,12 @@ mod tests {
             let fl = Path::new("/System/Volumes/Data").join(real.strip_prefix("/").unwrap());
             if fl.exists() {
                 assert_eq!(firmlink_canonical(&fl), real);
+            }
+            // `/home` is a symlink to the data volume, not a firmlink: the long
+            // spelling is the path the kernel reports (#1246).
+            let home = Path::new("/System/Volumes/Data/home");
+            if std::fs::canonicalize("/home").is_ok_and(|c| c == home) {
+                assert_eq!(firmlink_canonical(home), home);
             }
         }
     }

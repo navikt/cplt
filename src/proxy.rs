@@ -706,6 +706,15 @@ pub struct ProxyHandle {
     classification_wake_rx: mpsc::Receiver<()>,
 }
 
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        // Supervised setup can cancel before the audited session takes ownership.
+        if crate::supervisor::active() {
+            self.shutdown();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcceptLoopOutcome {
     Closed(Instant),
@@ -3272,7 +3281,7 @@ fn days_to_ymd(days: u64) -> (u64, u64, u64) {
 use std::net::ToSocketAddrs;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ── classify_connect: the shared static gate order ──
@@ -4433,6 +4442,13 @@ mod tests {
         assert_eq!(observed[1].count, 3);
     }
 
+    /// Resolves every name to one public address, so a test that needs an allowed
+    /// target does not depend on what the machine's DNS answers.
+    fn public_resolver() -> ResolverFn {
+        let public_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        Arc::new(move |_h: &str, p: u16| Some(std::net::SocketAddr::new(public_ip, p)))
+    }
+
     /// Start a proxy with a default allowlist for end-to-end CONNECT tests.
     /// Traffic is forwarded to the (fake) `upstream`; a public-IP resolver is
     /// injected so the SSRF/resolved-IP guard passes deterministically for
@@ -4442,9 +4458,6 @@ mod tests {
         allowed_domains_file: Option<PathBuf>,
         upstream: UpstreamProxy,
     ) -> ProxyHandle {
-        let public_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
-        let resolver: ResolverFn =
-            Arc::new(move |_h: &str, p: u16| Some(std::net::SocketAddr::new(public_ip, p)));
         start(ProxyOptions {
             port: 0,
             blocked_file: None,
@@ -4465,7 +4478,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             upstream: Some(upstream),
             upstream_no_proxy: Vec::new(),
-            resolver: Some(resolver),
+            resolver: Some(public_resolver()),
         })
         .expect("proxy start failed")
     }
@@ -5189,13 +5202,11 @@ mod tests {
             let der: rustls::pki_types::CertificateDer = der.unwrap();
             roots.add(der).unwrap();
         }
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder_with_provider(crate::token_inject::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let mut tls =
             rustls::ClientConnection::new(Arc::new(cfg), "api.github.com".try_into().unwrap())
                 .unwrap();
@@ -6405,7 +6416,10 @@ mod tests {
     /// Build a proxy that forwards through `upstream`, optionally with a
     /// blocklist file. Timeout kept short so the tests fail fast rather than
     /// hang if something is wrong.
-    fn make_proxy_with_upstream(upstream: UpstreamProxy, blocked_file: PathBuf) -> ProxyHandle {
+    pub(crate) fn make_proxy_with_upstream(
+        upstream: UpstreamProxy,
+        blocked_file: PathBuf,
+    ) -> ProxyHandle {
         start(ProxyOptions {
             port: 0,
             blocked_file: Some(blocked_file),
@@ -6426,7 +6440,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             upstream: Some(upstream),
             upstream_no_proxy: Vec::new(),
-            resolver: None,
+            resolver: Some(public_resolver()),
         })
         .expect("proxy start failed")
     }
@@ -6774,9 +6788,10 @@ mod tests {
         drop(dead);
         let upstream = UpstreamProxy::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
 
+        // An IP literal resolves without DNS: the probe has no injected resolver.
         let err = probe_dial(
             &NetPolicy::default(),
-            "api.github.com",
+            "203.0.113.7",
             443,
             Some(&upstream),
             &[],
@@ -6796,7 +6811,7 @@ mod tests {
             vec![443],
             None,
             Vec::new(),
-            None,
+            Some(public_resolver()),
         );
         let resp = {
             use std::io::{Read as _, Write as _};
@@ -7076,39 +7091,44 @@ mod tests {
             "loopback carve-out must bypass the upstream"
         );
 
-        // A no_proxy host skips the upstream: it fails DNS locally instead of
-        // failing on the dead upstream.
-        let policy = NetPolicy::default();
-        let no_proxy = vec!["probe.invalid".to_string()];
-        let err = probe_dial(
-            &policy,
-            "probe.invalid",
-            443,
-            Some(&dead_upstream),
-            &no_proxy,
-            budget,
-        )
-        .unwrap_err();
-        assert!(!err.1, "DNS failure is not network-level");
-        let err = err.0;
+        // A no_proxy host skips the upstream. The target is the listener's own
+        // address, allowed as a private domain, so no DNS answer is involved.
+        let policy = NetPolicy {
+            private_domains: vec!["127.0.0.1".to_string()],
+            ..Default::default()
+        };
+        let probe = |no_proxy: &[String]| {
+            probe_dial(
+                &policy,
+                "127.0.0.1",
+                port,
+                Some(&dead_upstream),
+                no_proxy,
+                budget,
+            )
+        };
         assert!(
-            err.contains("did not resolve"),
+            probe(&["127.0.0.1".to_string()]).is_ok(),
             "no_proxy host must go direct"
         );
+        assert!(
+            probe(&[]).unwrap_err().0.contains("connection refused"),
+            "other hosts use the upstream"
+        );
+
+        // A label over 63 bytes cannot go in a DNS query, so the lookup fails
+        // on the machine itself.
         let err = probe_dial(
-            &policy,
-            "probe.invalid",
+            &NetPolicy::default(),
+            &"x".repeat(64),
             443,
-            Some(&dead_upstream),
+            None,
             &[],
             budget,
         )
-        .unwrap_err()
-        .0;
-        assert!(
-            err.contains("connection refused"),
-            "other hosts use the upstream"
-        );
+        .unwrap_err();
+        assert!(err.0.contains("did not resolve"), "{}", err.0);
+        assert!(!err.1, "DNS failure is not network-level");
     }
 
     #[test]
@@ -7230,7 +7250,7 @@ mod tests {
             vec![443, 80],
             None,
             Vec::new(),
-            None,
+            Some(public_resolver()),
         );
 
         let status = proxy_connect(proxy.port, "example.com:443");
@@ -7257,7 +7277,7 @@ mod tests {
             vec![443, 80],
             None,
             Vec::new(),
-            None,
+            Some(public_resolver()),
         );
 
         let status = proxy_connect(proxy.port, "example.com:443");

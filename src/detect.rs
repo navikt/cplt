@@ -10,7 +10,11 @@
 //! - A `DetectContext` provides safe file access with size limits
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+
+use crate::untrusted::{file_type_at, open_dir, open_dir_beneath, read_untrusted_at};
 
 // ── Permission types ─────────────────────────────────────────────────
 
@@ -197,8 +201,14 @@ impl DetectionReport {
 /// - Rejects path traversal (`..`)
 /// - Enforces max file size
 /// - Tolerates I/O errors gracefully
+///
+/// The project can change while detection runs, so every access goes through
+/// the descriptor opened in [`DetectContext::new`], never by name a second time.
 pub struct DetectContext {
     root: PathBuf,
+    /// The open root and its canonical path. `None` when it cannot be opened:
+    /// nothing is found then.
+    pinned: Option<(File, PathBuf)>,
 }
 
 /// Max file size to read for content scanning (256 KB).
@@ -211,51 +221,48 @@ impl DetectContext {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            pinned: root
+                .canonicalize()
+                .and_then(|canonical| Ok((open_dir(&canonical)?, canonical)))
+                .ok(),
+        }
+    }
+
+    /// Context for the workspace member at canonical path `relative`, opened
+    /// from this root so a link swapped in for the member is not followed.
+    fn member(&self, relative: &str) -> Self {
+        Self {
+            root: self.root.join(relative),
+            pinned: self.pinned.as_ref().and_then(|(dir, canonical)| {
+                let dir = open_dir_beneath(dir, Path::new(relative)).ok()?;
+                Some((dir, canonical.join(relative)))
+            }),
         }
     }
 
     /// Check if a relative path exists as a file.
     /// Rejects symlinks pointing outside the project root.
     pub fn exists(&self, relative: &str) -> bool {
-        if Self::is_traversal(relative) {
-            return false;
-        }
-        let path = self.root.join(relative);
-        if !self.is_confined(&path) {
-            return false;
-        }
-        path.is_file()
+        self.has_type(relative, libc::S_IFREG)
     }
 
     /// Check if a relative path exists as a directory.
     /// Rejects symlinks pointing outside the project root.
     pub fn dir_exists(&self, relative: &str) -> bool {
-        if Self::is_traversal(relative) {
-            return false;
-        }
-        let path = self.root.join(relative);
-        if !self.is_confined(&path) {
-            return false;
-        }
-        path.is_dir()
+        self.has_type(relative, libc::S_IFDIR)
+    }
+
+    fn has_type(&self, relative: &str, file_type: libc::mode_t) -> bool {
+        self.locate(relative)
+            .is_some_and(|(dir, name)| file_type_at(&dir, &name).is_ok_and(|t| t == file_type))
     }
 
     /// Read file contents (limited size, best-effort).
     /// Returns None if file doesn't exist, is too large, can't be read,
     /// or resolves (via symlink) to a location outside the project root.
     pub fn read_text(&self, relative: &str) -> Option<String> {
-        if Self::is_traversal(relative) {
-            return None;
-        }
-        let path = self.root.join(relative);
-        if !self.is_confined(&path) {
-            return None;
-        }
-        // Confinement is checked above, so in-project symlinks are fine; the
-        // helper still refuses a FIFO or device and caps the size.
-        crate::untrusted::read_regular_following(&path, MAX_READ_SIZE)
-            .ok()
-            .flatten()
+        let (dir, name) = self.locate(relative)?;
+        read_untrusted_at(&dir, name, MAX_READ_SIZE).ok().flatten()
     }
 
     /// Root-level file names, best-effort and unordered.
@@ -288,20 +295,23 @@ impl DetectContext {
         path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir))
     }
 
-    /// Verify a path's canonical target is within the project root.
-    /// Prevents symlink-based escapes.
-    fn is_confined(&self, path: &Path) -> bool {
-        // Canonicalize resolves all symlinks atomically.
-        // Non-existent paths return false — the caller's metadata/read will
-        // also fail, and this avoids a TOCTOU gap where a symlink could be
-        // created between this check and the subsequent I/O.
-        let Ok(canonical) = path.canonicalize() else {
-            return false;
-        };
-        let Ok(root_canonical) = self.root.canonicalize() else {
-            return false;
-        };
-        canonical.starts_with(&root_canonical)
+    /// The open parent directory and the name of what `relative` resolves to,
+    /// or `None` when that is outside the project root.
+    ///
+    /// `canonicalize` only says which in-project path a symlink leads to. That
+    /// answer can be stale at once, so the path is walked again from the open
+    /// root without following links: a component swapped since is refused.
+    fn locate(&self, relative: &str) -> Option<(File, OsString)> {
+        if Self::is_traversal(relative) {
+            return None;
+        }
+        let (root, canonical_root) = self.pinned.as_ref()?;
+        let target = canonical_root.join(relative).canonicalize().ok()?;
+        #[cfg(test)]
+        tests::between(tests::Gap::Resolved);
+        let inside = target.strip_prefix(canonical_root).ok()?;
+        let dir = open_dir_beneath(root, inside.parent()?).ok()?;
+        Some((dir, inside.file_name()?.to_os_string()))
     }
 }
 
@@ -389,12 +399,15 @@ pub const DETECTORS: &[DetectorSpec] = &[
 
 /// Run all detectors against a project directory.
 pub fn detect_project(dir: &Path) -> DetectionReport {
-    let ctx = DetectContext::new(dir);
+    detect_in(&DetectContext::new(dir))
+}
+
+fn detect_in(ctx: &DetectContext) -> DetectionReport {
     let mut detections = Vec::new();
     let mut diagnostics = Vec::new();
 
     for spec in DETECTORS {
-        let output = (spec.detect)(&ctx);
+        let output = (spec.detect)(ctx);
         if let Some(detection) = output.detection {
             detections.push(detection);
         }
@@ -1737,16 +1750,13 @@ fn find_alternate_compose_files(ctx: &DetectContext) -> Vec<String> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !entry.path().is_file() {
-            continue;
-        }
         let is_alt = (name_str.starts_with("docker-compose.") || name_str.starts_with("compose."))
             && (name_str.ends_with(".yml") || name_str.ends_with(".yaml"))
             && name_str != "docker-compose.yml"
             && name_str != "docker-compose.yaml"
             && name_str != "compose.yml"
             && name_str != "compose.yaml";
-        if is_alt {
+        if is_alt && ctx.exists(name_str) {
             files.push(name_str.to_string());
         }
     }
@@ -2366,7 +2376,8 @@ fn scan_dir_recursive(
 /// 4. Merges suggestions with provenance tracking
 pub fn detect_project_recursive(root: &Path) -> DetectionReport {
     // Step 1: root-level detection
-    let mut report = detect_project(root);
+    let ctx = DetectContext::new(root);
+    let mut report = detect_in(&ctx);
 
     // Step 2: discover workspace members
     let (mut members, ws_diagnostics) = discover_workspace_members(root);
@@ -2378,6 +2389,9 @@ pub fn detect_project_recursive(root: &Path) -> DetectionReport {
         members = fallback_members;
         report.diagnostics.extend(fb_diagnostics);
     }
+
+    #[cfg(test)]
+    tests::between(tests::Gap::MembersFound);
 
     // Step 3: run detectors on each member
     let mut provenance: BTreeMap<Suggestion, BTreeSet<String>> = BTreeMap::new();
@@ -2391,8 +2405,7 @@ pub fn detect_project_recursive(root: &Path) -> DetectionReport {
     }
 
     for member in &mut members {
-        let member_dir = root.join(&member.relative_path);
-        let member_report = detect_project(&member_dir);
+        let member_report = detect_in(&ctx.member(&member.relative_path));
 
         // Record per-member provenance
         for suggestion in &member_report.suggestions {
@@ -2927,6 +2940,167 @@ mod tests {
             ctx.read_text("escape.txt").is_none(),
             "should not read through symlink"
         );
+    }
+
+    /// Where a test can change the project while detection runs.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Gap {
+        /// A path is resolved but not opened yet.
+        Resolved,
+        /// Workspace members are listed but not scanned yet.
+        MembersFound,
+    }
+
+    type Change = (Gap, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static CHANGE: std::cell::RefCell<Option<Change>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn between(gap: Gap) {
+        let due = CHANGE.with_borrow_mut(|c| c.take_if(|(at, _)| *at == gap));
+        if let Some((_, change)) = due {
+            change();
+        }
+    }
+
+    /// Run `f` with `change` applied once, at the first `gap` it reaches.
+    fn changed_at<T>(gap: Gap, change: impl FnOnce() + 'static, f: impl FnOnce() -> T) -> T {
+        CHANGE.set(Some((gap, Box::new(change))));
+        let out = f();
+        assert!(CHANGE.take().is_none(), "never reached {gap:?}");
+        out
+    }
+
+    /// Replace `path` with a link to `target`, keeping the original beside it.
+    fn swap_for_link(path: PathBuf, target: PathBuf) -> impl FnOnce() {
+        move || {
+            fs::rename(&path, path.with_extension("orig")).unwrap();
+            std::os::unix::fs::symlink(target, path).unwrap();
+        }
+    }
+
+    /// A project and an outside directory with the same names in both.
+    fn twin_dirs() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (project, outside) = (setup_dir(), setup_dir());
+        for (dir, text) in [(&project, "inside"), (&outside, "outside")] {
+            fs::create_dir_all(dir.path().join("sub/deep")).unwrap();
+            fs::write(dir.path().join("sub/file"), text).unwrap();
+        }
+        (project, outside)
+    }
+
+    /// Reads and checks do not follow a link swapped in after the path was
+    /// resolved, whether it replaces the entry or a directory above it.
+    #[test]
+    fn context_refuses_link_swapped_in_after_resolving() {
+        type Probe = fn(&DetectContext) -> bool;
+        let probes: [(&str, &str, Probe); 3] = [
+            ("read_text", "sub/file", |c| {
+                c.read_text("sub/file").is_some()
+            }),
+            ("exists", "sub/file", |c| c.exists("sub/file")),
+            ("dir_exists", "sub/deep", |c| c.dir_exists("sub/deep")),
+        ];
+        for (what, entry, probe) in probes {
+            for swapped in [entry, "sub"] {
+                let (project, outside) = twin_dirs();
+                let ctx = DetectContext::new(project.path());
+                assert!(probe(&ctx), "{what} before the swap");
+                let swap =
+                    swap_for_link(project.path().join(swapped), outside.path().join(swapped));
+                assert!(
+                    !changed_at(Gap::Resolved, swap, || probe(&ctx)),
+                    "{what} followed {swapped}"
+                );
+            }
+        }
+    }
+
+    /// A FIFO swapped in after the path was resolved neither blocks nor reads.
+    #[test]
+    fn context_refuses_fifo_swapped_in_after_resolving() {
+        use crate::untrusted::tests::{bounded, mkfifo};
+        let (project, _outside) = twin_dirs();
+        let file = project.path().join("sub/file");
+        let ctx = DetectContext::new(project.path());
+        let swap = move || {
+            fs::remove_file(&file).unwrap();
+            mkfifo(&file);
+        };
+        let read = bounded(move || changed_at(Gap::Resolved, swap, || ctx.read_text("sub/file")));
+        assert_eq!(read, None);
+    }
+
+    /// `..` and absolute paths are refused even when they stay in the project.
+    #[test]
+    fn context_refuses_traversal_that_stays_inside() {
+        let (project, _outside) = twin_dirs();
+        let ctx = DetectContext::new(&project.path().canonicalize().unwrap());
+        assert!(ctx.exists("sub/file"));
+        assert!(!ctx.exists("sub/../sub/file"));
+        assert!(!ctx.exists(ctx.root().join("sub/file").to_str().unwrap()));
+    }
+
+    /// The root is opened once: replacing it does not redirect later reads.
+    #[test]
+    fn context_keeps_the_root_it_opened() {
+        let (project, outside) = twin_dirs();
+        let ctx = DetectContext::new(&project.path().join("sub"));
+        assert_eq!(ctx.read_text("file").as_deref(), Some("inside"));
+        swap_for_link(project.path().join("sub"), outside.path().join("sub"))();
+        assert_eq!(ctx.read_text("file"), None);
+    }
+
+    /// A member directory replaced after discovery is not scanned.
+    #[test]
+    fn recursive_detection_refuses_member_swapped_after_discovery() {
+        let (project, outside) = (setup_dir(), setup_dir());
+        fs::create_dir(project.path().join("app")).unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"workspaces":["app"]}"#,
+        )
+        .unwrap();
+        fs::write(outside.path().join(".env.example"), "OUTSIDE_TOKEN=x\n").unwrap();
+        let swap = swap_for_link(project.path().join("app"), outside.path().to_path_buf());
+        let report = changed_at(Gap::MembersFound, swap, || {
+            detect_project_recursive(project.path())
+        });
+        assert_eq!(report.workspace_members.len(), 1);
+        assert!(report.suggestions.is_empty(), "{:?}", report.suggestions);
+    }
+
+    #[test]
+    fn alternate_compose_link_outside_project_is_ignored() {
+        let (project, outside) = (setup_dir(), setup_dir());
+        let target = outside.path().join("compose.dev.yml");
+        fs::write(&target, "services: {}\n").unwrap();
+        std::os::unix::fs::symlink(&target, project.path().join("compose.dev.yml")).unwrap();
+        let ctx = DetectContext::new(project.path());
+        assert!(find_alternate_compose_files(&ctx).is_empty());
+    }
+
+    /// Absolute, relative and chained links, and a linked directory, all work
+    /// as long as they end inside the project.
+    #[test]
+    fn context_follows_every_kind_of_link_within_project() {
+        use std::os::unix::fs::symlink;
+        let (project, _outside) = twin_dirs();
+        let root = project.path();
+        symlink("sub/file", root.join("relative")).unwrap();
+        symlink(root.join("sub/file"), root.join("absolute")).unwrap();
+        symlink("relative", root.join("chained")).unwrap();
+        symlink("../file", root.join("sub/deep/up")).unwrap();
+        symlink("sub", root.join("dir")).unwrap();
+        let ctx = DetectContext::new(root);
+        for path in ["relative", "absolute", "chained", "dir/file", "sub/deep/up"] {
+            assert!(ctx.exists(path), "{path}");
+            assert_eq!(ctx.read_text(path).as_deref(), Some("inside"), "{path}");
+        }
+        assert!(ctx.dir_exists("dir"));
+        assert!(ctx.dir_exists("dir/deep"));
     }
 
     #[cfg(unix)]

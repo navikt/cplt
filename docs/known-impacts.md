@@ -2,6 +2,14 @@
 
 The sandbox is kernel-enforced, so **all restrictions apply to every process spawned inside it**: dev servers, test runners, build tools, package managers. That is deliberate, since a sandboxed agent could otherwise escape by spawning a child process. It does affect some workflows.
 
+## Supervised launch stops only the direct child
+
+`--supervisor-fd=<fd>` signals the direct sandbox child only. Descendants can
+keep running on macOS Seatbelt and plain Linux Landlock after cplt exits
+([#1339](https://github.com/navikt/cplt/issues/1339)). They remain sandboxed.
+The two-second grace period applies to the direct child. cplt still finalizes
+the audit and releases its session resources.
+
 ## Copilot's VS Code launcher and Keychain substitution
 
 On macOS, an editor-provided Copilot launcher can exit with
@@ -18,7 +26,7 @@ in PATH. Check the selected path with `cplt doctor --verbose`, then launch
 ## Gradle, Maven and Yarn homes are read-only outside their caches
 
 Inside cplt, `~/.gradle` and `~/.m2` are read-only except for the
-directories a build fills: `caches/`, `wrapper/`, `native/`, `daemon/`,
+directories a build fills: `caches/`, `wrapper/`, `native/`,
 `.tmp/`, `notifications/` and `workers/` under `~/.gradle`, and `repository/` and `wrapper/` under `~/.m2`.
 `~/.yarn` is read-only except `berry/`. Host builds run or obey the other
 files there (`init.d/`, `init.gradle`, `gradle.properties`, `settings.xml`,
@@ -55,6 +63,74 @@ ignores the failed write of `_update-notifier-last-checked` in the root, so
 `npm install` and `npx` work as before. cplt creates `~/.npm`, `~/.gradle`,
 `~/.m2` and `~/.yarn` and their writable subdirectories before launch, since
 the sandbox cannot.
+
+## Gradle keeps its own daemon registry inside cplt (behaviour change)
+
+Gradle daemons started inside cplt and daemons started outside it no longer
+share a registry, so neither side reuses the other's daemon:
+
+- `~/.gradle/daemon` (registry and daemon logs), and `daemon/` under a
+  `GRADLE_USER_HOME` set at launch, belong to the host. The sandbox cannot
+  write there, and on macOS, and on Linux with bubblewrap, it cannot read
+  there either. This holds with `allow.read` or `allow.write` on `~/.gradle`.
+- Inside, cplt sets `-Dorg.gradle.daemon.registry.base` through `GRADLE_OPTS`
+  and `JAVA_TOOL_OPTIONS`. The directory is in the scratch dir, so the registry
+  and its logs go away with the session. With `--no-scratch-dir` it is under
+  `.tmp/` in the Gradle user home. A `GRADLE_OPTS` you already have is kept,
+  and a value that sets the property itself wins.
+
+The first build in each session starts a new daemon. Caches, the wrapper,
+native libraries, init scripts and `gradle.properties` work as before.
+
+A build fails only when both variables are replaced inside the sandbox, for
+example by a project's `.envrc` or mise config:
+
+```
+Could not create service of type DaemonDir using DaemonRegistryServices.createDaemonDir().
+```
+
+Append to `GRADLE_OPTS` there instead of replacing it, or put the property back:
+
+```sh
+export GRADLE_OPTS="$GRADLE_OPTS -Dorg.gradle.daemon.registry.base=$TMPDIR/gradle-daemon"
+```
+
+A program that starts Gradle through the Tooling API reads only
+`JAVA_TOOL_OPTIONS`. With `--pass-env JAVA_TOOL_OPTIONS`, add the property to
+your own value.
+
+**Set `GRADLE_USER_HOME` to an absolute path.** cplt resolves a relative value,
+such as `.gradle`, from the directory you start it in, while Gradle resolves it
+from the directory Gradle runs in. When the two differ, the settings above apply
+to the wrong directory. Keep it outside the project, because the agent can write
+to everything in there.
+
+**A daemon already running outside cplt:** with `allow_localhost_any` on,
+builds outside cplt are not fully kept apart from the sandbox. When cplt finds
+a running Gradle daemon at launch, it prints a warning with the Gradle version
+and starts as usual. Stop the daemon outside cplt first. `gradle --stop` only
+stops daemons of its own version, so use that project's `./gradlew --stop`, once
+for each version listed. With `proxy.netns` on (Linux), the sandbox has a
+loopback of its own and there is no warning.
+
+The warning has limits:
+
+- It is a check at launch. A daemon started later gives no warning.
+- It covers daemons that log to the two `daemon/` directories above. That
+  leaves out daemons from other cplt sessions, and also host daemons with
+  another Gradle user home or registry directory.
+- It reads at most 10,000 directory entries, and does not follow symlinks in
+  those directories. A daemon beyond that gives no warning.
+- A daemon whose directory is not named like a Gradle version is reported
+  without a version.
+- Kotlin daemons and `mvnd` are not covered.
+
+**Linux without bubblewrap:** Landlock cannot hide a directory inside
+`~/.gradle`, which builds must read, so `daemon/` is read-only there but still
+readable. The warning above says so when it applies. Install bubblewrap to hide
+the directory. A host registry that you moved with
+`org.gradle.daemon.registry.base` is not covered on any platform; add that
+directory to `deny.paths`.
 
 ## Subscriptions and self-update ignore `~/.curlrc` (behaviour change)
 
@@ -206,7 +282,7 @@ The flag does nothing except write that config, so the push itself is
 unchanged, and git has no failed write to report. The one line cplt prints
 instead:
 
-``cplt: pushing without -u, because .git/config is read-only in the sandbox. cplt records the upstream when the session ends, if the push qualifies; otherwise it prints the `git branch -u` line to run. Until then, name the branch on later pushes: `git push origin HEAD:<branch>`.``
+``cplt: pushing without -u, because .git/config is read-only in the sandbox. If the push succeeds, cplt records the upstream when the session ends, or prints the `git branch -u` line to run. Until then, name the branch on later pushes: `git push origin HEAD:<branch>`.``
 
 When the session ends, cplt sets `branch.<branch>.remote` and
 `branch.<branch>.merge` itself, outside the sandbox, and prints one line per
@@ -215,6 +291,9 @@ branch. It does this only when all of these hold:
 - the command was exactly `git push -u <remote> <branch>` or
   `git push -u <remote> HEAD`, with no other flags and no `src:dst` refspec.
   `HEAD` is the branch checked out when the push ran, not at session end
+- the push succeeded (git exited 0). A failed push records nothing, and cplt
+  prints no line for it. A push of several refs where only some were rejected
+  counts as failed
 - the repository is the launch repository or one named with `--repo-dir`, not
   a clone nested inside one
 - the branch exists locally, the remote is one `git remote` lists, and the git
@@ -223,10 +302,13 @@ branch. It does this only when all of these hold:
   running. With `--no-audit` there is no such report and nothing is recorded
 - the session had a scratch dir (not `--no-scratch-dir`)
 
-Otherwise cplt prints the line to run yourself:
+For any other successful push cplt prints the line to run yourself:
 `git branch -u <remote>/<branch> <branch>`.
 
 A branch pushed with `-u` more than once gets the remote of the last push.
+
+For these pushes git runs as a child of the `git` wrapper. A SIGKILL sent only
+to the wrapper cannot be passed on: git keeps running, and nothing is recorded.
 
 Under `--quiet`, which `cplt exec` defaults to, nothing is recorded and no
 line is printed at session end. The in-session note says so instead:
@@ -513,7 +595,11 @@ Ignoring GOPATH = /Users/you/work/gopath: an env-set tool dir is granted only wh
 ```
 
 The warning ends with the command to run (`allow.read` for an SDK). Run it
-once and the next launch grants the dir (#1104). Or move the dir under
+once and the next launch grants the dir (#1104). A launch prints a short form once per value and repository:
+`Ignoring RUSTUP_HOME (~/.local/share/rustup): no access added. To allow it: add it to allow.read. Details: cplt --verbose`.
+Later launches stay silent until the value or the reason changes. `--verbose`
+prints the full warning on every launch (#1314). `--print-profile` and other
+inspection runs print it every time. Or move the dir under
 `~/.cache`, for example `GOPATH=~/.cache/gopath`.
 
 The paste-ready command is printed only for a plain tool dir: strictly inside
@@ -611,7 +697,7 @@ Tools that compile then execute from `$TMPDIR` are **blocked by default**, becau
 | `cargo test`              | ✅ Works     | Rust builds in `target/`, not `$TMPDIR`                               |
 | `npm test` / `vitest`     | ✅ Works     | JavaScript runs via interpreter, not compiled to temp                 |
 
-**Fix:** the scratch dir is **on by default**. cplt creates `~/Library/Caches/cplt/tmp/{session-id}/` with `rwx` permissions, redirects `TMPDIR`, `TMP`, `TEMP`, and `GOTMPDIR` there, and cleans up on exit. Stale directories older than 24 hours are garbage-collected on startup.
+**Fix:** the scratch dir is **on by default**. cplt creates `~/.cplt-scratch/{session-id}/` with `rwx` permissions, redirects `TMPDIR`, `TMP`, `TEMP`, and `GOTMPDIR` there, and cleans up on exit. Stale directories older than 24 hours are garbage-collected on startup.
 
 **JVM note:** on macOS the JVM ignores `TMPDIR`. It reads `java.io.tmpdir` from `confstr(_CS_DARWIN_USER_TEMP_DIR)`, which always returns `/var/folders/...`. So cplt injects `-Djava.io.tmpdir=<scratch> -Djansi.tmpdir=<scratch> -Djava.rmi.server.hostname=localhost -Djava.net.preferIPv4Stack=true` via `JAVA_TOOL_OPTIONS`, which puts Maven Surefire forks, the Kotlin compiler daemon, and Jansi native lib extraction on the scratch dir. The RMI hostname flag keeps the Kotlin daemon's Java RMI traffic on `localhost`. The `preferIPv4Stack` flag forces pure IPv4 sockets, because Java's dual-stack IPv6 sockets produce IPv4-mapped addresses that SBPL cannot match, which breaks the sandbox's localhost filtering. Override with `--pass-env JAVA_TOOL_OPTIONS` if you need custom JVM flags. For inline mocking (MockK, Mockito, ByteBuddy), also add `--allow-jvm-attach`. See [JVM Attach API](#jvm-attach-api).
 
@@ -990,7 +1076,16 @@ Only the first link needs to be allowed, the authorize URL of the MCP gateway. T
 
 | Platform | Behaviour | Manual step |
 | --- | --- | --- |
-| Linux | cplt cannot open a browser from the sandbox (`xdg-open` stays print-only). During an MCP OAuth flow, cplt checks the URL against the allowed hosts and prints a short note with the URL alone on its own line. | Copy the printed URL and open it in your browser manually. |
+| Linux | By default the agent has no clipboard and no browser: cplt does not pass in `DISPLAY`, `WAYLAND_DISPLAY` or `DBUS_SESSION_BUS_ADDRESS`. The agent's `xdg-open` starts, but nothing opens. `sandbox.deny_clipboard = false` and `sandbox.allow_browser = true` have no effect on Linux, and cplt warns at launch when one is set. | Select the URL in the terminal and open it in your browser, as described below. |
+
+**Copying a login link from Copilot CLI on Linux.** Copilot CLI captures the mouse, so a plain drag does not select text. Hold Shift while dragging, copy with Ctrl+Shift+C, and open the link in your browser. The callback reaches Copilot CLI and the login completes, except with `proxy.netns` on (see above). `copilot --no-mouse`, or `/settings mouse off` in a session, also gives selection back to the terminal.
+
+Copilot CLI's own "copy link" falls back to the OSC 52 escape sequence, so it works only when the terminal accepts OSC 52:
+
+| Terminal | OSC 52 copy |
+| --- | --- |
+| kitty, WezTerm, foot, Ghostty | Yes |
+| VTE terminals (GNOME Terminal, Ptyxis) | No, the sequence is ignored. Use Shift and drag. |
 
 ## Localhost blocking
 
@@ -1001,7 +1096,7 @@ Localhost outbound is blocked by default on macOS, so sandboxed processes cannot
 | ------------------------------ | ----------------- | ---------------------------------------------------- |
 | `npm install` (registry)       | ✅ Works           | Uses HTTPS to `registry.npmjs.org:443`               |
 | `gradle build` (Maven Central) | ✅ Works           | Uses HTTPS to `repo1.maven.org:443`                  |
-| Gradle daemon (ephemeral port) | ❌ Blocked         | Use `--allow-localhost-any` (daemon uses random ports) |
+| Gradle daemon (ephemeral port) | ❌ Blocked         | Use `--allow-localhost-any` (daemon uses random ports). Daemons are [not shared with the host](#gradle-keeps-its-own-daemon-registry-inside-cplt-behaviour-change) |
 | Gradle/JVM startup (native libs)| ❌ Blocked        | Use scratch dir (default) or `--allow-tmp-exec`, see [JVM note](#temp-dir-execution-go-test-mise-node-gyp) |
 | Local PostgreSQL (`:5432`)     | ❌ Blocked         | Use `--allow-localhost 5432`                         |
 | Local Redis (`:6379`)          | ❌ Blocked         | Use `--allow-localhost 6379`                         |
@@ -1177,6 +1272,15 @@ All of these already failed on `unshare` before this change. A namespace created
 - From kernel 7.1 (Landlock ABI v9), cplt's existing `ResolveUnix` rules mediate pathname connections; writable-tree grants, including `/tmp` and the project, also allow them. ABI v6 abstract-socket scoping does not close the ABI 4–8 pathname gap
 - If your threat model needs it closed, verify the masks in the actual run, or use a container or VM without the host bus exposed
 
+## Windows programs do not start from the sandbox (WSL2)
+
+WSL starts a Windows program by asking a server behind a socket in `/run/WSL`. That program runs as your Windows user, outside the sandbox, so cplt hides `/run/WSL` when bubblewrap is active ([#1349](https://github.com/navikt/cplt/issues/1349)). An `.exe` run by the agent then fails. That includes one in the project directory, which needs no grant, and one you granted with `allow.exec`; cplt warns at launch when a grant is on a Windows drive (`/mnt/c`) or is an `.exe` file. Run Windows programs from a terminal outside cplt.
+
+No key lifts only this. Below kernel 7.1, `sandbox.use_bubblewrap = false` does lift it, by turning off all of bubblewrap: the separate process, mount and IPC namespaces, the private `/tmp`, and every mount mask, including the ones that enforce `deny.paths` and hide the D-Bus, systemd and container sockets. The Windows programs an agent then starts run outside the sandbox with your Windows user's access. We do not recommend it.
+
+- **Without bubblewrap** the socket stays reachable below kernel 7.1, and an agent can start Windows programs. cplt warns at launch. Install bubblewrap and set `sandbox.use_bubblewrap = true`, or turn interop off with `[interop] enabled = false` in `/etc/wsl.conf`
+- See [SECURITY.md](../SECURITY.md), Linux limitation 5, for what the mask does not cover
+
 ## UDP is unrestricted outside proxy-forced (Linux)
 
 Landlock gates UDP only at ABI v10 and cplt handles TCP connect alone, so outbound UDP to any host and port — and inbound UDP bind — is unrestricted at the kernel in every Linux mode except `proxy.forced`. The CONNECT proxy carries TCP only, so UDP traffic never reaches it and never appears in the proxy log.
@@ -1223,6 +1327,10 @@ This lifts TCC restrictions for all child processes, while the cplt sandbox keep
    [allow]
    read = ["~/Screenshots"]
    ```
+
+## Post-session report and Git LFS
+
+cplt's own git commands run with every content filter from your git config turned off (global, XDG, included files), so the post-session report counts a changed Git LFS file as a pointer change, not by its real content. The same holds for the git fallback cplt uses to clone a proposed repository when `gh` is missing: LFS files arrive as pointers, so run `git lfs pull` in the clone. The filter's command is found through `PATH`, and `PATH` can hold directories the agent can write.
 
 ## Git workflow (commit & push)
 
@@ -1282,6 +1390,25 @@ Exporting a token in your own shell is not enough on its own: `GH_TOKEN`, `GITHU
 
 > **Tip:** the git guard already refuses default-branch and force pushes, but it is a command filter an agent can step around (see [SECURITY.md](../SECURITY.md)). Add [branch protection rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-a-branch-protection-rule/about-branch-protection-rules) so the server refuses them too. Good practice regardless of cplt.
 
+### Pushes refused when the remote's default branch is unknown (behaviour change)
+
+Under `git_guard.protect_default_branch_only` (the default), a push is refused when:
+
+- the push URL is a local path, `file://`, `git://` or a non-GitHub ssh URL, and
+- the repository has no recorded `refs/remotes/<remote>/HEAD`.
+
+The refusal says the default branch "could not be determined for the URL it pushes to". cplt asks the remote for its default branch only over `https://` and `http://`, and GitHub remotes through `gh`. Other URLs come from repository config the agent may write. A `<helper>::` URL would run a program of its choosing outside the sandbox, and a local repository could run one through a lazy fetch. ssh never answered here before either.
+
+Who is affected: only repositories whose push URL is one of the above and that have never recorded the remote's HEAD. A normal `git clone` records it. HTTPS remotes and GitHub remotes in any form are unchanged.
+
+Recovery, once, outside the sandbox. First check the remote, because an agent session may have written it: `git remote -v` and `git config --get-regexp '^remote\.'` should show only URLs you expect. Then:
+
+```bash
+git remote set-head <remote> --auto
+```
+
+cplt then reads the default branch locally at every launch. That holds only while every push URL of the remote is its fetch URL. A separate `pushurl` gets no answer this way, and pushes to it stay refused.
+
 ## Git restrictions
 
 Some git operations are blocked to prevent persistence attacks that would survive the sandbox session:
@@ -1297,7 +1424,7 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 | `git remote set-url`               | ❌ Blocked | Refused by the git guard under `protect_default_branch_only` (the default) on both platforms. `.git/config` is also write-protected on macOS, and on Linux with `sandbox.allow_git_config_write = false` |
 | `git submodule add`                | ❌ Blocked on macOS | `.gitmodules` is write-protected on macOS. Writable on Linux, same Landlock limit (supply chain vector) |
 | Creating git hooks                 | ❌ Blocked   | `.git/hooks/` is write-protected in the project, in every named repository (`--repo-dir`), in every `allow.write` grant, and in any repository nested under one, hooks run unsandboxed. On Linux this needs the Bubblewrap layer, and nested repositories are found by a bounded scan: three levels down, 20 000 directories in total, symlinks not followed. A repository deeper than that, past the cap, bare, or a nested worktree/submodule stays writable there. See [security.md](security.md) |
-| `git init` / `git clone`           | ❌ Blocked on macOS | Both write `.git/config` and `.git/hooks/`, which are protected anywhere under a writable root. Clone outside the sandbox, then point cplt at the result. They work on Linux, also with `sandbox.allow_git_config_write = false`: a bind covers only a `.git/config` that exists at launch, so a repository created in the session stays writable |
+| `git init` / `git clone`           | ❌ Blocked on macOS | Both write `.git/config` and `.git/hooks/`, which are protected anywhere under a writable root, so git fails with `Operation not permitted`. For a read-only reference copy, clone into the session scratch dir (`$TMPDIR`); it is deleted when the session ends. For a repository you will work in, clone it outside cplt and start a new session there. The agent brief says the same, so the agent does not retry. They work on Linux, also with `sandbox.allow_git_config_write = false`: a bind covers only a `.git/config` that exists at launch, so a repository created in the session stays writable |
 | `git submodule update --init`      | ❌ Blocked on macOS | Records each submodule's URL in `.git/config`. On Linux blocked with `sandbox.allow_git_config_write = false` |
 | `git sparse-checkout init/set`     | ❌ Blocked on macOS | Writes `core.sparseCheckout` (and `config.worktree`) into the git config. On Linux blocked with `sandbox.allow_git_config_write = false` |
 | `gh pr checkout` (fork PR)         | ❌ Blocked on macOS | Adds a remote and branch tracking for the fork to `.git/config`. A PR from the same repository works. On Linux blocked with `sandbox.allow_git_config_write = false`. Check out fork PRs outside the sandbox |
@@ -1467,7 +1594,7 @@ So the only rule that would match these workers is `*:*`, which allows every out
 
 The same gap applies to the **proxy** settings cplt injects. The init script forwards `http(s).proxyHost`/`proxyPort`/`nonProxyHosts` from the daemon into `Test` and `JavaExec` forks alongside `preferIPv4Stack`, but `WorkerExecutor` forks are out of reach for the same reason: a worker that fetches anything connects directly and does not appear in the proxy log.
 
-One more case worth knowing: a **Gradle daemon started outside cplt and then reused inside** is not proxied either. `JAVA_TOOL_OPTIONS` is not part of Gradle's daemon-compatibility check, so an existing daemon can be reused without ever having seen the proxy properties. Use `--no-daemon`, or let the first daemon start inside cplt.
+A Gradle daemon started outside cplt never saw the proxy properties. Gradle inside cplt does not look for one, because it [keeps its own daemon registry](#gradle-keeps-its-own-daemon-registry-inside-cplt-behaviour-change) and starts its first daemon inside.
 
 **Workaround until the plugin propagates the environment:** run the affected tasks outside cplt, and keep the rest of the build inside.
 
@@ -1493,6 +1620,48 @@ The provisioning failure surfaces as `foojay (Unable to download toolchain ..., 
 Two limits are worth knowing. Both rules match the *resolved* path, so if `~/.gradle/jdks` is a symlink to another volume they silently do not apply. The agent cannot create that symlink itself, since the same rules deny writing or `mkdir` at that path, so it takes a pre-existing relocation. A relocated `GRADLE_USER_HOME` misses the rules entirely, though that is pre-existing, because the whole `~/.gradle` grant is keyed to the default location.
 
 **Linux:** unaffected. Landlock has a single `EXECUTE` right covering both `execve` and executable mappings, so the map-exec grant on `~/.gradle` already implies exec there. The carve-out is macOS-only, and the read-only pairing cannot be expressed on Linux for the same reason [`DENIED_HOME_SUBPATHS`](#private-registries) cannot.
+
+## Debian's packaged JDK (Linux)
+
+Debian keeps the configuration of its JDK packages in `/etc/java-<version>-openjdk`, and the configuration files under `/usr/lib/jvm` are symlinks to it. cplt does not grant that directory, so `java` and `javac` fail:
+
+```
+java.lang.InternalError: Error loading java.security file
+```
+
+Grant read access to the directory for your version, for example JDK 17:
+
+```bash
+cplt config set allow.read /etc/java-17-openjdk
+```
+
+## Gradle 8.14.8 and 9.9.2: "Mount point not found" (Linux without bubblewrap)
+
+These two Gradle releases fail at startup inside cplt when bubblewrap is not
+active:
+
+```
+Could not create service of type DaemonDir using DaemonRegistryServices.createDaemonDir().
+Caused by: java.io.IOException: Mount point not found
+```
+
+They ask Java which file system a directory is on. On Linux, Java reads the
+mount list under `/proc/self` for that, and without bubblewrap only the agent's
+first process can read its own `/proc/self`
+([why](#docker-and-testcontainers)). The Gradle daemon is always a later
+process. The file system and the JDK version make no difference.
+
+Upgrade the project to Gradle 8.14.9 or 9.9.3, which carry on when the lookup
+fails ([gradle/gradle#39938](https://github.com/gradle/gradle/pull/39938)). Run
+this outside cplt:
+
+```bash
+./gradlew :wrapper --gradle-version=8.14.9 && ./gradlew :wrapper
+```
+
+If you cannot upgrade, install bubblewrap. `--allow-read /proc` also works, but
+lets the agent read the command line of every process on the host. Other Java
+programs that call `Files.getFileStore` fail the same way.
 
 ## Kotlin/Native toolchain
 
@@ -1676,7 +1845,7 @@ The audit reports `incomplete` instead of listing changes, and the one-time `cpl
 
 One consequence is worth knowing: on Linux without that setting (or without Bubblewrap), where `.git/config` is writable, an agent can deliberately force the audit to `incomplete` by writing a filter into it. That is inherent to failing closed.
 
-**Fix:** move the filter to your global config if it belongs there (`git config --global filter.lfs.clean …`), or accept the `incomplete` audit for that repository. If you need `cplt trust accept` to work, remove the repo-local filter for the one invocation.
+**Fix:** move the filter to your global config if it belongs there (`git config --global filter.lfs.clean …`), or accept the `incomplete` audit for that repository. A global filter does not run in cplt's own git commands either, so the report then compares the stored content without it: a Git LFS file shows as a pointer change, a git-crypt file as ciphertext. If you need `cplt trust accept` to work, remove the repo-local filter for the one invocation.
 
 ## yarn 1 and unreadable home rc files
 
@@ -1904,6 +2073,14 @@ cplt
 
 **pnpm 11 runs a pinned version from the store.** When a project's `packageManager` names another exact pnpm version, pnpm 11 installs it under `store/v*/links/@pnpm/exe/<version>/` and spawns it from there, not from `package-manager-store/`. The store is not executable, so the switch fails with `EPERM` ([#890](https://github.com/navikt/cplt/issues/890)). If that version is already in the store, cplt shadows it instead of the PATH pnpm, and pnpm sees no version to switch to. This applies even when the PATH pnpm comes from Homebrew or npm rather than the store: it is replaced by the pinned store binary. If it is not, the first run downloads it and fails; the next cplt launch picks it up. Until then, `pnpm --pm-on-fail=warn` or `pmOnFail: warn` in `pnpm-workspace.yaml` skips the switch and runs the PATH pnpm. Once the pinned version is in the store, cplt always runs it and that setting has no effect.
 
+**pnpm 12 takes its store lock in the runtime dir (Linux).** pnpm 12 keeps the lock files for its store in `$XDG_RUNTIME_DIR/pnpm-store-operation-locks-<uid>` ([#1347](https://github.com/navikt/cplt/issues/1347)). cplt creates this directory at launch and grants it read+write, also when the MCP broker hides the rest of the runtime dir. The sandboxed pnpm and the one on the host then wait for each other on the shared store. No setting is needed. If the path is a symlink or a file, or you have a `deny.paths` entry over it, cplt does not grant it and pnpm reports the error; remove the entry and relaunch. If `$XDG_RUNTIME_DIR` is unset, not owned by you, or writable by others, pnpm uses `/tmp` instead. Under bubblewrap `/tmp` is private, so there pnpm in the sandbox and pnpm on the host do not wait for each other: do not run `pnpm store prune` on the host at the same time as an install in the sandbox.
+
+cplt does not grant pnpm's other lock directories in the runtime dir. pnpm works without them, but these locks are then not shared with the host:
+
+- `pnpm-verify-deps-install-locks-<uid>`: when `pnpm run` first has to install missing or outdated dependencies, it prints `Could not lock the dependency install at <project>: Read-only file system (os error 30). Installing without it, which is unsafe if another pnpm is installing there concurrently.` (or `Permission denied (os error 13)`), installs, and runs the script. To avoid the warning, run `pnpm install` first. Do not install in the same project from the host at the same time.
+- `pnpm-modules-swaps-<uid>`: `pnpm install` replaces packages in `node_modules` without this lock. pnpm mentions it only in its debug log.
+- `pnpm-dir-locks-<uid>`: pnpm cannot tell whether the holder of a directory lock is still running, and goes by the age of the lock instead. It prints nothing.
+
 **Linux is weaker than macOS here.** For `~/.bun` and `~/.deno` it is not: those are enforced by *not granting* write to the parent, which Landlock expresses natively. mise is the other exception — its `shims/` and `installs/` sit inside a data dir that has to stay writable, and Landlock cannot deny a subpath inside an allowed tree. They are carried by the bubblewrap read-only overlay instead, so they hold only when `bwrap` is installed and only for directories that already exist. Without bubblewrap, the mise pair is unenforced on Linux. The two platforms deny the same tree: bwrap binds paths and takes no globs, which is where the whole-tree shape came from, and macOS now matches it.
 
 **There is no flag that reopens these.** The denies are emitted after every user `allow.write`, so `--allow-write ~/.bun` does not override them, the same way it does not override the agent config-dir denies below.
@@ -2034,7 +2211,7 @@ Be clear about what that flag buys: it restores read and write on every device n
 
 ## Stopping cplt from a script
 
-cplt ignores SIGINT while the agent runs, because Ctrl-C already reaches the agent through the terminal. To stop cplt from a script, send SIGTERM, which cplt passes on to the agent.
+cplt ignores SIGINT while the agent runs, because Ctrl-C already reaches the agent through the terminal. To stop cplt from a script, send SIGTERM. cplt forwards the first SIGTERM or SIGHUP it handles unchanged to its direct child, even if the signal arrives during spawn before cplt knows the PID. If cplt inherits SIGTERM or SIGHUP as ignored, it leaves that signal ignored and the child inherits the same disposition. This preserves `nohup` behavior. A stop cancels bubblewrap fallback and any remaining sandbox probes in `cplt check`. cplt ignores further TERM and HUP signals while waiting and cleaning up. SIGKILL still stops cplt immediately and skips cleanup.
 
 ## macOS: directory clones only from package-manager caches
 
@@ -2069,13 +2246,67 @@ Not granting the git directory <gitdir> named by this project's .git file: ...
 | A project inside a repository (no `.git` of its own) | Unaffected |
 | A separate git directory outside the project | git fails inside the sandbox until you grant it once: `cplt --allow-write <gitdir>`, or keep it with `cplt config set --local allow.write <gitdir>` |
 
+## A `.git` file that leads nowhere
+
+cplt write-protects the hooks and config of the git directory a `.git` file or
+link names. If the file is empty or unreadable, or names a missing directory
+inside the project, there is nothing to protect yet, and the launch is refused:
+
+```text
+<project>/.git does not lead to a git directory, so cplt cannot write-protect the hooks and config of that repository. ...
+```
+
+Run `git status` in the project outside the sandbox to see what is wrong and
+restore the git directory. If the directory is not a repository, remove the
+`.git` entry. The same applies to a repository named with `--repo-dir` and to an
+`allow.write` directory.
+
+| Setup | Impact |
+| --- | --- |
+| A damaged repository with an ordinary `.git` directory | Launches, so the agent can help repair it |
+| A stale worktree, or a copied submodule, whose git directory outside the project is gone | Launches |
+| A folder below a parent with an empty or broken `.git` | Launches |
+
+## Scratch directories live in `~/.cplt-scratch`
+
+Session scratch directories are created in `~/.cplt-scratch` on macOS and
+Linux. Earlier versions used `~/Library/Caches/cplt/tmp` (macOS) and
+`~/.cache/cplt/tmp` (Linux). Nothing needs to be moved, and an older cplt can
+run at the same time. These setups may notice the change:
+
+- A script or ignore rule that names the old path needs the new one. Inside a
+  session, use `$TMPDIR`.
+- If `~/.cache` is on its own filesystem, scratch files now use space on the
+  filesystem that holds your home directory.
+- That filesystem must allow execution. If it is mounted `noexec`, the gh and
+  git guards **do not work**: cplt puts their wrappers in the scratch directory,
+  the shell skips a file it cannot execute, and `gh` and `git` run unguarded.
+  Build tools that run binaries from `$TMPDIR` fail too. cplt warns at launch
+  and starts anyway. To get the guards back, remove `noexec`, or mount a
+  filesystem that allows execution at `~/.cplt-scratch`, owned by you with mode
+  `0700`. `--no-scratch-dir` is not a workaround for this, since it turns the
+  guards off as well.
+- Read, write, exec and socket grants (such as `--allow-read` or `allow.write`)
+  and `--project-dir` are refused when they name `~/.cplt-scratch` or something
+  in it, because it holds the files of every session. A session can already
+  read, write and run files in its own `$TMPDIR`; to
+  share files between sessions, grant a directory elsewhere. A write grant that
+  covers the whole home directory still works, with a warning that it includes
+  `~/.cplt-scratch`. A read grant does too, without the warning.
+- If a gh or git guard is on and its wrapper cannot be written, for example
+  because the disk is full, cplt does not start.
+- cplt must be able to create `~/.cplt-scratch`. Where the top level of the home
+  directory is read-only, create it once with mode `0700`, or use
+  `--no-scratch-dir`.
+
 ## Scratch cleanup skipped when the cache path is a link
 
 At launch cplt deletes scratch directories older than 24 hours from
-`~/Library/Caches/cplt/tmp` (macOS) or `~/.cache/cplt/tmp` (Linux). If any
-part of that path below your home resolves somewhere else, for example a
-symlinked `~/Library/Caches`, cplt skips the cleanup and says so, rather than
-delete anything in the link's target. No action is needed; remove old
+`~/.cplt-scratch` and from the location earlier versions used
+(`~/Library/Caches/cplt/tmp` on macOS, `~/.cache/cplt/tmp` on Linux). If any
+part of such a path below your home resolves somewhere else, for example a
+symlinked `~/Library/Caches`, cplt skips the cleanup there and says so, rather
+than delete anything in the link's target. No action is needed; remove old
 directories there by hand if they take up space.
 
 ## Linux: symlinks at protected paths (behaviour change)

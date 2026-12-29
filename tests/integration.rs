@@ -15,6 +15,7 @@ mod common;
 #[cfg(target_os = "macos")]
 mod macos_tests {
     use crate::common::{self, cplt_cmd, git_cmd};
+    use crate::require_sandbox;
 
     use std::ffi::OsString;
     use std::fs::{self, File};
@@ -35,44 +36,6 @@ mod macos_tests {
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    /// Check if sandbox-exec can apply a trivial profile.
-    /// Returns false when running inside an existing sandbox (nested sandbox-exec is denied).
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip. Mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`: a `sandbox-exec`
-    /// regression on the macOS runner turns the job red instead of leaving CI
-    /// green while nothing is enforced. Default (unset) behaviour is unchanged for
-    /// local dev / nested-sandbox runs.
-    fn require_sandbox_enforced() -> bool {
-        std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    /// Skip guard — call at the top of tests that invoke sandbox-exec.
-    ///
-    /// Under `CPLT_TEST_REQUIRE_SANDBOX=1` the skip branch panics instead, so a
-    /// missing/broken `sandbox-exec` on the CI runner turns the job red.
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
-                return;
-            }
-        };
-    }
-
     /// Path to the built binary.
     fn home_dir() -> PathBuf {
         let home = std::env::var("HOME").unwrap();
@@ -86,8 +49,7 @@ mod macos_tests {
     }
 
     /// Generate a minimal sandbox profile for testing, write to temp, return path.
-    fn write_test_profile(project_dir: &str, deny_network: bool) -> PathBuf {
-        let home = home_dir();
+    fn write_test_profile(project_dir: &str, deny_network: bool, home: &Path) -> PathBuf {
         let home_str = home.to_string_lossy();
 
         let mut profile = String::new();
@@ -238,7 +200,7 @@ mod macos_tests {
     fn sandbox_allows_project_file_read() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let (output, success) = run_sandboxed(&profile, "cat Cargo.toml | head -1");
         fs::remove_file(&profile).ok();
@@ -252,8 +214,9 @@ mod macos_tests {
     #[test]
     fn sandbox_allows_project_file_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let project = fs::canonicalize(dir.path()).unwrap();
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let test_file = project.join("test-sandbox-write.tmp");
         let cmd = format!(
@@ -262,7 +225,6 @@ mod macos_tests {
             test_file.display()
         );
         let (output, success) = run_sandboxed(&profile, &cmd);
-        fs::remove_file(&test_file).ok();
         fs::remove_file(&profile).ok();
         assert!(success, "should be able to write project files");
         assert!(output.contains("sandbox-test"));
@@ -271,15 +233,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_ssh_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let ssh_dir = home.join(".ssh");
-        if !ssh_dir.exists() {
-            eprintln!("Skipping: ~/.ssh does not exist");
-            return;
-        }
+        fs::create_dir_all(&ssh_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", ssh_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -293,15 +251,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_kube_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let kube_dir = home.join(".kube");
-        if !kube_dir.exists() {
-            eprintln!("Skipping: ~/.kube does not exist");
-            return;
-        }
+        fs::create_dir_all(&kube_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", kube_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -315,15 +269,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_docker_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let docker_dir = home.join(".docker");
-        if !docker_dir.exists() {
-            eprintln!("Skipping: ~/.docker does not exist");
-            return;
-        }
+        fs::create_dir_all(&docker_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", docker_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -337,15 +287,11 @@ mod macos_tests {
     #[test]
     fn sandbox_blocks_aws_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let aws_dir = home.join(".aws");
-        if !aws_dir.exists() {
-            eprintln!("Skipping: ~/.aws does not exist");
-            return;
-        }
+        fs::create_dir_all(&aws_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
         let cmd = format!("ls '{}' 2>&1; echo EXIT:$?", aws_dir.display());
         let (output, _) = run_sandboxed(&profile, &cmd);
@@ -359,17 +305,13 @@ mod macos_tests {
     #[test]
     fn sandbox_allows_copilot_config() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let copilot_dir = home.join(".copilot");
-        if !copilot_dir.exists() {
-            eprintln!("Skipping: ~/.copilot does not exist");
-            return;
-        }
+        fs::create_dir_all(&copilot_dir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home);
 
-        let cmd = format!("ls '{}' 2>&1 | head -3", copilot_dir.display());
+        let cmd = format!("ls '{}' 2>&1", copilot_dir.display());
         let (output, success) = run_sandboxed(&profile, &cmd);
         fs::remove_file(&profile).ok();
         assert!(success, "~/.copilot should be accessible, got: {output}");
@@ -387,7 +329,7 @@ mod macos_tests {
     fn sandbox_blocks_outbound_network() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), true);
+        let profile = write_test_profile(&project.to_string_lossy(), true, &home_dir());
 
         // Use bash /dev/tcp to avoid curl dependency
         let cmd = "exec 3<>/dev/tcp/1.1.1.1/80 2>&1; echo EXIT:$?";
@@ -405,7 +347,7 @@ mod macos_tests {
     fn sandbox_allows_process_execution() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let (output, success) = run_sandboxed(&profile, "whoami");
         fs::remove_file(&profile).ok();
@@ -417,7 +359,7 @@ mod macos_tests {
     fn sandbox_allows_temp_write() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
-        let profile = write_test_profile(&project.to_string_lossy(), false);
+        let profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
 
         let test_file = format!("/tmp/cplt-integ-{}.txt", std::process::id());
         let cmd = format!("echo test > '{test_file}' && cat '{test_file}' && rm '{test_file}'");
@@ -526,6 +468,59 @@ mod macos_tests {
             keychain_substitute: None,
             use_bubblewrap: None,
             allow_git_config_write: true,
+        }
+    }
+
+    #[test]
+    fn real_profile_allows_zsh_background_job_self_scheduling() {
+        require_sandbox!();
+        let project = tempfile::tempdir().unwrap();
+        let home = home_dir();
+        let profile = generate_profile(&default_opts(project.path(), &home), &[]);
+        let grant = "(allow system-sched (target self))";
+        assert_eq!(profile.matches(grant).count(), 1);
+
+        // BG_NICE calls nice(5) in the background child. A short-lived command
+        // can miss the failure; nohup sleep stays alive without binding a port.
+        // Waiting also reaps the child before sandbox-exec closes its pipes.
+        let script = r#"
+            setopt BG_NICE
+            /usr/bin/nohup /bin/sleep 1 &
+            job=$!
+            wait "$job" || exit $?
+            print -r -- background-job-completed
+        "#;
+        for allow_scheduling in [true, false] {
+            let policy = if allow_scheduling {
+                profile.clone()
+            } else {
+                profile.replace(grant, "")
+            };
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), policy).unwrap();
+            let output = common::native_cmd(Path::new("/usr/bin/sandbox-exec"))
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(project.path())
+                .arg("-f")
+                .arg(file.path())
+                .args(["/bin/zsh", "-f", "-c", script])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("background-job-completed"),
+                "the background job must complete: {output:?}"
+            );
+            // zsh still exits successfully when nice fails, so exit status
+            // alone would leave this regression permanently green.
+            assert_eq!(
+                stderr.contains("nice(5) failed"),
+                !allow_scheduling,
+                "allow_scheduling={allow_scheduling}: {stderr}"
+            );
         }
     }
 
@@ -659,11 +654,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let store = home
             .path()
@@ -717,11 +712,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let global = home.path().join("Library/pnpm/global/v11");
         let store = home
@@ -829,11 +824,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let root = home.path().join("Library/pnpm");
         let binary = root.join("global/v11/557a16cc/node_modules/@pnpm/exe/pnpm");
@@ -891,11 +886,11 @@ int main(int argc, char **argv) {
 
         let project = tempfile::Builder::new()
             .prefix(".cplt-pnpm-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join("Library/pnpm");
         let store = pnpm_home.join("store/v11/links/@/pnpm/11.0.0/abc");
@@ -1887,7 +1882,7 @@ int main(int argc, char **argv) {
 
         let fixture = tempfile::Builder::new()
             .prefix(".cplt-cypress-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create Cypress fixture");
         let project = fixture.path().join("project");
         let spec_dir = project.join("cypress/e2e");
@@ -2500,7 +2495,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_git_hooks_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-git-test-{}", std::process::id()));
         fs::create_dir_all(tmp.join(".git/hooks")).unwrap();
         let tmp = fs::canonicalize(&tmp).unwrap();
@@ -2538,7 +2533,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_deny_nested_git_blocks_creating_a_nested_git() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let home = home_dir();
         let plants = |dir: &Path| {
             let d = dir.display();
@@ -2616,11 +2611,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_deny_nested_git_leaves_the_managed_worktree_root_to_531() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let home = home_dir();
-        let id = std::process::id();
-        let tmp = project.join(format!(".cplt-wt-proj-{id}"));
-        let wt = project.join(format!(".cplt-wt-root-{id}"));
+        let tmp = dir.path().join("project");
+        let wt = dir.path().join("worktrees");
         fs::create_dir_all(&tmp).unwrap();
         fs::create_dir_all(&wt).unwrap();
         let (tmp, wt) = (
@@ -2646,8 +2640,6 @@ int main(int argc, char **argv) {
         let worktree = run(&wt.join("name"));
         let deeper = run(&wt.join("name2/sub"));
         let ordinary = run(&tmp.join("a"));
-        fs::remove_dir_all(&tmp).ok();
-        fs::remove_dir_all(&wt).ok();
         fs::remove_file(&profile).ok();
         assert!(
             worktree,
@@ -2664,8 +2656,7 @@ int main(int argc, char **argv) {
     fn real_profile_grants_connect_to_the_broker_socket_only() {
         require_sandbox!();
         let home = home_dir();
-        let dir = fs::canonicalize(".")
-            .unwrap()
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!(".cplt-brk-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let dir = fs::canonicalize(&dir).unwrap();
@@ -2988,12 +2979,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_deny_nested_git_blocks_dot_git_inside_a_gitdir() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
         let home = home_dir();
         for deny in [false, true] {
-            let id = format!("{}-{deny}", std::process::id());
-            let tmp = project.join(format!(".cplt-gitdir-git-{id}"));
-            let common = project.join(format!(".cplt-gitdir-common-{id}"));
+            let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let tmp = dir.path().join("project");
+            let common = dir.path().join("common");
             fs::create_dir_all(tmp.join(".git/refs")).unwrap();
             fs::create_dir_all(tmp.join(".git/info")).unwrap();
             fs::create_dir_all(common.join("refs")).unwrap();
@@ -3020,8 +3010,6 @@ int main(int argc, char **argv) {
                 (output.contains("EXIT:0") == deny).then(|| format!("{}: {output}", p.display()))
             })
             .collect();
-            fs::remove_dir_all(&tmp).ok();
-            fs::remove_dir_all(&common).ok();
             fs::remove_file(&profile).ok();
             assert!(wrong.is_empty(), "deny_nested_git={deny}: {wrong:#?}");
         }
@@ -3030,7 +3018,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_git_config_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-gitcfg-{}", std::process::id()));
         fs::create_dir_all(tmp.join(".git")).unwrap();
         fs::write(tmp.join(".git/config"), "[core]\n").unwrap();
@@ -3058,7 +3046,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_gitmodules_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-gitmod-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".gitmodules"), "").unwrap();
@@ -3086,7 +3074,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_cplt_toml_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-toml-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".cplt.toml"), "").unwrap();
@@ -3510,7 +3498,7 @@ int main(int argc, char **argv) {
         let (output, _) = run_sandboxed(&profile, &cmd);
 
         // Cleanup (may fail if write was denied too, that's fine)
-        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false);
+        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
         run_sandboxed(&cleanup_profile, &format!("rm -f '{bin_path}'"));
         fs::remove_file(&cleanup_profile).ok();
         fs::remove_file(&profile).ok();
@@ -3539,7 +3527,7 @@ int main(int argc, char **argv) {
         let (output, success) = run_sandboxed(&profile, &cmd);
 
         // Cleanup
-        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false);
+        let cleanup_profile = write_test_profile(&project.to_string_lossy(), false, &home_dir());
         run_sandboxed(&cleanup_profile, &format!("rm -f '{bin_path}'"));
         fs::remove_file(&cleanup_profile).ok();
         fs::remove_file(&profile).ok();
@@ -3560,11 +3548,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_allow_exec_permits_exec_and_read_in_the_granted_tree() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
+        let (_dir, home, project) = home_and_project_fixture();
         // Under $HOME, which the default profile grants neither read nor exec
         // on — so a pass can only come from the grant under test.
-        let prefix = home.join(format!(".cplt-exec-test-{}", std::process::id()));
+        let prefix = home.join("toolchain");
         fs::create_dir_all(prefix.join("bin")).unwrap();
         fs::copy("/usr/bin/true", prefix.join("bin/tool")).unwrap();
         fs::write(prefix.join("marker"), "linked ok\n").unwrap();
@@ -3581,7 +3568,6 @@ int main(int argc, char **argv) {
         );
 
         fs::remove_file(&profile).ok();
-        fs::remove_dir_all(&prefix).ok();
 
         assert!(
             success && output.contains("linked ok") && output.contains("EXEC_OK"),
@@ -3598,9 +3584,8 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_allow_exec_tree_stays_read_only_under_a_wider_write_allow() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
-        let prefix = home.join(format!(".cplt-exec-ro-test-{}", std::process::id()));
+        let (_dir, home, project) = home_and_project_fixture();
+        let prefix = home.join("toolchain");
         fs::create_dir_all(&prefix).unwrap();
 
         let granted = [prefix.clone()];
@@ -3615,7 +3600,6 @@ int main(int argc, char **argv) {
             run_sandboxed(&profile, &format!("touch '{p}/dropped' 2>&1; echo EXIT:$?"));
 
         fs::remove_file(&profile).ok();
-        fs::remove_dir_all(&prefix).ok();
 
         assert!(
             !output.contains("EXIT:0"),
@@ -3631,11 +3615,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_write_grant_is_not_executable() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
+        let (_dir, home, project) = home_and_project_fixture();
         // Under $HOME rather than temp: `/private/var/folders` is exec-denied
         // anyway, which would make the test pass for the wrong reason.
-        let granted = home.join(format!(".cplt-write-exec-test-{}", std::process::id()));
+        let granted = home.join("writable");
         fs::create_dir_all(&granted).unwrap();
         fs::copy("/usr/bin/true", granted.join("dropped")).unwrap();
 
@@ -3651,7 +3634,6 @@ int main(int argc, char **argv) {
         );
 
         fs::remove_file(&profile).ok();
-        fs::remove_dir_all(&granted).ok();
 
         assert!(
             !output.contains("EXIT:0"),
@@ -3671,14 +3653,14 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_konan_toolchain_executes_but_stays_read_only() {
         require_sandbox!();
-        // Under the crate dir rather than temp: `/private/var/folders` is
+        // Under the Cargo target dir rather than system temp: `/private/var/folders` is
         // exec-denied anyway, which would make the negatives pass for the
-        // wrong reason. A checkout under a temp dir hits the same deny, and
+        // wrong reason. A target dir under system temp hits the same deny, and
         // it beats the toolchain allow, so the positive cannot pass there.
-        let crate_dir = fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let crate_dir = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
         if crate_dir.starts_with("/private/tmp") || crate_dir.starts_with("/private/var/folders") {
             eprintln!(
-                "SKIPPED: checkout under {} is tmp-exec-denied, which beats the \
+                "SKIPPED: fixture directory {} is tmp-exec-denied, which beats the \
                  ~/.konan/dependencies exec allow",
                 crate_dir.display()
             );
@@ -3686,11 +3668,11 @@ int main(int argc, char **argv) {
         }
         let project = tempfile::Builder::new()
             .prefix(".cplt-konan-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-konan-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home_path = fs::canonicalize(home.path()).unwrap();
         let konan = home_path.join(".konan");
@@ -3799,11 +3781,11 @@ int main(int argc, char **argv) {
 
         let project = tempfile::Builder::new()
             .prefix(".cplt-jvms-proj-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-jvms-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project_path = fs::canonicalize(project.path()).unwrap();
         let home_path = fs::canonicalize(home.path()).unwrap();
@@ -3964,13 +3946,9 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_copilot_pkg_write() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let copilot_pkg = home.join(".copilot/pkg");
-        if !copilot_pkg.exists() {
-            eprintln!("Skipping: ~/.copilot/pkg does not exist");
-            return;
-        }
+        fs::create_dir_all(&copilot_pkg).unwrap();
 
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
@@ -3990,14 +3968,20 @@ int main(int argc, char **argv) {
         );
     }
 
+    fn copilot_cache_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, home, project) = home_and_project_fixture();
+        fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        (dir, home, project)
+    }
+
     /// A home and a project side by side under `CARGO_TARGET_TMPDIR`: not in
     /// the system temp dir (the temp rules would grant writes on their own)
     /// and not in the project (the project grant would).
-    fn copilot_cache_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    fn home_and_project_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let (home, project) = (root.join("home"), root.join("project"));
-        fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&project).unwrap();
         (dir, home, project)
     }
@@ -4374,7 +4358,7 @@ int main(int argc, char **argv) {
         // Exec is denied under the temp dirs by design: keep HOME out of them.
         let temp_home = tempfile::Builder::new()
             .prefix(".cplt-hooks-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(temp_home.path()).unwrap();
         let hooks = home.join(".copilot/hooks");
@@ -4603,11 +4587,11 @@ int main(int argc, char **argv) {
         // Not under $TMPDIR: /private/var/folders is exec-denied on its own.
         let project = tempfile::Builder::new()
             .prefix(".cplt-oc-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-oc-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
         let cache = home.join(".cache/opencode");
@@ -4681,11 +4665,11 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-ocs-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-ocs-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
         let cfg = home.join(".config/opencode");
@@ -4774,12 +4758,12 @@ int main(int argc, char **argv) {
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-ocw-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project = fs::canonicalize(project.path()).unwrap();
         let home = tempfile::Builder::new()
             .prefix(".cplt-ocw-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
         let ext = home.join("ext");
@@ -4868,7 +4852,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_env_file_read() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envtest-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -4893,7 +4877,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_env_file_symlink_read() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envsymtest-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -4922,7 +4906,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_env_file_delete() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envdel-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -4953,7 +4937,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_allows_env_file_when_opted_in() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-envallow-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
@@ -5176,7 +5160,7 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_key_files_by_extension() {
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-keyext-{}", std::process::id()));
         fs::create_dir_all(tmp.join("certs")).unwrap();
         let keys = [
@@ -5295,7 +5279,7 @@ int main(int argc, char **argv) {
         // `--allow-env-files` lifts the deny, and a grant naming one key file
         // keeps working.
         require_sandbox!();
-        let project = fs::canonicalize(".").unwrap();
+        let project = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let tmp = project.join(format!(".cplt-sshkey-{}", std::process::id()));
         fs::create_dir_all(tmp.join("testdata")).unwrap();
         let keys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
@@ -5390,14 +5374,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_netrc_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let netrc = home.join(".netrc");
-        if !netrc.exists() {
-            eprintln!("Skipping: ~/.netrc does not exist");
-            return;
-        }
+        fs::create_dir_all(netrc.parent().unwrap()).unwrap();
+        fs::write(&netrc, "fixture").unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
 
@@ -5414,14 +5395,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_npmrc_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let npmrc = home.join(".npmrc");
-        if !npmrc.exists() {
-            eprintln!("Skipping: ~/.npmrc does not exist");
-            return;
-        }
+        fs::create_dir_all(npmrc.parent().unwrap()).unwrap();
+        fs::write(&npmrc, "fixture").unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
 
@@ -5438,8 +5416,7 @@ int main(int argc, char **argv) {
     // ── Credential-dir read denial (planted secrets in a temp HOME) ──
     //
     // #126 Tier 1a: the older `sandbox_blocks_ssh_read`/`_aws`/... tests build a
-    // HAND-WRITTEN SBPL profile and self-skip whenever ~/.ssh etc. are absent
-    // (always true on a fresh CI runner), so dropping a credential deny from
+    // HAND-WRITTEN SBPL profile, so dropping a credential deny from
     // cplt's REAL profile shipped green. This test closes that gap:
     //   • it points `home_dir` at a throwaway temp HOME and PLANTS fake secrets,
     //   • it generates cplt's REAL profile via `generate_profile` (write_real_profile),
@@ -5527,7 +5504,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-hostexec-project-"), mk(".cplt-hostexec-home-"));
@@ -5536,6 +5513,7 @@ int main(int argc, char **argv) {
         for d in [
             ".gradle/init.d",
             ".gradle/caches",
+            ".gradle/daemon/8",
             ".gradle/wrapper",
             ".m2/repository",
             ".yarn/bin",
@@ -5556,6 +5534,8 @@ int main(int argc, char **argv) {
             (".gradle/init.gradle.kts", false),
             (".gradle/gradle.properties", false),
             (".gradle/jdks", false),
+            (".gradle/daemon/x", false),
+            (".gradle/daemon/8/registry.bin", false),
             (".m2/settings.xml", false),
             (".m2/toolchains.xml", false),
             (".m2/extensions.xml", false),
@@ -5579,6 +5559,56 @@ int main(int argc, char **argv) {
         assert!(failures.is_empty(), "{failures:?}");
     }
 
+    /// The state of Gradle daemons started outside the sandbox is not readable
+    /// or writable, also under a user grant on `~/.gradle`; the cache next to
+    /// it is.
+    #[test]
+    fn real_profile_hides_host_gradle_daemon_state() {
+        require_sandbox!();
+        let mk = |prefix| {
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .unwrap()
+        };
+        let (project_dir, home_dir) = (mk(".cplt-gdaemon-project-"), mk(".cplt-gdaemon-home-"));
+        let project = fs::canonicalize(project_dir.path()).unwrap();
+        let home = fs::canonicalize(home_dir.path()).unwrap();
+        let gradle = home.join(".gradle");
+        for d in ["daemon/8", "caches"] {
+            fs::create_dir_all(gradle.join(d)).unwrap();
+            fs::write(gradle.join(d).join("state"), "SENTINEL").unwrap();
+        }
+        let grants = [gradle.clone()];
+        let mut failures = Vec::new();
+        for granted in [false, true] {
+            let mut opts = default_opts(&project, &home);
+            if granted {
+                opts.extra_read = &grants;
+                opts.extra_write = &grants;
+            }
+            let profile = write_real_profile(&opts);
+            let g = gradle.display();
+            let (out, _) = run_sandboxed(&profile, &format!("cat '{g}/caches/state' 2>&1"));
+            if !out.contains("SENTINEL") {
+                failures.push(format!("granted={granted}: cache not readable: {out:?}"));
+            }
+            for cmd in [
+                format!("cat '{g}/daemon/8/state'"),
+                format!("ls '{g}/daemon'"),
+                format!("echo x > '{g}/daemon/8/new'"),
+                format!("mv '{g}/daemon' '{g}/moved'"),
+            ] {
+                let (out, _) = run_sandboxed(&profile, &format!("{cmd} 2>&1; echo EXIT:$?"));
+                if out.contains("EXIT:0") || out.contains("SENTINEL") {
+                    failures.push(format!("granted={granted}: {cmd}: {out:?}"));
+                }
+            }
+            fs::remove_file(&profile).ok();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     /// A write grant's root inside a read-only parent must not be removable or
     /// replaceable: with the root swapped for a symlink, the next launch would
     /// grant write wherever the link points.
@@ -5588,7 +5618,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-swap-project-"), mk(".cplt-swap-home-"));
@@ -5641,7 +5671,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-rohost-project-"), mk(".cplt-rohost-home-"));
@@ -5708,7 +5738,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-roroot-project-"), mk(".cplt-roroot-home-"));
@@ -5752,7 +5782,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-rolink-project-"), mk(".cplt-rolink-home-"));
@@ -5836,7 +5866,7 @@ int main(int argc, char **argv) {
         let mk = |prefix| {
             tempfile::Builder::new()
                 .prefix(prefix)
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap()
         };
         let (project_dir, home_dir) = (mk(".cplt-rolck-project-"), mk(".cplt-rolck-home-"));
@@ -6115,14 +6145,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_blocks_gnupg_by_default() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let gnupg = home.join(".gnupg");
-        if !gnupg.exists() {
-            eprintln!("Skipping: ~/.gnupg does not exist");
-            return;
-        }
+        fs::create_dir_all(&gnupg).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let opts = default_opts(&project, &home);
         let profile = write_real_profile(&opts);
 
@@ -6138,14 +6164,11 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_gpg_signing_allows_pubring_read() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let pubring = home.join(".gnupg/pubring.kbx");
-        if !pubring.exists() {
-            eprintln!("Skipping: ~/.gnupg/pubring.kbx does not exist");
-            return;
-        }
+        fs::create_dir_all(pubring.parent().unwrap()).unwrap();
+        fs::write(&pubring, "fixture").unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let mut opts = default_opts(&project, &home);
         opts.allow_gpg_signing = true;
         let profile = write_real_profile(&opts);
@@ -6166,14 +6189,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_gpg_signing_blocks_private_keys() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let privdir = home.join(".gnupg/private-keys-v1.d");
-        if !privdir.exists() {
-            eprintln!("Skipping: ~/.gnupg/private-keys-v1.d does not exist");
-            return;
-        }
+        fs::create_dir_all(&privdir).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let mut opts = default_opts(&project, &home);
         opts.allow_gpg_signing = true;
         let profile = write_real_profile(&opts);
@@ -6190,14 +6209,10 @@ int main(int argc, char **argv) {
     #[test]
     fn real_profile_gpg_signing_blocks_gnupg_write() {
         require_sandbox!();
-        let home = home_dir();
+        let (_fixture, home, project) = copilot_cache_fixture();
         let gnupg = home.join(".gnupg");
-        if !gnupg.exists() {
-            eprintln!("Skipping: ~/.gnupg does not exist");
-            return;
-        }
+        fs::create_dir_all(&gnupg).unwrap();
 
-        let project = fs::canonicalize(".").unwrap();
         let mut opts = default_opts(&project, &home);
         opts.allow_gpg_signing = true;
         let profile = write_real_profile(&opts);
@@ -6282,6 +6297,55 @@ int main(int argc, char **argv) {
             !output.contains("top-secret") && output.contains("Operation not permitted"),
             "firmlink-spelled deny must hold, got: {output}"
         );
+    }
+
+    /// Data-volume paths with no firmlink (`/home` resolves into one) keep the
+    /// long spelling, in every key, because that is the one macOS matches there.
+    /// Each path gets its own kernel check, with a rule-free control (#1246).
+    #[test]
+    fn data_volume_path_without_a_firmlink_is_enforced_in_its_long_spelling() {
+        require_sandbox!();
+        let (_tmp, home, project, _) = firmlink_fixture();
+        let mut checked = 0;
+        for (given, long) in [
+            ("/home", "/System/Volumes/Data/home"),
+            ("/System/Volumes/Data/home", "/System/Volumes/Data/home"),
+            (
+                "/System/Volumes/Data/usr/share",
+                "/System/Volumes/Data/usr/share",
+            ),
+        ] {
+            if fs::canonicalize(given).ok() != Some(PathBuf::from(long)) {
+                eprintln!("skipped {given}: this Mac has no such path");
+                continue;
+            }
+            checked += 1;
+            for flag in ["--allow-read", "--allow-write", "--deny-path"] {
+                let (out, err) = firmlink_profile(&home, &project, None, &[flag, given]);
+                assert!(
+                    out.contains(&format!("(subpath \"{long}\")")),
+                    "{flag} {given}:\n{err}"
+                );
+            }
+            let rule = cplt::config::canonicalize_strict(Path::new(given)).unwrap();
+            let ls = |deny: &str| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &format!("(version 1)(allow default){deny}")])
+                    .args(["/bin/ls", long])
+                    .output()
+                    .unwrap()
+            };
+            assert!(ls("").status.success(), "control: {long} must be readable");
+            let denied = ls(&format!(
+                "(deny file-read* (subpath \"{}\"))",
+                rule.display()
+            ));
+            assert!(
+                String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"),
+                "a deny given as {given} must hold for {long}"
+            );
+        }
+        assert!(checked > 0, "no unmappable data-volume path on this Mac");
     }
 
     /// A `--deny-path` inside the project keeps its content denied when the
@@ -6976,6 +7040,107 @@ public class T2 {
         assert!(
             output.contains("Operation not permitted") || output.contains("JAVA_BLOCKED"),
             "Java without preferIPv4Stack should be blocked on port-specific localhost, got: {output}"
+        );
+    }
+
+    #[test]
+    fn real_profile_scopes_graalvm_signal_semaphore() {
+        require_sandbox!();
+        let Some(py) = common::sandbox_python3() else {
+            return;
+        };
+        let project = fs::canonicalize(".").unwrap();
+        let home = home_dir();
+        let profile = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            profile.path(),
+            generate_profile(&default_opts(&project, &home), &[]),
+        )
+        .unwrap();
+
+        // The outer interpreter owns a real host semaphore. Opening a nonexistent
+        // name would only prove ENOENT, not that Seatbelt enforces the boundary.
+        let probe = r"
+import subprocess, sys
+setup = r'''
+import ctypes, errno, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+lib.sem_open.restype = ctypes.c_void_p
+lib.sem_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+lib.sem_unlink.argtypes = [ctypes.c_char_p]
+for op in ('sem_close', 'sem_post', 'sem_trywait'):
+    getattr(lib, op).argtypes = [ctypes.c_void_p]
+FAILED = ctypes.c_void_p(-1).value
+
+def check(result, operation):
+    assert result == 0, (operation, ctypes.get_errno())
+'''
+exec(setup)
+
+child = setup + r'''
+name = ('/cSunMiscSignal-' + str(os.getpid())).encode()
+handle = lib.sem_open(name, os.O_CREAT | os.O_EXCL, ctypes.c_uint(0o600), ctypes.c_uint(0))
+assert handle != FAILED, ('create signal semaphore', ctypes.get_errno())
+try:
+    check(lib.sem_unlink(name), 'unlink signal semaphore')
+    check(lib.sem_post(handle), 'post signal semaphore')
+    # Nonblocking wait consumes the posted permit without risking a hung test.
+    check(lib.sem_trywait(handle), 'wait signal semaphore')
+finally:
+    lib.sem_close(handle)
+    lib.sem_unlink(name)
+
+for name in sys.argv[1:]:
+    handle = lib.sem_open(name.encode(), 0)
+    error = ctypes.get_errno()
+    if handle != FAILED:
+        lib.sem_close(handle)
+        raise AssertionError(('host semaphore unexpectedly accessible', name))
+    assert error in (errno.EACCES, errno.EPERM), (name, error)
+print('SIGNAL_SEMAPHORE_OK; HOST_SEMAPHORES_DENIED')
+'''
+
+# Include near-misses to enforce both anchors and the numeric-only PID suffix.
+pid = str(os.getpid())
+names = [('/cplt-' + pid).encode(),
+         ('/xcSunMiscSignal-' + pid).encode(),
+         ('/cSunMiscSignal-' + pid + 'x').encode(),
+         ('/cSunMiscSignal-x' + pid).encode()]
+handles = []
+try:
+    for name in names:
+        handle = lib.sem_open(name, os.O_CREAT | os.O_EXCL, ctypes.c_uint(0o600), ctypes.c_uint(0))
+        assert handle != FAILED, ('create host semaphore', name, ctypes.get_errno())
+        handles.append((name, handle))
+    result = subprocess.run(
+        ['/usr/bin/sandbox-exec', '-f', sys.argv[1], sys.executable, '-I', '-c',
+         child] + [n.decode() for n in names],
+        capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    print(result.stdout, end='')
+finally:
+    for name, handle in handles:
+        lib.sem_close(handle)
+        lib.sem_unlink(name)
+";
+        let command = format!(
+            "{py} -I -c '{}' '{}'",
+            probe.replace('\'', "'\\''"),
+            profile.path().to_str().unwrap().replace('\'', "'\\''"),
+        );
+        let output = common::native_cmd(Path::new("/bin/sh"))
+            .args(["-c", &command])
+            .output()
+            .expect("failed to run semaphore probe");
+        assert!(
+            output.status.success(),
+            "semaphore probe failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("SIGNAL_SEMAPHORE_OK; HOST_SEMAPHORES_DENIED")
         );
     }
 
@@ -8496,11 +8661,11 @@ except Exception as e:
         require_sandbox!();
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let target = std::fs::canonicalize(home.path()).unwrap().join(rel);
         std::fs::create_dir_all(&target).expect("create target dir");
@@ -8584,11 +8749,11 @@ except Exception as e:
         require_sandbox!();
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let evil = home.path().join("jdk\x1b[31m");
         std::fs::create_dir_all(&evil).unwrap();
@@ -8671,7 +8836,7 @@ except Exception as e:
         let user_tmp = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-plant-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let suffix = format!("cplt-plant-{}", std::process::id());
         let link = user_tmp.join(&suffix);
@@ -8689,7 +8854,7 @@ except Exception as e:
         // The helper makes its own home; point it at ours via the abs target.
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let file = library.join("LaunchAgents/m.toml");
         let marker = project.path().join("ran");
@@ -8732,9 +8897,7 @@ except Exception as e:
     /// wrapper names itself instead of failing silently.
     #[test]
     fn cplt_in_temp_dir_warns_and_wrapper_explains() {
-        if !sandbox_exec_available() {
-            return;
-        }
+        require_sandbox!();
         let bin_dir = tempfile::tempdir().unwrap();
         let bin = bin_dir.path().join("cplt");
         fs::copy(common::binary_path(), &bin).unwrap();

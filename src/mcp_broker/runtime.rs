@@ -895,7 +895,8 @@ fn child_temp_base(home: &Path) -> std::io::Result<PathBuf> {
         if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o022 != 0 {
             return Err(std::io::Error::other(format!(
                 "{} links to a directory that is not yours or that others can write; \
-                 point it at a directory you own with mode 0700, or replace the link",
+                 point it at a directory you own without group or other write permission \
+                 (mode & 0022 must be zero), or replace the link",
                 state.display()
             )));
         }
@@ -1877,7 +1878,6 @@ mod tests {
 
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2184,6 +2184,66 @@ mod tests {
         assert_eq!(out.lines().count(), STDERR_CAP + 1);
     }
 
+    /// A throwaway login keychain in its own HOME. `security create-keychain`
+    /// adds the keychain to the search list of the caller's HOME, so with the
+    /// real one a killed test leaves a dead entry behind for every later lookup.
+    #[cfg(target_os = "macos")]
+    struct TempKeychain {
+        home: PathBuf,
+        path: String,
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::disallowed_methods)] // fixed /usr/bin paths
+    impl TempKeychain {
+        /// `None` when `security` cannot be started.
+        fn new(tag: &str) -> Option<Self> {
+            let home = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("cplt-{tag}-kc-{}", std::process::id()));
+            let dir = home.join("Library/Keychains");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("login.keychain-db").to_str().unwrap().to_string();
+            let tmp = Self { home, path };
+            let made = Command::new("/usr/bin/security")
+                .args(["create-keychain", "-p", "test", &tmp.path])
+                .env("HOME", &tmp.home)
+                .output()
+                .ok()?;
+            // Read with the caller's HOME: the list a leak would end up in.
+            let list = Command::new("/usr/bin/security")
+                .args(["list-keychains", "-d", "user"])
+                .output()
+                .unwrap();
+            let leaked = String::from_utf8_lossy(&list.stdout).contains(&tmp.path);
+            if leaked {
+                let _ = Command::new("/usr/bin/security")
+                    .args(["delete-keychain", &tmp.path])
+                    .output();
+            }
+            assert!(made.status.success(), "create-keychain failed");
+            assert!(list.status.success(), "list-keychains failed");
+            assert!(!leaked, "temp keychain is in the caller's search list");
+            Some(tmp)
+        }
+
+        fn security(&self, args: &[&str]) -> std::process::Output {
+            Command::new("/usr/bin/security")
+                .args(args)
+                .env("HOME", &self.home)
+                .output()
+                .unwrap()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for TempKeychain {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
     /// #849 refresh bug: Security.framework rewrites a file keychain in the
     /// caller (temp sibling, then rename). keychain=true must allow it, and
     /// keychain=false is the control. Only an explicit temp keychain is used.
@@ -2194,34 +2254,12 @@ mod tests {
         if !sandbox_usable() {
             return;
         }
-        let home = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("cplt-849-kc-{}", std::process::id()));
-        let dir = home.join("Library/Keychains");
-        std::fs::create_dir_all(&dir).unwrap();
-        let kc = dir.join("login.keychain-db");
-        let kc = kc.to_str().unwrap();
-        let sec = |args: &[&str]| Command::new("/usr/bin/security").args(args).output();
-        let Ok(made) = sec(&["create-keychain", "-p", "test", kc]) else {
-            let _ = std::fs::remove_dir_all(&home);
+        let Some(tmp) = TempKeychain::new("849") else {
             return;
         };
-        // create-keychain also adds it to the user's search list: remove it
-        // (and the files) whatever happens below. A new keychain is unlocked.
-        struct Cleanup<'a>(&'a str, &'a Path);
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                let _ = Command::new("/usr/bin/security")
-                    .args(["delete-keychain", self.0])
-                    .output();
-                let _ = std::fs::remove_dir_all(self.1);
-            }
-        }
-        let _cleanup = Cleanup(kc, &home);
-        assert!(made.status.success(), "create-keychain failed");
+        let (home, kc) = (&tmp.home, tmp.path.as_str());
         let add = |keychain: bool, acct: &str, drop: Option<&str>| {
-            let profile = crate::sandbox::mcp_child_profile(&home, &[], keychain, None).unwrap();
+            let profile = crate::sandbox::mcp_child_profile(home, &[], keychain, None).unwrap();
             let profile = match drop {
                 Some(rule) => {
                     assert!(profile.contains(rule), "{rule} not in profile");
@@ -2242,7 +2280,7 @@ mod tests {
                     "x",
                     kc,
                 ])
-                .env("HOME", &home)
+                .env("HOME", home)
                 .output()
                 .unwrap()
                 .status
@@ -2270,31 +2308,11 @@ mod tests {
         if !sandbox_usable() {
             return;
         }
-        let home = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("cplt-1050-kc-{}", std::process::id()));
-        let dir = home.join("Library/Keychains");
-        std::fs::create_dir_all(&dir).unwrap();
-        let kc = dir.join("login.keychain-db");
-        let kc = kc.to_str().unwrap();
-        let sec = |args: &[&str]| Command::new("/usr/bin/security").args(args).output();
-        let Ok(made) = sec(&["create-keychain", "-p", "test", kc]) else {
-            let _ = std::fs::remove_dir_all(&home);
+        let Some(tmp) = TempKeychain::new("1050") else {
             return;
         };
-        struct Cleanup<'a>(&'a str, &'a Path);
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                let _ = Command::new("/usr/bin/security")
-                    .args(["delete-keychain", self.0])
-                    .output();
-                let _ = std::fs::remove_dir_all(self.1);
-            }
-        }
-        let _cleanup = Cleanup(kc, &home);
-        assert!(made.status.success(), "create-keychain failed");
-        let added = sec(&[
+        let (home, kc) = (&tmp.home, tmp.path.as_str());
+        let added = tmp.security(&[
             "add-generic-password",
             "-a",
             "a",
@@ -2304,15 +2322,14 @@ mod tests {
             "secret",
             "-A",
             kc,
-        ])
-        .unwrap();
+        ]);
         assert!(added.status.success(), "add-generic-password failed");
         let read = |keychain: bool| {
-            let profile = crate::sandbox::mcp_child_profile(&home, &[], keychain, None).unwrap();
+            let profile = crate::sandbox::mcp_child_profile(home, &[], keychain, None).unwrap();
             let out = Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", &profile, "--", "/usr/bin/security"])
                 .args(["find-generic-password", "-s", "cplt-1050", "-w", kc])
-                .env("HOME", &home)
+                .env("HOME", home)
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).contains("secret")
@@ -2727,10 +2744,8 @@ mod tests {
         // One others can write is refused, and nothing is created through it.
         std::fs::remove_dir_all(target.path().join("mcp-tmp")).unwrap();
         std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(
-            child_temp_dir(home2.path()).is_err(),
-            "world-writable target"
-        );
+        let err = child_temp_dir(home2.path()).unwrap_err().to_string();
+        assert!(err.contains("mode & 0022 must be zero"), "{err}");
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
     }
 

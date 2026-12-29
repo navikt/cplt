@@ -22,6 +22,7 @@ mod common;
 
 #[cfg(target_os = "macos")]
 mod project_tests {
+    use crate::require_sandbox;
     use std::fmt::Write as _;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -130,14 +131,7 @@ mod project_tests {
         assert!(stdout.contains("~/standalone/copilot"), "{stdout}");
         assert!(stdout.contains("keychain:    denied"), "{stdout}");
 
-        if !sandbox_exec_available() {
-            assert!(
-                !require_sandbox_enforced(),
-                "sandbox-exec required but unavailable"
-            );
-            eprintln!("SKIPPED: recovered launch requires sandbox-exec");
-            return;
-        }
+        require_sandbox!();
         let keychains = home.path().join("Library/Keychains");
         fs::create_dir_all(&keychains).unwrap();
         fs::write(keychains.join("probe"), "must remain unreadable").unwrap();
@@ -165,36 +159,8 @@ mod project_tests {
         );
     }
 
-    // ── Guards ─────────────────────────────────────────────────────
-
-    fn sandbox_exec_available() -> bool {
-        Command::new("sandbox-exec")
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
-    /// capability must FAIL the test rather than silently skip (mirrors the Linux
-    /// `require_sandbox_enforced()` in `integration_linux.rs`). Default (unset)
-    /// behaviour is unchanged for local dev / nested-sandbox runs.
     fn require_sandbox_enforced() -> bool {
         std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
-    }
-
-    macro_rules! require_sandbox {
-        () => {
-            if !sandbox_exec_available() {
-                if require_sandbox_enforced() {
-                    panic!(
-                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
-                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
-                    );
-                }
-                eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
-                return;
-            }
-        };
     }
 
     // ── TempProject ────────────────────────────────────────────────
@@ -856,16 +822,11 @@ esac
 
     impl TempProject {
         /// Create a temp project dir inside the cplt repo (not /tmp).
-        /// Process-exec is denied in /private/tmp and /private/var/folders,
-        /// so temp projects must live in a path that allows exec. The cplt
-        /// repo dir (CARGO_MANIFEST_DIR) is in a normal filesystem location.
-        ///
-        /// The `.cplt-e2e-` prefix keeps the single defensive `.gitignore`
-        /// pattern effective if a run is SIGKILLed before Drop can fire.
+        /// Use Cargo’s target directory because the sandbox denies execution in system temp directories.
         fn new(name: &str) -> Self {
             let dir = tempfile::Builder::new()
                 .prefix(&format!(".cplt-e2e-{name}-"))
-                .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .expect("create project dir");
             TempProject { dir }
         }
@@ -1169,6 +1130,45 @@ fun main() {
         );
     }
 
+    /// GHSA-6wx7-2jp8-w78w: an Apple Event makes another app act outside the
+    /// sandbox. Finder runs in every GUI session. A send the sandbox refuses
+    /// fails with -600 before TCC is asked; an allowed one reaches TCC
+    /// (-1743, -10004, or a prompt the timeout ends) or succeeds.
+    #[test]
+    fn apple_events_are_refused_by_the_sandbox() {
+        require_sandbox!();
+        // -600 also means "not running": without Finder the test proves nothing.
+        let finder = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-x", "Finder"])
+            .status()
+            .expect("run pgrep");
+        assert!(finder.success(), "Finder must be running for this test");
+        let project = TempProject::scaffold_node();
+        let output = cplt_cmd()
+            .args(["--yes", "--no-validate", "--quiet"])
+            .args(["--project-dir", &project.canonical_path().to_string_lossy()])
+            .args(["exec", "--", "/usr/bin/osascript"])
+            .args(["-e", "with timeout of 5 seconds"])
+            .args([
+                "-e",
+                "tell application id \"com.apple.finder\" to count windows",
+            ])
+            .args(["-e", "end timeout"])
+            .current_dir(project.path())
+            .output()
+            .expect("cplt should run osascript");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "Apple Event must fail: {all}");
+        assert!(
+            all.contains("(-600)"),
+            "the sandbox, not TCC, must refuse the event: {all}"
+        );
+    }
+
     #[test]
     fn pi_launches_from_the_nested_invocation_directory() {
         require_sandbox!();
@@ -1216,7 +1216,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let global = home.path().join("Library/pnpm/global/v11");
         let links = home
@@ -1295,7 +1295,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-custom-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         // A custom PNPM_HOME is granted only under a safe root (#1067); the
         // project is one, an arbitrary dir under HOME is not.
@@ -1361,7 +1361,7 @@ fun main() {
         .expect("pin pnpm");
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-pinned-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let pnpm_home = home.path().join("Library/pnpm");
         let exe = pnpm_home.join("store/v11/links/@pnpm/exe/11.25.0/abc/node_modules/@pnpm/exe");
@@ -1404,7 +1404,7 @@ fun main() {
         let project = TempProject::scaffold_node();
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-pnpm-exec-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create home");
         let pnpm_home = home.path().join("Library/pnpm");
         fs::create_dir_all(&pnpm_home).expect("create pnpm home");
@@ -4275,7 +4275,7 @@ case "$CACHE" in
     unset|*/Library/Caches/go-build*|*/.cache/go-build)
         echo "RESULT:gocache_redirected:FAIL:GOCACHE=$CACHE"
         ;;
-    */cplt/tmp/*)
+    */.cplt-scratch/*)
         echo "RESULT:gocache_redirected:OK"
         ;;
     *)
@@ -4644,7 +4644,7 @@ fi
         };
         let home = tempfile::Builder::new()
             .prefix(".cplt-e2e-gradlehome-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let home = fs::canonicalize(home.keep()).unwrap();
         // Host precheck in its own project and Gradle home: a JDK/Gradle
@@ -4737,6 +4737,7 @@ fi
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         let caches = gradle_home.join("caches").is_dir();
         let planted = gradle_home.join("init.d/evil.gradle").exists();
+        let host_daemon_state = fs::read_dir(gradle_home.join("daemon")).map(Iterator::count);
         fs::remove_dir_all(&home).ok();
         assert!(
             stdout.contains("BUILD_OK"),
@@ -4744,9 +4745,64 @@ fi
         );
         assert!(caches, "the build must fill ~/.gradle/caches");
         assert!(
+            matches!(host_daemon_state, Ok(0)),
+            "Gradle in the sandbox keeps its daemon state elsewhere: {host_daemon_state:?}"
+        );
+        assert!(
             !stdout.contains("WROTE") && !planted,
             "host-run Gradle files must stay read-only: {stdout}"
         );
+    }
+
+    /// With `allow_localhost_any`, a launch says once that a Gradle daemon runs
+    /// outside cplt, and starts anyway. Files left by an ended daemon, a closed
+    /// loopback and `--print-profile` give no warning.
+    #[test]
+    fn launch_warns_about_a_running_host_gradle_daemon() {
+        require_sandbox!();
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (project, guh) = (home.join("project"), home.join("gradle-home"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(guh.join("daemon/8.14.8")).unwrap();
+        let mut daemon = Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .arg("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = format!("daemon/8.14.8/daemon-{}.out.log", daemon.id());
+        fs::write(guh.join(log), "").unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = cplt_cmd();
+            crate::common::with_scratch_home(&mut cmd);
+            let out = cmd
+                .env("HOME", &home)
+                .env("GRADLE_USER_HOME", &guh)
+                .args(["--yes", "--no-validate", "--agent", "shell"])
+                .arg("--project-dir")
+                .arg(&project)
+                .args(args)
+                .args(["--", "-c", "echo STARTED"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let started = String::from_utf8_lossy(&out.stdout).contains("STARTED");
+            let warnings = err.matches("A Gradle daemon started outside cplt").count();
+            (warnings, started, err)
+        };
+        let on = run(&["--allow-localhost-any"]);
+        let off = run(&["--no-allow-localhost-any"]);
+        let printed = run(&["--allow-localhost-any", "--print-profile"]);
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let ended = run(&["--allow-localhost-any"]);
+
+        assert!(on.0 == 1 && on.1, "{}", on.2);
+        assert!(on.2.contains("Gradle 8.14.8"), "{}", on.2);
+        assert!(off.0 == 0 && off.1, "{}", off.2);
+        assert!(printed.0 == 0 && !printed.1, "{}", printed.2);
+        assert!(ended.0 == 0 && ended.1, "{}", ended.2);
     }
 
     /// Verify GRADLE_MACOS_SANDBOX=off is injected inside the sandbox.
@@ -5639,9 +5695,8 @@ fi
         assert_result_ok(&stdout, &stderr, "gradle_exec_denied");
     }
 
-    /// Test Gradle daemon-style Unix domain socket communication inside sandbox.
-    /// Gradle 6+ uses Unix domain sockets for client-daemon IPC. The daemon
-    /// binds a socket in ~/.gradle/daemon/<version>/ and the client connects.
+    /// Unix domain sockets in the directories a Gradle build writes to.
+    /// `~/.gradle/daemon` is not one of them: it belongs to the host.
     /// This test verifies: UDS in ~/.gradle, UDS in scratch dir (TMPDIR),
     /// TCP localhost bind (IPv4 + IPv6), and TCP wildcard bind denied.
     #[test]
@@ -5651,7 +5706,7 @@ fi
 
         // The HOME the child runs with: see `cplt_cmd` above.
         let home = crate::common::scratch_home().display().to_string();
-        let socket_dir = PathBuf::from(&home).join(".gradle/daemon/cplt-test");
+        let socket_dir = PathBuf::from(&home).join(".gradle/caches/cplt-test");
         fs::create_dir_all(&socket_dir).ok();
 
         let script = format!(
@@ -5661,7 +5716,7 @@ SOCK="{socket_dir}/daemon.sock"
 # Clean up any stale socket
 rm -f "$SOCK"
 
-# Test 1: UDS bind+connect in ~/.gradle (Gradle daemon IPC)
+# Test 1: UDS bind+connect in ~/.gradle
 if command -v python3 >/dev/null 2>&1; then
     python3 -c "
 import socket, os, sys
@@ -5862,7 +5917,7 @@ fi
     // Managed worktree root (sandbox.allow_git_worktrees, #531)
     // ============================================================
 
-    /// Keep HOME under the real home directory. A home under /private/tmp would
+    /// Keep HOME outside system temp. A home under /private/tmp would
     /// change which writes the profile allows, unlike a user's normal session.
     fn short_home(label: &str) -> tempfile::TempDir {
         home_temp_dir(label)

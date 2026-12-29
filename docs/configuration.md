@@ -73,6 +73,21 @@ cplt sends nothing anywhere. A wrapper such as nav-pilot can ask for a local sum
 
 Fields: `cplt_version`, `agent`, `backend` (`seatbelt`, `landlock` or `bwrap`), `os`, `startup_ms` (process start to agent spawn, absent if the agent never started), `duration_s`, `exit_code`, `agent_exit_reason` (`exit`, `signal` or `sandbox-setup-failed`), `net_blocked` (counts by `blocklist`, `not-allowed`, `private`, `upstream-fail`), `net_blocked_hosts`, `hints_shown` and `warnings_shown` (ids from the table below), `settings_in_effect` (names of boolean settings not at their default, never values), `managed_layer_used`, and `repo_config` (`none`, `untrusted`, `trusted` or `changed`).
 
+With `--supervisor-fd=<fd>`, both agent launches and `cplt exec` support the
+summary. If cplt detects caller loss before or during summary target validation,
+it exits `143` without writing a summary. If it detects caller loss after
+validation succeeds, it writes the requested summary. `stop_cause` records the
+winning stop, if any: `supervisor-lost`,
+`supervisor-error`, `term` or `hup`. `exit_code` is cplt's result.
+`child_exit_code` or `child_signal` records the direct child's actual status,
+and both are absent before spawn or for discarded setup helpers. Caller loss
+can therefore yield `exit_code: 143` and `child_exit_code: 7` together.
+`agent_exit_reason` can also be `supervisor-lost`, `bubblewrap-supervisor`, or
+`supervisor-error`. A supervisor error is the exit reason when no child status
+was recorded.
+After a bubblewrap ACK, `child_status_source` is `bubblewrap-supervisor`.
+The ACK authorizes launch and does not establish that the agent ran.
+
 There is no session id and no timestamp, and no paths, repository names, arguments or env values. `net_blocked_hosts` lists blocked hostnames only when they match a suffix in `CPLT_SESSION_SUMMARY_HOSTS`, a comma-separated list such as `nav.no,nais.io`. A suffix matches the host itself or any subdomain on a label boundary: `nav.no` matches `api.nav.no` but not `evilnav.no`. Malformed entries are dropped with a warning.
 
 `agent_version`, `fs_denied` and `exec_denied` are not written yet.
@@ -184,9 +199,9 @@ granted as one subtree. What `--repo-dir` adds is that:
 - **`git push -u` upstreams are recorded at session exit (macOS):** On macOS,
   `.git/config` is read-only inside the sandbox, so when the git guard is active
   in a non-quiet session, `cplt` strips `-u` / `--set-upstream` inside the
-  sandbox and applies `branch.<name>.remote` and `branch.<name>.merge` from the
-  parent process when the session ends — for every named repository, not only the
-  launch one. (On Linux, `git push -u` records tracking directly unless
+  sandbox and, after a successful push, applies `branch.<name>.remote` and
+  `branch.<name>.merge` from the parent process when the session ends — for every
+  named repository, not only the launch one. (On Linux, `git push -u` records tracking directly unless
   bubblewrap is active; quiet macOS sessions strip `-u` without deferring
   upstream recording.)
 
@@ -1018,7 +1033,7 @@ For launchers such as nav-pilot. Prints one JSON object on stdout; the text form
 - `source` is the layer that supplied it: `default`, `cli`, `local`, `user`, `managed` or `repo`. `set` is `false` only when no layer set the key and the value is the built-in default. A preset that moves the default counts as set, by the layer that chose the preset, and the object then carries `"preset":"<name>"`. `cli` is reserved: `config get` takes no per-key flags, so it is not emitted today.
 - A `.cplt.toml` proposal is `repo` only when approved for this checkout (`cplt trust accept`). An unapproved proposal sets nothing. A proposal to turn a guard on (`gh_guard`, `git_push_prevention`) needs no approval and applies at launch, so it reports `repo` too. An explicit `false` in your own config still wins over an approved `repo` `true`, as at launch.
 - Supported keys: the booleans in the registry and these lists: `allow.read`, `allow.write`, `allow.socket`, `allow.exec`, `allow.domains`, `allow.ports`, `allow.localhost`, `deny.paths`, `deny.env`, `sandbox.pass_env`, `sandbox.allow_cache_exec`, `proxy.allow_private_domains`, `proxy.upstream_no_proxy`. Any other key (ports, enums, `proxy.upstream`, `gh_guard.hosts`, tri-state booleans such as `sandbox.use_bubblewrap`) exits 3 with `{"schema":1,"error":"unsupported key type for --json","key":"..."}`: a value guessed from the files could differ from launch. Use the text form for those.
-- Values are read from the same resolved config a launch builds, so an entry launch drops (an IP alias in `proxy.allow_private_domains`) is not reported, and paths appear as launch resolves them. `source` is the highest layer that changes the value. A repo `[deny]` needs no approval and reports `repo`; managed adds `"managed_by"`.
+- Values are read from the same resolved config a launch builds, so an entry launch drops (an IP alias in `proxy.allow_private_domains`) is not reported. `config get --json` and the effective view in `cplt settings` use the resolved proposal paths checked against the approval and include `[deny]` entries still enforced from the recorded approval. `source` is the highest layer that changes the value. A repo `[deny]` needs no approval and reports `repo`; managed adds `"managed_by"`.
 - Unknown key: exit code 2, `{"schema":1,"error":"unknown key","key":"..."}` on stdout and a human line on stderr. A config the launch would refuse (user file, local file, an invalid `.cplt.toml` when `sandbox.refuse_invalid_repo_config` is on, or an unresolvable merge): exit 1 with an `error` such as `"cannot load config"`.
 - The contract is add-only: new fields may appear, existing ones keep their meaning. Check `schema` first.
 
@@ -1305,7 +1320,7 @@ Keys not covered in a section above. `cplt config explain <key>` prints the same
 | `gh_guard.block_auth_token` | `true` | Intercepts `gh auth token` through the wrapper. Copilot can receive a cached token once when eligible; otherwise it refuses. With `false`, real gh answers from whatever credential source it can reach. Does not prevent reading environment tokens, guard caches or allowed credential-helper output. |
 | `gh_guard.inject_token` ⚠️ | `false` | **Deprecated, and no effect on macOS.** `gh` gets its token from the gh guard exec token, and Copilot signs in with `sandbox.keychain_substitute = true` (on macOS it drops the Keychain grant; on Linux it reads Copilot's Secret Service login with `secret-tool` and passes it as `COPILOT_GITHUB_TOKEN`). On macOS the key does nothing: cplt accepts it, prints one line at launch while it is `true`, and never refuses a launch over it. Remove it. On Linux it remains a recommended credential handover when the Secret Service lookup does not run or finds nothing; native access depends on the backend and agent version, and the keyring is not guaranteed closed. See [Linux keyring access](known-impacts.md#linux-keyring-access-depends-on-the-backend-and-agent-version). On Linux, for Copilot only, and only while `gh_guard.enabled` is on: puts your `gh` token in the sandbox environment at launch, where every subprocess can read it. The token goes into `GH_TOKEN`, or the next of `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` that `deny.env` leaves in place. Not needed for `gh` itself: the gh guard hands the real `gh` the exec token (see [gh guard](gh-guard.md#how-gh-itself-authenticates)). Skipped when the agent already has a token. Also skipped when Copilot's Secret Service login is handed over through the keychain substitute: Copilot then has its token, and no `GH_TOKEN` is set. To put the token in the environment anyway, pass `--pass-env GH_TOKEN`. |
 | `gh_guard.unknown_command` | `block` | What to do with a subcommand of a built-in `gh` command that the guard does not classify: `block` or `allow`. A top-level word that is not a gh built-in (a user alias or an extension) is refused either way; see `gh_guard.allow_extensions`. |
-| `gh_guard.allow_extensions` ⚠️ | `[]` | gh extensions the guard lets run, by the word after `gh`, for example `dash` for `gh dash`. Listed extensions run unchecked with the gh token. Built-in names are refused. Global config only. See [gh guard](gh-guard.md#aliases-and-extensions). |
+| `gh_guard.allow_extensions` ⚠️ | `[]` | gh extensions the guard lets run, by the word after `gh`, for example `dash` for `gh dash`. Listed extensions can receive the cached github.com token. Built-in names are refused. Global config only. See [gh guard](gh-guard.md#aliases-and-extensions). |
 | `gh_guard.allow_api_write` ⚠️ | `false` | Allows `gh api` writes (POST, PATCH, PUT and input flags), scope-checked to the current repository. |
 | `git_guard.enabled` | `true` | Intercepts `git push`, `request-pull` and `send-pack`. See [git guard](git-guard.md). |
 | `git_guard.prevent_push` | `true` | Treats those commands as violations; `git_guard.mode` decides what a violation costs. |
@@ -1441,7 +1456,10 @@ With no spec files nothing changes. Turn the broker off with
 `--no-mcp-broker <id>`. On Linux the broker runs only under Bubblewrap with
 the D-Bus and systemd sockets masked, since without those masks the agent can
 read the server's credential from the Secret Service. Where Bubblewrap is not
-usable, cplt says so at launch and leaves the entries as configured.
+usable, cplt says so at launch and leaves the entries as configured. While the
+broker runs, the runtime dir (`$XDG_RUNTIME_DIR`) is hidden from the sandbox,
+so `allow.*` grants inside it have no effect. cplt warns and names them.
+
 ## GitHub token injection (`proxy.inject_github_token`)
 
 On for new installs, off for existing ones. `cplt config init` writes
@@ -1655,7 +1673,7 @@ Settings map to sections automatically. Permission requests go under `[propose]`
 
 ### Security model
 
-- `[deny]` applies automatically and needs no approval, because it can only tighten the sandbox. Each launch records the committed `[deny]` in the trust store, so an entry a later commit removes stays enforced, with a warning that names it, until `cplt trust accept` confirms its removal. See [SECURITY.md](../SECURITY.md) for what a record covers and its limits.
+- `[deny]` applies automatically and needs no approval, because it can only tighten the sandbox. An entry that a later commit removes stays enforced until you confirm it; see [Removing a deny entry](#removing-a-deny-entry).
 - `[propose]` holds requested permissions and requires explicit approval via `cplt trust accept`. Approvals are additive: they can enable a feature such as `allow_docker = true`, never disable something CLI or global config set.
 - cplt reads the file from `git HEAD`, the committed state, so the agent cannot tamper with its own config mid-session.
 - An **uncommitted** `.cplt.toml` — untracked, gitignored, or edited but not committed — grants nothing, on both platforms, and the launch says so. Its `[deny]` keys still apply, and so does a `[propose]` key that only tightens (`gh_guard = true`, `git_push_prevention = true`), because those are `[deny]`-shaped and need no approval anywhere. A restriction needs no audit trail, and dropping it would remove something its author believed was in force; a relaxation needs one, and the commit is it. `--accept-repo-config` does not change this: it skips the prompt, not the commit.
@@ -1708,8 +1726,6 @@ cplt trust revoke allow_docker            # Revoke a specific key
 cplt trust revoke --all                   # Revoke all trust for this repo
 ```
 
-Stopping enforcement of a recorded `[deny]` entry asks for confirmation. In a script, pass the hash `cplt trust` prints for that change: `cplt trust accept --hash <hash>`, or `cplt trust revoke --all --hash <hash>` when `.cplt.toml` is gone or does not parse. Revoking one key keeps the recorded `[deny]`.
-
 Trust decisions live in `~/.config/cplt/trust/`, protected from the sandbox.
 
 An approval covers the repository it was granted in, so every `git worktree` of
@@ -1722,6 +1738,40 @@ its own, even when its `.cplt.toml` is identical.
 launch uses: a key counts as approved only when the approval matches the
 current values and was granted in this repository. A proposal that keeps its
 keys but changes a value is shown as changed, not approved.
+
+When an approved path now resolves somewhere else (a symlink was retargeted),
+the launch does not apply that key and prints one line naming it with the
+command that re-approves it:
+`allow.read in .cplt.toml now points somewhere other than what you approved, so it is not used. Approve again: cplt trust accept allow.read`.
+The line prints once per change, shared by every checkout and worktree of the
+repository; `--verbose` prints it on every launch, and `--print-profile` every
+time. The key stays unapplied until you
+re-approve it.
+
+#### Removing a deny entry
+
+Each launch records the committed `[deny]` section in `~/.config/cplt/trust/`.
+If a later commit removes an entry, or the whole file, cplt keeps enforcing it
+and the launch names it. To release it:
+
+```bash
+cplt trust                                # Show what is still enforced
+cplt trust accept                         # List what stops being enforced, and confirm
+cplt trust revoke --all                   # The same when .cplt.toml is gone or does not parse
+```
+
+In a script there is no prompt, so add `--hash <hash>` with the hash
+`cplt trust` prints for that change.
+
+**After upgrading:** the first launch in an existing repository records its
+`[deny]` and prints nothing new. Nothing changes until a commit removes an
+entry. Entries removed before that launch were never recorded. A script that
+runs `cplt trust accept --all` or `cplt trust revoke --all` fails when that would
+release a recorded entry, until it passes the hash.
+
+A moved checkout or a second clone does not apply the record, but the launch
+names its entries. `cplt trust accept` moves the record there and keeps every
+entry. See [SECURITY.md](../SECURITY.md#recorded-deny-entries) for the limits.
 
 #### Reading trust state from a script
 
@@ -1739,11 +1789,13 @@ keys but changes a value is shown as changed, not approved.
     {
       "key": "allow_localhost_any",
       "detail": "true",
+      "targets": [],
       "effect": "reaches any local listener; on Linux also drops kernel TCP filtering for remote hosts. Ignored under proxy.forced",
       "approved": false
     }
   ],
-  "command": "cplt trust accept"
+  "command": "cplt trust accept",
+  "recorded": null
 }
 ```
 
@@ -1754,8 +1806,13 @@ keys but changes a value is shown as changed, not approved.
 | `content_hash` | Hash of the committed `[propose]` section. The trust entry also stores one hash per approved key, and a key stays approved only while its own value is unchanged. `null` when there is no committed `.cplt.toml` to approve: no file, an invalid one, or one that exists only in the working tree (the launch ignores its proposals). |
 | `drifted` | `true` when `.cplt.toml` is committed and the working-tree copy differs from `HEAD:.cplt.toml`, as `git diff HEAD` sees it (a line-ending filter alone is not a difference). The verdict describes the committed copy, so it does not cover the bytes on disk, and the launch warns that local edits are not in effect. `false` otherwise: the working tree matches HEAD, there is no working-tree copy, or there is no committed copy to differ from (no file, or one that is untracked or staged but not committed, which `state` reports as `uncommitted`). |
 | `message` | One line, worded as the launch warning. |
-| `proposed` | Every key that needs approval: its value (`detail`), what approving it costs (`effect`), and whether the launch grants it (`approved`). |
+| `proposed` | Every key that needs approval: its value (`detail`), what approving it costs (`effect`), and whether the launch grants it (`approved`). `targets` pairs each path's written `spelling` with the resolved `target` from the snapshot checked for approval. Keys without proposal paths have an empty `targets` array. |
 | `command` | What to run to approve, or `null` when there is nothing to approve or `cplt trust accept` would refuse. |
+| `recorded` | What the trust store holds for this origin: `keys`, `deny`, `deny_enforced` (`true` when the record contains `[deny]` and is bound to this checkout), and `linked` (`identity`, `path`). `deny` contains the original `paths`, `env`, and `targets` pairs resolved now from their recorded spellings. `lapsed_deny` has the same shape and lists entries absent from the current `[deny]`, comparing paths by target. It is `null` when no configuration loads. `next` is present when the configuration cannot load and says what to run. `{"error": ...}` when the record cannot be read, `null` when there is none. |
+
+When a target is not valid UTF-8, the pair also includes `target_bytes`: the
+exact Unix path bytes in standard Base64. Use those bytes for identity checks;
+`target` is display text in that case.
 
 Print `effect` as given rather than writing your own cost text. The command
 exits 0 whenever it prints the object. Only the launch repository has trust

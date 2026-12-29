@@ -24,6 +24,105 @@ use cplt::sandbox::{
 use cplt::sandbox::{ResolvedToolDir, ToolRoot, home_tool_dirs, relocatable_tool_prefix};
 use std::path::{Path, PathBuf};
 
+fn with_recorded_deny_in_worktree(
+    check: impl FnOnce(&Path, &dyn Fn(&[&str]) -> serde_json::Value),
+) {
+    let repo = common::temp_repo("team/trust-reporting");
+    let scratch = tempfile::tempdir().unwrap();
+    let worktree = scratch.path().join("worktree");
+    let home = scratch.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let cfg = home.join(".config/cplt/config.toml");
+    let run = |dir: &Path, args: &[&str]| {
+        let output = common::cplt_cmd()
+            .env("HOME", &home)
+            .env("CPLT_CONFIG", &cfg)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let commit = |dir: &Path, body: &str| {
+        std::fs::write(dir.join(".cplt.toml"), body).unwrap();
+        assert!(common::git_ok(dir, &["add", ".cplt.toml"]));
+        assert!(common::git_ok(dir, &["commit", "-qm", "policy"]));
+    };
+    let proposal = "[propose.allow]\nread = [\"shared\"]\n";
+    commit(
+        repo.path(),
+        &format!("{proposal}[deny]\npaths = [\"kept\", \"removed\"]\nenv = [\"CPLT_FIXTURE\"]\n"),
+    );
+    run(repo.path(), &["trust", "accept", "allow.read"]);
+    assert!(common::git_ok(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD"
+        ]
+    ));
+    let worktree = worktree.canonicalize().unwrap();
+    std::fs::create_dir(worktree.join("private")).unwrap();
+    std::os::unix::fs::symlink("private", worktree.join("removed")).unwrap();
+    commit(
+        &worktree,
+        &format!("{proposal}[deny]\npaths = [\"kept\"]\n"),
+    );
+    check(&worktree, &|args| {
+        serde_json::from_slice(&run(&worktree, args)).unwrap()
+    });
+}
+
+#[test]
+fn config_get_json_includes_recorded_deny() {
+    with_recorded_deny_in_worktree(|dir, json| {
+        let report = json(&["config", "get", "--json", "deny.paths"]);
+        assert_eq!(
+            report["value"],
+            // Both what "removed" resolves to now and its pinned target (#1306).
+            serde_json::json!([dir.join("kept"), dir.join("private"), dir.join("removed")])
+        );
+        assert_eq!(report["source"], "repo");
+        assert_eq!(
+            json(&["config", "get", "--json", "deny.env"])["value"],
+            serde_json::json!(["CPLT_FIXTURE"])
+        );
+    });
+}
+
+#[test]
+fn trust_show_json_lists_lapsed_deny_targets() {
+    with_recorded_deny_in_worktree(|dir, json| {
+        let report = json(&["trust", "show", "--json"]);
+        let recorded = &report["recorded"];
+        assert_eq!(recorded["deny_enforced"], true);
+        let removed = serde_json::json!({"spelling": "removed", "target": dir.join("private")});
+        let pinned = serde_json::json!({"spelling": "removed", "target": dir.join("removed")});
+        assert_eq!(
+            recorded["deny"]["targets"],
+            serde_json::json!([
+                {"spelling": "kept", "target": dir.join("kept")}, removed, pinned,
+            ])
+        );
+        assert_eq!(
+            recorded["lapsed_deny"]["targets"],
+            serde_json::json!([removed, pinned])
+        );
+        assert_eq!(
+            recorded["lapsed_deny"]["env"],
+            serde_json::json!(["CPLT_FIXTURE"])
+        );
+    });
+}
+
 // ============================================================
 // Unsafe root detection
 // ============================================================
@@ -777,6 +876,20 @@ fn sbpl_path_allows_normal_path() {
 // ============================================================
 // Profile content verification (using real generate_profile)
 // ============================================================
+
+#[test]
+fn profile_scopes_graalvm_signal_semaphore() {
+    let profile = generate_profile(&base_profile_options(), &[]);
+    assert!(
+        profile.contains(
+            r#"(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))"#
+        )
+    );
+    assert!(
+        !profile.contains("(allow ipc-posix-sem)"),
+        "unrelated host semaphores must remain denied"
+    );
+}
 
 #[test]
 fn profile_contains_deny_default() {
@@ -3026,9 +3139,7 @@ fn write_grant_keeps_the_documented_write_exec_trees() {
         &SandboxConfig {
             project_dir: std::path::Path::new("/Users/test/repos/app"),
             extra_write: &write,
-            scratch_dir: Some(std::path::Path::new(
-                "/Users/test/Library/Caches/cplt/tmp/x",
-            )),
+            scratch_dir: Some(std::path::Path::new("/Users/test/.cplt-scratch/x")),
             ..base_profile_options()
         },
         &[],
@@ -3039,7 +3150,7 @@ fn write_grant_keeps_the_documented_write_exec_trees() {
         .expect("allow.write tree must get an exec-deny");
     let mut expected = vec![
         "/Users/test/repos/app".to_string(),
-        "/Users/test/Library/Caches/cplt/tmp/x".to_string(),
+        "/Users/test/.cplt-scratch/x".to_string(),
     ];
     expected.extend(
         cplt::sandbox::EXEC_IN_WRITABLE
@@ -5853,7 +5964,7 @@ fn profile_gradle_has_map_exec_only() {
         !p.contains("(allow file-write* (subpath \"/Users/test/.gradle\"))"),
         ".gradle root must not be writable"
     );
-    for sub in ["caches", "wrapper", "native", "daemon", ".tmp"] {
+    for sub in ["caches", "wrapper", "native", ".tmp"] {
         assert!(
             p.contains(&format!(
                 "(allow file-write* (subpath \"/Users/test/.gradle/{sub}\"))"
@@ -6686,7 +6797,7 @@ fn env_otel_passes_through_for_opencode_agent() {
 
 #[test]
 fn profile_scratch_dir_adds_all_permissions() {
-    let scratch = std::path::Path::new("/Users/test/Library/Caches/cplt/tmp/abc123");
+    let scratch = std::path::Path::new("/Users/test/.cplt-scratch/abc123");
     let p = generate_profile(
         &SandboxConfig {
             scratch_dir: Some(scratch),
@@ -8062,7 +8173,7 @@ fn env_scratch_dir_sets_tmpdir_vars() {
         ("PATH", "/usr/bin"),
         ("TMPDIR", "/private/var/folders/old"),
     ]);
-    let scratch = std::path::Path::new("/Users/test/Library/Caches/cplt/tmp/session123");
+    let scratch = std::path::Path::new("/Users/test/.cplt-scratch/session123");
     let env = build_sandbox_env(
         &parent,
         &[],
@@ -8256,6 +8367,71 @@ fn env_scratch_dir_java_tool_options_respects_pass_env() {
         "-Xmx1g",
         "--pass-env JAVA_TOOL_OPTIONS should prevent injection"
     );
+}
+
+/// Gradle in the sandbox needs a registry it can write in every launch shape.
+#[test]
+fn env_gives_gradle_its_own_daemon_registry() {
+    const PROP: &str = "-Dorg.gradle.daemon.registry.base=";
+    let run = |parent: &[(&str, &str)], pass: &[&str], scratch: Option<&str>| {
+        let pass: Vec<String> = pass.iter().map(ToString::to_string).collect();
+        let env = build_sandbox_env(
+            &make_env(parent),
+            &pass,
+            false,
+            &[],
+            scratch.map(std::path::Path::new),
+            None,
+            cplt::agent::Agent::Shell,
+        );
+        let get = |name: &str| {
+            env.vars
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        (get("JAVA_TOOL_OPTIONS"), get("GRADLE_OPTS"))
+    };
+    let home = ("HOME", "/Users/test");
+    let scratch_flag = format!("{PROP}/scratch/s1/gradle-daemon");
+
+    let (jvm, gradle) = run(&[home], &[], Some("/scratch/s1"));
+    assert!(jvm.split(' ').any(|f| f == scratch_flag), "{jvm}");
+    assert_eq!(gradle, scratch_flag);
+
+    let (jvm, gradle) = run(
+        &[home, ("JAVA_TOOL_OPTIONS", "-Xmx1g")],
+        &["JAVA_TOOL_OPTIONS"],
+        Some("/scratch/s1"),
+    );
+    assert_eq!(jvm, "-Xmx1g");
+    assert_eq!(gradle, scratch_flag);
+
+    let (_, gradle) = run(
+        &[home, ("GRADLE_OPTS", "-Xmx2g")],
+        &["GRADLE_OPTS"],
+        Some("/scratch/s1"),
+    );
+    assert_eq!(gradle, format!("-Xmx2g {scratch_flag}"));
+
+    let own = format!("{PROP}/elsewhere");
+    let (_, gradle) = run(
+        &[home, ("GRADLE_OPTS", &own)],
+        &["GRADLE_OPTS"],
+        Some("/scratch/s1"),
+    );
+    assert_eq!(gradle, own, "the user's own registry is kept");
+
+    let (_, gradle) = run(&[home], &[], Some("/scratch dir/s1"));
+    assert_eq!(gradle, format!("\"{PROP}/scratch dir/s1/gradle-daemon\""));
+
+    let (_, gradle) = run(&[home], &[], None);
+    let tmp = format!("{PROP}/Users/test/.gradle/.tmp/cplt-daemon-");
+    assert!(gradle.starts_with(&tmp), "{gradle}");
+    let (_, gradle) = run(&[home, ("GRADLE_USER_HOME", "/data/gradle")], &[], None);
+    let tmp = format!("{PROP}/data/gradle/.tmp/cplt-daemon-");
+    assert!(gradle.starts_with(&tmp), "{gradle}");
 }
 
 #[test]
@@ -11648,6 +11824,7 @@ fn socket_masks_cover_the_escape_sockets() {
         "/run/user/1000/bus",          // D-Bus session bus -> systemd-run --user
         "/run/user/1000/systemd",      // systemd's private socket
         "/run/dbus/system_bus_socket", // D-Bus system bus
+        "/run/WSL",                    // WSL2 interop -> Windows programs (#1349)
         "/run/docker.sock",            // docker daemon == host root
         "/var/run/docker.sock",
         "/run/user/1000/docker.sock", // rootless docker
@@ -11710,6 +11887,7 @@ fn allow_docker_lifts_only_the_container_masks() {
         "/run/user/1000/bus",
         "/run/user/1000/systemd",
         "/run/dbus/system_bus_socket",
+        "/run/WSL",
     ] {
         assert!(
             with_docker

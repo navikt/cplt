@@ -169,7 +169,7 @@ mod linux_tests {
         require_landlock!();
         let fixture = tempfile::Builder::new()
             .prefix(".cplt-e2e-linux-copilot-auth-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let project = fixture.path().join("project");
         let home = fixture.path().join("home");
@@ -484,7 +484,7 @@ echo AGENT_COMPLETED
         let project = create_test_project();
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join(".local/share/pnpm");
         let store = pnpm_home.join("store/v11/links/@/pnpm/11.0.0/abc");
@@ -540,7 +540,7 @@ echo AGENT_COMPLETED
         let project = create_test_project();
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join(".local/share/pnpm");
         let store = pnpm_home.join("store/v11/links/@/pnpm/11.0.0/abc");
@@ -602,7 +602,7 @@ echo AGENT_COMPLETED
         let project = create_test_project();
         let home = tempfile::Builder::new()
             .prefix(".cplt-pnpm-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let pnpm_home = home.path().join(".local/share/pnpm");
         let store = pnpm_home.join("store/v10/links/package");
@@ -1205,7 +1205,7 @@ EOF
     fn home_outside_tmp(label: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(label)
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home")
     }
 
@@ -1988,6 +1988,152 @@ except OSError as e:
         }
     }
 
+    /// WSL2's interop server listens in `/run/WSL` (#1349), so whoever connects
+    /// there can start Windows programs. This stands in a listener for it: the
+    /// kernel side is the same on any Linux, the Windows side is not tested.
+    ///
+    /// Ignored by default because only root can create `/run/WSL`, and cplt
+    /// takes its presence to mean WSL, which would change other tests.
+    #[test]
+    #[ignore = "needs a writable /run/WSL; CI runs it in a step of its own"]
+    fn bwrap_masks_the_wsl_interop_dir() {
+        assert!(bwrap_available() && landlock_abi_version().is_some() && have_python3());
+        let sock = OutsideSocket::bind_at(PathBuf::from("/run/WSL/1_interop"));
+        let path = sock.path.to_string_lossy().into_owned();
+        let project = create_test_project();
+        let probe = format!("{}\necho PROBED", unix_connect_probe(&path));
+
+        for flags in [
+            &["--use-bubblewrap"][..],
+            &["--use-bubblewrap", "--allow-docker"],
+            &["--use-bubblewrap", "--allow-write", "/run/WSL"],
+        ] {
+            let (_, stdout, stderr) = run_sandboxed_with_flags(project.path(), flags, &probe);
+            assert!(
+                stdout.contains("PROBED") && !stdout.contains("CONNECTED"),
+                "{flags:?} must leave {path} unreachable.\n\
+                 stdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+
+        // The control, and the documented gap: without bubblewrap only
+        // Landlock ABI v9 stops the connect.
+        let (_, stdout, stderr) =
+            run_sandboxed_with_flags(project.path(), &["--no-bubblewrap"], &probe);
+        assert_eq!(
+            stdout.contains("CONNECTED"),
+            landlock_abi_version().is_some_and(|v| v < 9),
+            "SECURITY.md, Linux limitation 5, no longer matches.\n\
+             stdout: {stdout}\nstderr: {stderr}"
+        );
+
+        // A grant for a Windows program cannot work under the mask, and every
+        // launch path says so on stderr.
+        let tools = tempdir_outside_tmp();
+        let exe = tools.path().join("tool.EXE");
+        fs::write(&exe, "").unwrap();
+        for (bwrap, warns) in [("--use-bubblewrap", true), ("--no-bubblewrap", false)] {
+            for launch in [
+                &["--agent", "shell", "--", "-c", "true"][..],
+                &["exec", "--", "true"],
+                &["--print-profile"],
+            ] {
+                let out = cplt_cmd()
+                    .args(["--yes", "--no-validate", bwrap, "--project-dir"])
+                    .arg(project.path())
+                    .arg("--allow-exec")
+                    .arg(&exe)
+                    .args(launch)
+                    .env("HOME", home_dir())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{launch:?} {bwrap}: {stderr}");
+                let text = "allow.exec cannot start Windows programs";
+                assert_eq!(stderr.contains(text), warns, "{launch:?} {bwrap}: {stderr}");
+                assert!(!stdout.contains(text), "{launch:?} {bwrap}: {stdout}");
+            }
+        }
+
+        // `check exec` gives the same answer, also for a project file, which
+        // needs no grant (#1381). Not a project in /tmp, where nothing may run.
+        let project = tempfile::tempdir_in(tools.path()).unwrap();
+        let project_exe = project.path().join("app.exe");
+        fs::write(&project_exe, "MZ").unwrap();
+        for (bwrap, decision, masked) in [
+            ("--use-bubblewrap", "blocked", true),
+            ("--no-bubblewrap", "allowed", false),
+        ] {
+            for program in [&exe, &project_exe] {
+                let (stdout, stderr) = check_exec(project.path(), &[bwrap], &exe, program);
+                assert!(
+                    stdout.contains(&format!("\"decision\": \"{decision}\""))
+                        && stdout.contains("WSL interop socket") == masked,
+                    "{program:?} {bwrap}: {stdout}\n{stderr}"
+                );
+            }
+        }
+    }
+
+    /// `cplt check --json exec <program>` with `grant` in `allow.exec`. A
+    /// targeted query exits 0 whatever the answer.
+    fn check_exec(
+        project: &Path,
+        flags: &[&str],
+        grant: &Path,
+        program: &Path,
+    ) -> (String, String) {
+        let out = cplt_cmd()
+            .args(flags)
+            .arg("--project-dir")
+            .arg(project)
+            .arg("--allow-exec")
+            .arg(grant)
+            .args(["check", "--json", "exec"])
+            .arg(program)
+            .env("HOME", home_dir())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), stderr)
+    }
+
+    /// Off WSL a `.exe` grant is an ordinary file, also when a deny on `/run`
+    /// covers where the interop sockets would be.
+    #[test]
+    fn exe_grant_off_wsl_gets_no_windows_warning() {
+        require_landlock!();
+        if !bwrap_available() || cplt::agent::is_wsl() {
+            eprintln!("SKIPPED: needs bubblewrap and a host that is not WSL");
+            return;
+        }
+        let project = create_test_project();
+        let tools = tempdir_outside_tmp();
+        let exe = tools.path().join("tool.exe");
+        fs::write(&exe, "").unwrap();
+        let out = cplt_cmd()
+            .args(["--print-profile", "--use-bubblewrap", "--deny-path", "/run"])
+            .arg("--project-dir")
+            .arg(project.path())
+            .arg("--allow-exec")
+            .arg(&exe)
+            .env("HOME", home_dir())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("Windows programs"), "{stderr}");
+
+        let flags = ["--use-bubblewrap", "--deny-path", "/run"];
+        let (stdout, stderr) = check_exec(project.path(), &flags, &exe, &exe);
+        assert!(
+            stdout.contains("\"decision\": \"allowed\""),
+            "{stdout}\n{stderr}"
+        );
+    }
+
     /// A file deny is not a Secret Service boundary: below ABI v9 an agent
     /// can still send bytes to a denied pathname socket beside that tree.
     #[test]
@@ -2282,6 +2428,60 @@ else:
             connected(&all, 0) && connected(&all, 1),
             "--allow-docker must expose both: {all:?}\nstderr: {all_err}"
         );
+    }
+
+    /// #1347: pnpm 12 takes `flock`s on files in its store lock dir under
+    /// `$XDG_RUNTIME_DIR`. That works, with and without bubblewrap, and the
+    /// files land on the host, where host pnpm looks. The runtime dir itself
+    /// stays read-only, so the dir cannot be renamed. `pnpm-dir-locks`, which
+    /// guards more than the store, stays read-only too.
+    #[test]
+    fn pnpm_store_lock_dir_is_writable_and_the_runtime_dir_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        require_landlock!();
+        let root = home_dir().join(format!(".cplt-test-pnpm-locks-{}", std::process::id()));
+        let _cleanup = RemoveDirOnDrop(Some(root.clone()));
+        let project = create_test_project();
+        let script = r#"
+            for d in pnpm-store-operation-locks pnpm-dir-locks; do
+                f="$XDG_RUNTIME_DIR/$d-$(id -u)"
+                mkdir -p "$f" && flock "$f/probe.lock" true 2>/dev/null && echo "LOCKED $d"
+                mv "$f" "$f.moved" 2>/dev/null && echo "MOVED $d"
+            done
+            mkdir "$XDG_RUNTIME_DIR/other" 2>/dev/null && echo OTHER
+            echo done
+        "#;
+        // SAFETY: getuid() takes no arguments and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        let modes: &[&str] = if bwrap_available() {
+            &["--no-bubblewrap", "--use-bubblewrap"]
+        } else {
+            assert!(
+                !require_sandbox_enforced(),
+                "Bubblewrap required by CPLT_TEST_REQUIRE_SANDBOX but unavailable"
+            );
+            &["--no-bubblewrap"]
+        };
+        for mode in modes {
+            let xdg = root.join(mode);
+            fs::create_dir_all(&xdg).unwrap();
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+            // As host pnpm leaves it, so that only the grant is missing.
+            fs::create_dir(xdg.join(format!("pnpm-dir-locks-{uid}"))).unwrap();
+            let (_, out, err) = run_sandboxed_with_flags_env(
+                project.path(),
+                &[mode],
+                &[("XDG_RUNTIME_DIR", xdg.as_path())],
+                script,
+            );
+            assert_eq!(
+                out.lines().collect::<Vec<_>>(),
+                ["LOCKED pnpm-store-operation-locks", "done"],
+                "{mode}\nstderr: {err}"
+            );
+            let f = xdg.join(format!("pnpm-store-operation-locks-{uid}/probe.lock"));
+            assert!(f.exists(), "{mode}: {} is not on the host", f.display());
+        }
     }
 
     #[test]
@@ -2667,6 +2867,67 @@ print('BIND_OK')
             stdout.contains("Landlock") || stdout.contains("landlock"),
             "Print profile should mention Landlock on Linux"
         );
+    }
+
+    /// #1348: the clipboard and browser settings do nothing on Linux, and a
+    /// launch says so when the user set one, by flag or in config.
+    #[test]
+    fn inert_clipboard_and_browser_settings_are_said_at_launch() {
+        require_landlock!();
+        let project = create_test_project();
+        // cplt refuses a CPLT_CONFIG inside the project.
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = config_dir.path().join("config.toml");
+        fs::write(&config, "[sandbox]\nallow_browser = true\n").unwrap();
+        let stderr = |flags: &[&str], config: Option<&Path>| {
+            let mut cmd = cplt_cmd();
+            if let Some(c) = config {
+                cmd.env("CPLT_CONFIG", c);
+            }
+            let out = cmd
+                .args(["--print-profile", "--project-dir"])
+                .arg(project.path())
+                .args(flags)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{err}");
+            err
+        };
+        let quiet = stderr(&[], None);
+        assert!(!quiet.contains("No effect on Linux"), "{quiet}");
+        // Nor does the sign-in hint suggest the flag this warns about.
+        let hint = stderr(&["--agent", "antigravity"], None);
+        assert!(hint.contains("copy the sign-in link"), "{hint}");
+        assert!(!hint.contains("--allow-browser"), "{hint}");
+        for (flags, config, want) in [
+            (&["--allow-clipboard"][..], None, "sandbox.deny_clipboard"),
+            (&["--allow-browser"][..], None, "sandbox.allow_browser"),
+            (&[][..], Some(config.as_path()), "sandbox.allow_browser"),
+        ] {
+            let err = stderr(flags, config);
+            assert!(
+                err.contains(&format!("No effect on Linux: {want}")),
+                "{err}"
+            );
+        }
+        // Nor may the launch summary list the inert setting as a grant.
+        for launch in [
+            &["--agent", "shell", "--", "-c", "true"][..],
+            &["exec", "--", "true"],
+        ] {
+            let out = cplt_cmd()
+                .args(["--yes", "--no-validate", "--no-quiet", "--verbose"])
+                .args(["--allow-browser", "--project-dir"])
+                .arg(project.path())
+                .args(launch)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{launch:?}: {err}");
+            assert!(err.contains("Project:"), "{launch:?}, no summary: {err}");
+            assert!(!err.contains("Browser:"), "{launch:?}: {err}");
+        }
     }
 
     // ── E2E project workflow tests ────────────────────────────────
@@ -3542,6 +3803,97 @@ print('BIND_OK')
             fs::read_to_string(h.join(".config/fish/config.fish")).unwrap(),
             "orig\n"
         );
+    }
+
+    /// Gradle daemon state from the host is never writable in the sandbox, and
+    /// bubblewrap hides its content, also under a user grant on `~/.gradle` and
+    /// for a relocated `GRADLE_USER_HOME`. Without bubblewrap the one warning
+    /// about a running host daemon says that it stays readable.
+    #[test]
+    fn host_gradle_daemon_state_is_hidden_under_bwrap() {
+        require_bwrap!();
+        // Not under /tmp, which bubblewrap replaces with a private tmpfs.
+        let home = tempfile::tempdir_in(crate::common::scratch_home()).unwrap();
+        let h = home.path().canonicalize().unwrap();
+        let project = h.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut daemon = Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .arg("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        for (guh, grant) in [
+            (".gradle", None),
+            (".gradle", Some(".gradle")),
+            ("work/sub/guh", Some("work")),
+        ] {
+            let gradle = h.join(guh);
+            for d in ["daemon/8", "caches"] {
+                fs::create_dir_all(gradle.join(d)).unwrap();
+                fs::write(gradle.join(d).join("state"), "SENTINEL").unwrap();
+            }
+            let log = format!("daemon/8/daemon-{}.out.log", daemon.id());
+            fs::write(gradle.join(log), "").unwrap();
+            let g = gradle.to_string_lossy().into_owned();
+            let run = |bwrap: &str, script: &str| {
+                let mut cmd = cplt_cmd();
+                crate::common::with_scratch_home(&mut cmd);
+                cmd.env("HOME", &h)
+                    .env("GRADLE_USER_HOME", &gradle)
+                    .args(["--yes", "--no-validate", "--agent", "shell"])
+                    .args(["--allow-localhost-any", bwrap, "--project-dir"])
+                    .arg(&project);
+                if let Some(tree) = grant {
+                    let tree = h.join(tree).to_string_lossy().into_owned();
+                    cmd.args(["--allow-read", &tree, "--allow-write", &tree]);
+                }
+                let out = cmd.args(["--", "-c", script]).output().unwrap();
+                (
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+            let case = format!("{guh} grant={grant:?}");
+            let (cache, _) = run("--use-bubblewrap", &format!("cat '{g}/caches/state'"));
+            assert!(cache.contains("SENTINEL"), "{case}: caches stay readable");
+            let (out, err) = run(
+                "--use-bubblewrap",
+                &format!(
+                    "cat '{g}/daemon/8/state' 2>&1; mv '{g}/daemon' '{g}/moved' 2>/dev/null \
+                     && echo MOVED; echo x > '{g}/daemon/new'; \
+                     mv \"$(dirname '{g}')\" '{g}/../../moved' 2>/dev/null && echo MOVED; true"
+                ),
+            );
+            assert!(
+                !out.contains("SENTINEL") && !out.contains("MOVED"),
+                "{case}: {out}"
+            );
+            assert!(
+                !gradle.join("daemon/new").exists(),
+                "{case}: reached the host"
+            );
+            let warnings = |err: &str| err.matches("daemon started outside cplt").count();
+            assert_eq!(warnings(&err), 1, "{case}: {err}");
+            assert!(!err.contains("is readable in this run"), "{case}: {err}");
+
+            let (_, err) = run(
+                "--no-bubblewrap",
+                &format!("echo x > '{g}/daemon/new'; true"),
+            );
+            assert_eq!(warnings(&err), 1, "{case}: {err}");
+            assert!(err.contains("is readable in this run"), "{case}: {err}");
+            let (_, err) = run("--print-profile", "true");
+            assert_eq!(warnings(&err), 0, "{case}: {err}");
+            if grant.is_none() {
+                assert!(
+                    !gradle.join("daemon/new").exists(),
+                    "{case}: no write grant"
+                );
+            }
+        }
+        let _ = daemon.kill();
+        let _ = daemon.wait();
     }
 
     /// An explicit grant on a login path is honoured, with a launch warning.
@@ -5141,6 +5493,28 @@ finally:
         );
     }
 
+    /// The git directory a `.git` file names gets the same binds when git
+    /// cannot read the repository.
+    #[test]
+    fn bwrap_protects_a_separate_git_dir_git_cannot_read() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "-q", "--separate-git-dir=.bare"]);
+        fs::remove_file(project.join(".bare/HEAD")).unwrap();
+        let (code, stdout, stderr) = run_sandboxed_with_flags(
+            &project,
+            &["--use-bubblewrap"],
+            "sh -c '(touch .bare/hooks/post-commit) 2>/dev/null && echo CREATED \
+             || echo CREATE-DENIED; echo \"ref: refs/heads/main\" > .bare/HEAD && echo REPAIRED'",
+        );
+        assert!(
+            code == 0 && stdout.contains("CREATE-DENIED") && stdout.contains("REPAIRED"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+        assert!(!project.join(".bare/hooks/post-commit").exists());
+    }
+
     /// Linux cannot pin a symlink, so a `core.hooksPath` through one inside a
     /// writable root refuses the launch.
     #[test]
@@ -6453,11 +6827,11 @@ finally:
     ) {
         let project = tempfile::Builder::new()
             .prefix(".cplt-envdeny-project-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create project");
         let home = tempfile::Builder::new()
             .prefix(".cplt-envdeny-home-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("create fake home");
         let target = std::fs::canonicalize(home.path()).unwrap().join(rel);
         std::fs::create_dir_all(&target).expect("create target dir");
@@ -6982,7 +7356,7 @@ PY"#;
 
     /// Inspect-only paths create nothing on the host: `--print-profile` with a
     /// file deny mask names the placeholder in the would-be scratch dir, but
-    /// leaves that dir, which lives in the agent-writable cache, untouched,
+    /// leaves that dir untouched,
     /// including a link already sitting at the placeholder name.
     #[test]
     fn print_profile_leaves_would_be_scratch_untouched() {

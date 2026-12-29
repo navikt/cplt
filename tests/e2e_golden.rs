@@ -71,13 +71,13 @@ fn require_sandbox_enforced() -> bool {
 fn launchable() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        let home = make_config_home("golden-probe");
+        let home_dir = make_config_home("golden-probe");
+        let home = home_dir.path().to_path_buf();
         let repo = temp_repo("navikt/probe");
         let (_, stderr, ok) = launch_agent(&home, repo.path());
         if !ok {
             eprintln!("golden-path probe launch failed:\n{stderr}");
         }
-        let _ = std::fs::remove_dir_all(&home);
         ok
     })
 }
@@ -143,7 +143,8 @@ fn config_show(home: &Path, repo: &Path) -> String {
 #[test]
 fn golden_empty_config_launch_and_show_agree_the_guards_are_on() {
     require_launch!();
-    let home = make_config_home("golden-truth-default");
+    let home_dir = make_config_home("golden-truth-default");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     let (_, stderr, ok) = launch_agent(&home, repo.path());
@@ -181,8 +182,6 @@ fn golden_empty_config_launch_and_show_agree_the_guards_are_on() {
             "`config show` must agree with the launch about {section}.mode:\n{show}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The other half of the table. A preset that turns the guards off must turn
@@ -191,7 +190,8 @@ fn golden_empty_config_launch_and_show_agree_the_guards_are_on() {
 #[test]
 fn golden_permissive_preset_launch_and_show_agree_the_guards_are_off() {
     require_launch!();
-    let home = make_config_home("golden-truth-permissive");
+    let home_dir = make_config_home("golden-truth-permissive");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     let (_, stderr, status) = launch(
@@ -222,8 +222,6 @@ fn golden_permissive_preset_launch_and_show_agree_the_guards_are_off() {
             "`config show` must agree with the launch that {section} is off:\n{show}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The negative assertion in the default test — "no degraded-mode marker" —
@@ -235,7 +233,8 @@ fn golden_permissive_preset_launch_and_show_agree_the_guards_are_off() {
 #[test]
 fn golden_warn_mode_is_marked_on_the_summary() {
     require_launch!();
-    let home = make_config_home("golden-warn");
+    let home_dir = make_config_home("golden-warn");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     for guard in ["gh_guard", "git_guard"] {
@@ -270,8 +269,6 @@ fn golden_warn_mode_is_marked_on_the_summary() {
             "`config show` must agree with the launch about {guard}.mode:\n{show}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -310,7 +307,8 @@ fn local_file(home: &Path) -> PathBuf {
 #[test]
 fn golden_local_layer_is_named_by_launch_show_and_get() {
     require_launch!();
-    let home = make_config_home("golden-local");
+    let home_dir = make_config_home("golden-local");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     let port = free_port().to_string();
@@ -355,8 +353,6 @@ fn golden_local_layer_is_named_by_launch_show_and_get() {
         stderr.contains("(local, this project only)"),
         "`config get` must say the answer came from the local layer:\n{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -376,10 +372,11 @@ fn golden_local_layer_is_named_by_launch_show_and_get() {
 #[test]
 fn golden_default_policy_pushes_a_feature_branch_and_refuses_the_default_one() {
     require_launch!();
-    let home = make_config_home("golden-push");
+    let home_dir = make_config_home("golden-push");
+    let home = home_dir.path().to_path_buf();
     // Inside the checkout: the sandbox denies process-exec under /private/tmp,
     // so the git that runs in the sandbox cannot live there.
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
 
     // What `protect_default_branch_only` protects is the *remote's* default
     // branch, which the guard reads from this ref — a repo built by `git init`
@@ -477,8 +474,6 @@ fn golden_default_policy_pushes_a_feature_branch_and_refuses_the_default_one() {
         .trim(),
         "the refused push must not have moved the remote's default branch"
     );
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `git push -u` printed `error: could not write config file .git/config:
@@ -492,8 +487,9 @@ fn golden_push_with_upstream_flag_succeeds_quietly() {
     if !cfg!(target_os = "macos") {
         return; // .git/config is writable on Linux; -u works there as is
     }
-    let home = make_config_home("golden-push-u");
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let home_dir = make_config_home("golden-push-u");
+    let home = home_dir.path().to_path_buf();
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let run = |args: &[&str]| assert!(common::git_ok(&work, args), "git {args:?}");
     run(&["push", "--quiet", "origin", "main"]);
     run(&[
@@ -546,19 +542,79 @@ fn golden_push_with_upstream_flag_succeeds_quietly() {
         "refs/heads/feature/push-u",
         "the upstream must be recorded after the session:\n{stderr}"
     );
+}
 
-    let _ = std::fs::remove_dir_all(&home);
+/// A `git push -u` the remote rejects leaves no upstream behind (#1143).
+#[test]
+fn golden_failed_push_with_upstream_flag_records_nothing() {
+    require_launch!();
+    if !cfg!(target_os = "macos") {
+        return; // .git/config is writable on Linux; -u works there as is
+    }
+    let home_dir = make_config_home("golden-push-u-fail");
+    let home = home_dir.path().to_path_buf();
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let run = |args: &[&str]| assert!(common::git_ok(&work, args), "git {args:?}");
+    run(&["push", "--quiet", "origin", "main"]);
+    run(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    run(&["checkout", "--quiet", "-b", "feature/push-u"]);
+    run(&["commit", "--quiet", "--allow-empty", "-m", "work"]);
+    // No write grant on the origin, so git itself fails the push.
+    let (_, stderr, status) = launch(
+        &home,
+        &work,
+        &[
+            "--yes",
+            "--no-validate",
+            "--no-quiet",
+            "exec",
+            "--",
+            "git",
+            "push",
+            "-u",
+            "origin",
+            "feature/push-u",
+        ],
+    );
+    assert!(!status.success(), "the push must fail:\n{stderr}");
+    assert!(
+        stderr.contains("pushing without -u"),
+        "the gate must have run the push:\n{stderr}"
+    );
+    assert!(
+        !common::git_ok(
+            &origin,
+            &["rev-parse", "--verify", "refs/heads/feature/push-u"]
+        ),
+        "the branch must not exist on the remote:\n{stderr}"
+    );
+    assert!(!stderr.contains("Recorded upstream"), "{stderr}");
+    let config = common::git_cmd(&work)
+        .args(["config", "--local", "--get-regexp", "^branch\\.feature"])
+        .output()
+        .expect("git should run");
+    assert!(
+        config.stdout.is_empty(),
+        "no tracking may be written: {}",
+        String::from_utf8_lossy(&config.stdout)
+    );
 }
 
 /// A repository with no `refs/remotes/origin/HEAD` (`git init` + `git remote
-/// add`) refused every push until the operator ran set-head outside the
-/// sandbox (navikt/copilot#1348). The launch now asks the remote, so a
-/// feature branch pushes and the default branch is still refused.
+/// add`) and a local-path remote: the launch asks only http(s) remotes, so
+/// every push fails closed and names the recovery. After `git remote set-head
+/// origin --auto` outside the sandbox, a feature branch pushes and the default
+/// branch is still refused.
 #[test]
-fn golden_missing_origin_head_is_asked_of_the_remote() {
+fn golden_missing_origin_head_on_local_remote_needs_set_head() {
     require_launch!();
-    let home = make_config_home("golden-no-origin-head");
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let home_dir = make_config_home("golden-no-origin-head");
+    let home = home_dir.path().to_path_buf();
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let run = |args: &[&str]| assert!(common::git_ok(&work, args), "git {args:?}");
     run(&["push", "--quiet", "origin", "main"]);
     run(&["checkout", "--quiet", "-b", "feature/no-head"]);
@@ -584,10 +640,21 @@ fn golden_missing_origin_head_is_asked_of_the_remote() {
         launch(&home, &work, &args)
     };
     let (_, stderr, status) = push("feature/no-head");
+    common::assert_refused(&stderr, status.success(), "could not be determined");
     assert!(
-        !stderr.contains("could be captured at launch"),
-        "the remote's HEAD must have been captured:\n{stderr}"
+        stderr.contains("git remote set-head origin --auto"),
+        "the refusal must name the recovery:\n{stderr}"
     );
+    assert!(
+        !common::git_ok(
+            &work,
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]
+        ),
+        "a local remote must not be asked for its HEAD"
+    );
+
+    run(&["remote", "set-head", "origin", "--auto"]);
+    let (_, stderr, status) = push("feature/no-head");
     assert!(
         status.success(),
         "a feature-branch push must work:\n{stderr}"
@@ -599,8 +666,6 @@ fn golden_missing_origin_head_is_asked_of_the_remote() {
 
     let (_, stderr, status) = push("main");
     common::assert_refused(&stderr, status.success(), "default branch");
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -810,7 +875,8 @@ fn check_keys(keys: &[cplt::config::ConfigKeyInfo]) -> (Vec<String>, Vec<String>
             continue;
         }
         for value in candidates(&dotted, info.value_type, &scratch()) {
-            let home = make_config_home("golden-set");
+            let home_dir = make_config_home("golden-set");
+            let home = home_dir.path().to_path_buf();
             let repo = temp_repo("navikt/spleis");
             // Resolved here rather than in `candidates`: the value has to name
             // a repository inside *this* iteration's launch repo, which does
@@ -872,7 +938,6 @@ fn check_keys(keys: &[cplt::config::ConfigKeyInfo]) -> (Vec<String>, Vec<String>
                     "{dotted} = {value}: `config set` refused with an empty message"
                 );
             }
-            let _ = std::fs::remove_dir_all(&home);
         }
     }
     (failures, launched)
@@ -918,7 +983,8 @@ fn indent(text: &str) -> String {
 #[test]
 fn golden_env_denial_names_the_nais_bootstrap_it_detected() {
     require_launch!();
-    let home = make_config_home("golden-nais");
+    let home_dir = make_config_home("golden-nais");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/familie-ba-sak");
     std::fs::write(
         repo.path().join("hentEnv.sh"),
@@ -945,7 +1011,8 @@ fn golden_env_denial_names_the_nais_bootstrap_it_detected() {
     );
 
     // The other half: an ordinary repo gets none of it.
-    let plain_home = make_config_home("golden-nais-plain");
+    let plain_home_dir = make_config_home("golden-nais-plain");
+    let plain_home = plain_home_dir.path().to_path_buf();
     let plain = temp_repo("navikt/plain");
     let (_, plain_err, ok) = launch_agent(&plain_home, plain.path());
     assert!(ok, "the control launch must succeed:\n{plain_err}");
@@ -953,9 +1020,6 @@ fn golden_env_denial_names_the_nais_bootstrap_it_detected() {
         !plain_err.contains("sandbox.allow_env_files"),
         "a repo with no bootstrap shape must not be told about one:\n{plain_err}"
     );
-
-    let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_dir_all(&plain_home);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -974,8 +1038,9 @@ fn golden_env_denial_names_the_nais_bootstrap_it_detected() {
 #[test]
 fn golden_check_exec_agrees_with_the_launch_in_both_modes() {
     require_launch!();
-    let home = make_config_home("golden-check");
-    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let home_dir = make_config_home("golden-check");
+    let home = home_dir.path().to_path_buf();
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
 
     let run = |args: &[&str]| {
         let out = common::git_cmd(&work)
@@ -1121,8 +1186,6 @@ fn golden_check_exec_agrees_with_the_launch_in_both_modes() {
         "warn mode does not enforce, so the push must have reached the remote — \
          if it did not, `check exec` is now wrong in the other direction:\n{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Copilot review on #1124: doctor lists the opener hosts only when a launch
@@ -1131,7 +1194,8 @@ fn golden_check_exec_agrees_with_the_launch_in_both_modes() {
 #[test]
 #[cfg(target_os = "macos")]
 fn golden_doctor_reports_the_opener_off_when_preferences_are_writable() {
-    let home = make_config_home("golden-doctor-opener");
+    let home_dir = make_config_home("golden-doctor-opener");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/probe");
     let prefs = home.join("Library/Preferences");
     std::fs::create_dir_all(&prefs).unwrap();
@@ -1150,7 +1214,6 @@ fn golden_doctor_reports_the_opener_off_when_preferences_are_writable() {
     );
     assert!(out.contains("browser opener off"), "{out}{err}");
     assert!(!out.contains("browser opener may open"), "{out}{err}");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `cplt check exec "gh pr merge 1"` (one quoted word) said "not specifically
@@ -1158,7 +1221,8 @@ fn golden_doctor_reports_the_opener_off_when_preferences_are_writable() {
 /// all (navikt/copilot#1348). Both now give the launch's answer.
 #[test]
 fn golden_doctor_and_quoted_check_exec_give_the_launch_verdicts() {
-    let home = make_config_home("golden-doctor-guards");
+    let home_dir = make_config_home("golden-doctor-guards");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/probe");
 
     let (out, err, status) = launch(&home, repo.path(), &["check", "exec", "gh pr merge 1"]);
@@ -1197,7 +1261,6 @@ fn golden_doctor_and_quoted_check_exec_give_the_launch_verdicts() {
             "doctor must print `{want}`:\n{out}{err}"
         );
     }
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Both guards install themselves through a PATH shim in the scratch dir, so
@@ -1209,7 +1272,8 @@ fn golden_doctor_and_quoted_check_exec_give_the_launch_verdicts() {
 #[test]
 fn golden_check_exec_knows_the_guards_need_a_scratch_dir() {
     require_launch!();
-    let home = make_config_home("golden-noscratch");
+    let home_dir = make_config_home("golden-noscratch");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     let (_, stderr, status) = launch(
@@ -1252,8 +1316,6 @@ fn golden_check_exec_knows_the_guards_need_a_scratch_dir() {
             "and must say why, so the operator can put the guard back:\n{check}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1268,7 +1330,8 @@ fn golden_check_exec_knows_the_guards_need_a_scratch_dir() {
 #[test]
 fn golden_untrusted_repo_config_is_announced_inert_then_applied() {
     require_launch!();
-    let home = make_config_home("golden-trust");
+    let home_dir = make_config_home("golden-trust");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     // From git HEAD, not the working tree — so it has to be committed.
@@ -1366,8 +1429,6 @@ fn golden_untrusted_repo_config_is_announced_inert_then_applied() {
         stderr.contains("Localhost:     all ports"),
         "after approval the proposal must actually apply:\n{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A teammate reviews a proposal with `cplt trust` and approves it with the
@@ -1375,7 +1436,8 @@ fn golden_untrusted_repo_config_is_announced_inert_then_applied() {
 /// and an approval must refuse a proposal that changed after it was shown.
 #[test]
 fn golden_trust_shows_every_value_and_pins_accept_to_what_was_shown() {
-    let home = make_config_home("golden-trust-values");
+    let home_dir = make_config_home("golden-trust-values");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
     let commit = |toml: &str| {
         std::fs::write(repo.path().join(".cplt.toml"), toml).expect("write .cplt.toml");
@@ -1463,8 +1525,6 @@ fn golden_trust_shows_every_value_and_pins_accept_to_what_was_shown() {
             "`accept --all` must show {value}:\n{so}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1500,7 +1560,8 @@ fn golden_awkward_repository_states_still_launch() {
         &["commit", "--quiet", "--allow-empty", "-m", "init"],
     );
 
-    let home = make_config_home("golden-noremote");
+    let home_dir = make_config_home("golden-noremote");
+    let home = home_dir.path().to_path_buf();
     let (_, stderr, ok) = launch_agent(&home, bare.path());
     assert!(
         ok,
@@ -1527,7 +1588,8 @@ fn golden_awkward_repository_states_still_launch() {
         &["checkout", "--quiet", "--detach", "HEAD"],
     );
 
-    let detached_home = make_config_home("golden-detached");
+    let detached_home_dir = make_config_home("golden-detached");
+    let detached_home = detached_home_dir.path().to_path_buf();
     let (_, stderr, ok) = launch_agent(&detached_home, detached.path());
     assert!(
         ok,
@@ -1548,17 +1610,14 @@ fn golden_awkward_repository_states_still_launch() {
     std::fs::write(dirty.path().join("notes.txt"), "work in progress\n")
         .expect("write a dirty file");
 
-    let dirty_home = make_config_home("golden-dirty");
+    let dirty_home_dir = make_config_home("golden-dirty");
+    let dirty_home = dirty_home_dir.path().to_path_buf();
     let (_, stderr, ok) = launch_agent(&dirty_home, dirty.path());
     assert!(
         ok,
         "uncommitted changes must not stop a launch — that is the state an \
          agent is usually asked to work in:\n{stderr}"
     );
-
-    for h in [&home, &detached_home, &dirty_home] {
-        let _ = std::fs::remove_dir_all(h);
-    }
 }
 
 /// `cplt exec` always builds the Shell profile, whatever `--agent` says. That
@@ -1572,7 +1631,8 @@ fn golden_awkward_repository_states_still_launch() {
 #[test]
 fn golden_exec_says_when_it_ignores_the_requested_agent() {
     require_launch!();
-    let home = make_config_home("golden-agent");
+    let home_dir = make_config_home("golden-agent");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/spleis");
 
     let exec_with = |args: &[&str]| {
@@ -1609,8 +1669,6 @@ fn golden_exec_says_when_it_ignores_the_requested_agent() {
             "no warning is owed for {args:?}:\n{stderr}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A named repository is in the gh scope set, and `check exec` has to know it.
@@ -1624,7 +1682,8 @@ fn golden_exec_says_when_it_ignores_the_requested_agent() {
 #[test]
 fn golden_check_exec_knows_about_named_repositories() {
     require_launch!();
-    let home = make_config_home("golden-scope");
+    let home_dir = make_config_home("golden-scope");
+    let home = home_dir.path().to_path_buf();
     let umbrella = temp_repo("navikt/min-arbeidsflate");
 
     // Two real repositories inside the launch repository — the shape a
@@ -1687,8 +1746,6 @@ fn golden_check_exec_knows_about_named_repositories() {
         unrelated.contains("navikt/other: BLOCKED"),
         "a repository that was never named must still be refused:\n{unrelated}"
     );
-
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `cplt doctor` reports what the launch would refuse or ignore, instead of
@@ -1696,7 +1753,8 @@ fn golden_check_exec_knows_about_named_repositories() {
 /// launch (#602), and a `[sandbox]` key in `.cplt.toml` is ignored.
 #[test]
 fn golden_doctor_reports_launch_refusals_and_ignored_repo_keys() {
-    let home = make_config_home("golden-doctor-refusals");
+    let home_dir = make_config_home("golden-doctor-refusals");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/probe");
     let cfg = home.join(".config/cplt");
     std::fs::create_dir_all(&cfg).unwrap();
@@ -1733,7 +1791,6 @@ fn golden_doctor_reports_launch_refusals_and_ignored_repo_keys() {
             "doctor must print `{want}`:\n{out}{err}"
         );
     }
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 fn assert_no_existing_config_nudges(out: &str, err: &str) {
@@ -1753,7 +1810,8 @@ fn assert_no_existing_config_nudges(out: &str, err: &str) {
 /// still get them.
 #[test]
 fn golden_doctor_new_user_gets_one_config_init_pointer() {
-    let home = make_config_home("golden-doctor-new-user");
+    let home_dir = make_config_home("golden-doctor-new-user");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/probe");
 
     let (out, err, _) = launch(&home, repo.path(), &["--with-proxy", "doctor"]);
@@ -1775,7 +1833,6 @@ fn golden_doctor_new_user_gets_one_config_init_pointer() {
         out.contains("proxy.inject_github_token is not set"),
         "an existing config keeps its nudge as a warning:\n{out}{err}"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// #1010: a user with only a `--local` config (for example from `cplt link` or
@@ -1784,7 +1841,8 @@ fn golden_doctor_new_user_gets_one_config_init_pointer() {
 /// nudges, while acknowledging that a local layer is present.
 #[test]
 fn golden_doctor_local_only_config_still_points_to_config_init() {
-    let home = make_config_home("golden-doctor-local-only");
+    let home_dir = make_config_home("golden-doctor-local-only");
+    let home = home_dir.path().to_path_buf();
     let repo = temp_repo("navikt/probe");
 
     let (_, set_err, set_status) = launch(
@@ -1824,7 +1882,6 @@ fn golden_doctor_local_only_config_still_points_to_config_init() {
         out.contains("proxy.inject_github_token is not set"),
         "an existing user config gets its per-key nudges:\n{out}{err}"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ════════════════════════════════════════════════════════════════════

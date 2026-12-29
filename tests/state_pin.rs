@@ -59,7 +59,8 @@ fn e2e_planted_launch_state_is_never_touched_before_the_refusal() {
     use std::time::{Duration, Instant};
 
     for kind in ["fifo", "symlink"] {
-        let home = std::fs::canonicalize(common::make_config_home("state-order")).unwrap();
+        let home_dir = common::make_config_home("state-order");
+        let home = std::fs::canonicalize(home_dir.path()).unwrap();
         let granted = home.join("granted");
         let legacy_target = granted.join("legacy");
         std::fs::create_dir_all(legacy_target.join("launch")).unwrap();
@@ -123,7 +124,6 @@ fn e2e_planted_launch_state_is_never_touched_before_the_refusal() {
             "keep",
             "{kind}"
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 }
 
@@ -134,7 +134,8 @@ fn e2e_planted_launch_state_is_never_touched_before_the_refusal() {
 /// policy-level check itself.)
 #[test]
 fn e2e_policy_refusal_prunes_nothing() {
-    let home = std::fs::canonicalize(common::make_config_home("policy-refusal")).unwrap();
+    let home_dir = common::make_config_home("policy-refusal");
+    let home = std::fs::canonicalize(home_dir.path()).unwrap();
     let account = home.join("account");
     std::fs::create_dir_all(account.join(".config/cplt/managed.d")).unwrap();
     let launch = home.join(".config/cplt/launch");
@@ -178,5 +179,4 @@ fn e2e_policy_refusal_prunes_nothing() {
         marker.exists(),
         "a refused launch must not prune launch records"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }

@@ -431,6 +431,8 @@ That check has two limits, both deliberate. It keys on the *default* automount r
 
 **Keep the project in the Linux filesystem.** Work in `~/src/...` inside the distro rather than `/mnt/c/Users/...`. Microsoft's own guidance is that cross-OS file access is markedly slower, and `/mnt/c` is served over 9p by default as of WSL 2.9.x (virtiofs is opt-in via `[wsl2] virtiofs=true`). More to the point, we have not verified how Landlock enforces rules on that mount. The kernel documents no exclusion for network- or FUSE-backed filesystems, only pipes, sockets and nsfs, and Landlock's own test suite exercises 9p and FUSE, so we expect it to work. Nobody here has confirmed it. Treat a project under `/mnt/c` as unproven rather than supported.
 
+**Windows programs.** With Bubblewrap active, cplt hides the WSL interop socket, so an `.exe` run from the sandbox fails. Without it, an agent can run them outside the sandbox as your Windows user, so install Bubblewrap on WSL2 ([known impacts](docs/known-impacts.md#windows-programs-do-not-start-from-the-sandbox-wsl2)).
+
 **Bubblewrap.** Ubuntu 23.10+ blocks unprivileged user namespaces through `kernel.apparmor_restrict_unprivileged_userns`, which breaks `bwrap`. That sysctl comes from an Ubuntu kernel patch that is absent from the Microsoft kernel, so the optional Bubblewrap layer is expected to work on Ubuntu-under-WSL2. That is inference from the kernel source, not something we have run. If `bwrap` fails there, please say so in [#189](https://github.com/navikt/cplt/issues/189). cplt's own seccomp filter is a plain `PR_SET_SECCOMP` BPF program, which stacks on top of the filter WSL installs in every process.
 
 **Reporting a problem.** Paste the output of `cplt doctor`. It shows the kernel, the Landlock ABI and whether Bubblewrap is active or why not, with your home directory written as `~` and a Windows profile as `/mnt/<drive>/Users/~`. `cplt doctor --verbose` adds the effective `allow.read`, `allow.write` and `deny.paths` grants and the tools cplt found, but prints absolute paths, so check it before you paste it anywhere public. It also warns about a project under `/mnt/<drive>/` and about a grant on `/dev` without Bubblewrap, which re-exposes the terminals of your other windows ([known impacts](docs/known-impacts.md#terminal-devices-and-allocating-a-pty)).
@@ -489,6 +491,27 @@ Same pattern mise, direnv, and starship use.
 **Why an alias instead of a symlink?** cplt and Copilot CLI install into the same Homebrew bin directory (`/opt/homebrew/bin/`), and only one file named `copilot` can live there, so a symlink would conflict. An alias sidesteps that. The real `copilot` binary stays in PATH where cplt can find and wrap it, and the alias redirects your command.
 
 > **Note:** cplt refuses to nest. If it detects that it is already running inside a sandbox (via the `__CPLT_WRAPPED` environment variable), it will not launch again. Read-only subcommands such as `--print-profile` and `cplt doctor` still work inside an existing sandbox.
+
+### Supervised launches
+
+Pass `--supervisor-fd=<fd>` before `--`, or use
+`cplt --supervisor-fd=<fd> exec -- <cmd>`. This requires a session without a
+controlling terminal. The existing launch confirmation rules still apply.
+Inspection and other non-launch commands reject the flag.
+
+Transfer the read end of an anonymous pipe on fd 3 or higher. Keep the sole
+writer in the caller, close-on-exec, and close all other copies. cplt discards
+bytes and stops on EOF. For a named FIFO, open the sole writer before handoff,
+prevent anyone from reopening it, and unlink the FIFO once both ends are open
+if possible.
+
+When caller loss wins, cplt exits `143`. It sends `SIGTERM` to its direct
+sandbox child if still live, then `SIGKILL` if that child is still live after
+two seconds. If the child retires first, cplt keeps its result. Descendants
+can survive on Seatbelt and plain Landlock ([#1339](https://github.com/navikt/cplt/issues/1339)).
+
+On caller loss, cplt writes a requested [session summary](docs/configuration.md#session-summary-for-a-wrapper-cplt_session_summary)
+only if it has already validated the target against the sandbox's write grants.
 
 ### PATH shims (opt-in)
 
@@ -606,7 +629,7 @@ Variables cplt itself reads:
 | `--allow-tmp-exec` | ⚠️ Dangerous. Allow exec from system temp dirs (`/private/tmp`, `/private/var/folders`). Prefer the scratch dir |
 | `--allow-cache-exec <SUBDIR>` | Allow exec from one `~/Library/Caches/<SUBDIR>`. Repeatable. For tools that cache compiled binaries there, such as Playwright and pnpm dlx |
 | `--allow-cache-exec-any` | ⚠️ Dangerous. Allow exec from all of `~/Library/Caches`. Prefer `--allow-cache-exec <SUBDIR>` |
-| `--allow-browser` | ⚠️ Dangerous. **With this on, the agent can launch any application on your machine outside the sandbox.** The grant is Launch Services, not a browser: launchd starts the target **outside** the Seatbelt profile, so `open -a Terminal /tmp/x.sh` runs unsandboxed. This **cannot be scoped to URLs** — SBPL's `lsopen` takes no filter, and the grant is reachable through `LSOpenCFURLRef()` without the `open` binary at all, so no wrapper can narrow it ([#251](https://github.com/navikt/cplt/issues/251), and [docs/security.md](docs/security.md#--allow-browser-is-a-sandbox-escape-and-cannot-be-scoped)). Only turn it on while a sign-in prompt is actually on screen (MCP server OAuth, re-auth), then turn it back off. Off by default |
+| `--allow-browser` | ⚠️ Dangerous. **With this on, the agent can launch any application on your machine outside the sandbox.** The grant is Launch Services, not a browser: launchd starts the target **outside** the Seatbelt profile, so `open -a Terminal /tmp/x.sh` runs unsandboxed. This **cannot be scoped to URLs** — SBPL's `lsopen` takes no filter, and the grant is reachable through `LSOpenCFURLRef()` without the `open` binary at all, so no wrapper can narrow it ([#251](https://github.com/navikt/cplt/issues/251), and [docs/security.md](docs/security.md#--allow-browser-is-a-sandbox-escape-and-cannot-be-scoped)). Only turn it on while a sign-in prompt is actually on screen (MCP server OAuth, re-auth), then turn it back off. Off by default. No effect on Linux |
 | `--deny-clipboard` | Block the agent from reading or writing the macOS clipboard (`pbpaste`/`pbcopy`) by denying the `com.apple.pasteboard` Mach service. Every other Mach service (Keychain, DNS, Security framework) is unaffected. **On by default** — this flag restates the default |
 | `--allow-clipboard` | Give the agent back the macOS clipboard, which cplt denies by default. Equivalent to `sandbox.deny_clipboard = false` |
 | `--use-bubblewrap` | Linux only. Require the bubblewrap namespace layer (PID, mount, IPC, UTS, cgroup, user namespaces plus a private `/tmp`) on top of Landlock and seccomp. Errors out if `bwrap` is missing. Auto-detected when neither flag is given |
@@ -646,6 +669,7 @@ The default output is written to be pasted into an issue. `--verbose` prints abs
 | --- | --- |
 | `--doctor` | **Deprecated.** Use the `cplt doctor` subcommand instead |
 | `--print-profile` | Print the generated sandbox profile (SBPL) and exit |
+| `--supervisor-fd=<fd>` | Stop a headless launch when the caller closes its pipe writer. Also works before `exec`; see [supervised launches](#supervised-launches) |
 | `--show-denials` | Stream macOS sandbox denial logs in real time |
 | `--no-validate` | Skip the startup check that verifies sandbox restrictions are active |
 | `-y, --yes` | Skip the interactive confirmation prompt. On a TTY cplt asks only on the first launch in a project and when the profile changed since the last confirmed launch; with `--quiet` it asks every time, since the table is hidden. Required when stdin is not a TTY, so CI and scripts need it. Also `sandbox.yes = true` in config (`cplt config set sandbox.yes true`), which skips the prompt on every launch; `--no-yes` brings it back for one run |
@@ -704,7 +728,7 @@ Pick one with `--agent <name>`, or make it the default with `cplt config set san
 - **Pi, Claude Code, goose, and DeepSeek Harness are never auto-detected.** `pi` and `dsh` are generic binary names that could collide with something else on your machine, and Claude Code has to be chosen on purpose.
 - **Third-party API keys are opt-in.** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and the Bedrock/Vertex routing vars (`CLAUDE_CODE_USE_BEDROCK`, `AWS_BEARER_TOKEN_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_VERTEX_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`) never pass through unless you name them with `--pass-env`.
 - **Subscription auth needs no env var.** OpenCode's `/connect` device flow stores its token in `~/.local/share/opencode/auth.json`, and Claude Code's OAuth token lives in `~/.claude` (`.credentials.json` on Linux) or the macOS Keychain. Both are reachable inside the sandbox, so cplt does not nag about a missing API key for either.
-- **OAuth browser flows need `--allow-browser`** when a sign-in prompt appears. That covers Antigravity; every other agent here uses a device flow that prints a code and a URL and needs no browser. The flag lets the agent launch any application outside the sandbox and cannot be narrowed to URLs, so turn it on for the sign-in and off again — see the [flag table](#sandbox-toggles) and [docs/security.md](docs/security.md#--allow-browser-is-a-sandbox-escape-and-cannot-be-scoped).
+- **On macOS, OAuth browser flows need `--allow-browser`** when a sign-in prompt appears. That covers Antigravity; every other agent here uses a device flow that prints a code and a URL and needs no browser. The flag lets the agent launch any application outside the sandbox and cannot be narrowed to URLs, so turn it on for the sign-in and off again — see the [flag table](#sandbox-toggles) and [docs/security.md](docs/security.md#--allow-browser-is-a-sandbox-escape-and-cannot-be-scoped). On Linux the flag has no effect: copy the sign-in link into your browser.
 - **Claude Code auto-update is disabled** with `DISABLE_AUTOUPDATER=1`. Claude Code has no `--no-auto-update` flag, self-updating inside the sandbox is a persistence vector, and it would fail against read-only install paths anyway.
 - **`CLAUDE_CONFIG_DIR` is honored.** When it is set, cplt grants that directory instead of `~/.claude` and passes the variable through, so a relocated config root keeps working.
 - OpenCode is [an officially supported Copilot client](https://github.blog/changelog/2026-01-16-github-copilot-now-supports-opencode/), so your existing Copilot subscription works with `/connect` inside OpenCode.

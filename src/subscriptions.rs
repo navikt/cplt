@@ -282,7 +282,7 @@ fn curl_fetch_inner(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
 }
 
 /// Compute the lowercase-hex SHA256 of `bytes`.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher
@@ -347,7 +347,8 @@ pub fn load_cached_domains(set: &SubscriptionSet) -> Vec<String> {
     let mut domains: Vec<String> = Vec::new();
     for sub in &set.blocklists {
         let path = cache_path(&set.cache_dir, &sub.url);
-        // ~/.cache/cplt is agent-writable: no FIFO, symlink or huge file.
+        // The unsandboxed parent reads this, and a broad write grant can cover
+        // the config dir: no FIFO, symlink or huge file.
         if let Ok(Some(contents)) = crate::untrusted::read_untrusted(&path, MAX_FETCH_BYTES) {
             domains.extend(parse_subscription(&contents, &sub.url));
         }

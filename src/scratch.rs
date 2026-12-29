@@ -9,9 +9,9 @@
 //! The scratch directory provides a controlled alternative: a per-session
 //! directory with write+exec permissions, cleaned up automatically on exit.
 //!
-//! Location varies by platform:
-//! - macOS: `~/Library/Caches/cplt/tmp/{session-id}/`
-//! - Linux: `~/.cache/cplt/tmp/{session-id}/`
+//! Location: `~/.cplt-scratch/{session-id}/`. A directory of its own in the
+//! home dir, because no default grant makes it writable to a session; the
+//! cache trees older versions used are.
 //!
 //! Each session gets a UUID subdirectory for isolation.
 
@@ -24,14 +24,17 @@ use crate::ui;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Base directory for scratch dirs, relative to $HOME.
-#[cfg(target_os = "macos")]
-const SCRATCH_BASE: &str = "Library/Caches/cplt/tmp";
+/// Base directory for scratch dirs, relative to $HOME. Must stay outside every
+/// tree a session can write by default: only the session's own subdirectory is
+/// granted, so one session cannot change another's.
+const SCRATCH_BASE: &str = ".cplt-scratch";
 
-/// Base directory for scratch dirs, relative to $HOME.
-/// Uses `~/.cache` (does not read `$XDG_CACHE_HOME` — sandbox env is filtered).
+/// Where older versions put scratch dirs. Still cleaned up, and still treated
+/// as writable to a session, because the cache grants cover it.
+#[cfg(target_os = "macos")]
+const LEGACY_SCRATCH_BASE: &str = "Library/Caches/cplt/tmp";
 #[cfg(not(target_os = "macos"))]
-const SCRATCH_BASE: &str = ".cache/cplt/tmp";
+const LEGACY_SCRATCH_BASE: &str = ".cache/cplt/tmp";
 
 /// Maximum age for stale scratch dirs before garbage collection.
 const STALE_AGE: Duration = Duration::from_hours(24);
@@ -180,7 +183,7 @@ impl PnpmShadowDir {
         create_secure_dir(&session_dir, "pnpm shadow dir")?;
         let identity = secure_dir_identity(&session_dir, "pnpm shadow dir")?;
         let shadow = session_dir.join("pnpm");
-        if let Err(error) = copy_executable(&source.file, &shadow) {
+        if let Err(error) = place_pnpm_shadow(&canonical_base, &source.file, &shadow) {
             let _ = std::fs::remove_dir_all(&session_dir);
             return Err(error);
         }
@@ -326,21 +329,28 @@ pub fn ensure_pnpm_package_manager_stores(
             }
         }
         let store = canonical_root.join("package-manager-store");
-        match store.symlink_metadata() {
+        let metadata = match store.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&store) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                        return Err(format!(
+                            "Cannot create pnpm package-manager-store {}: {e}",
+                            store.display()
+                        ));
+                    }
+                    // Inspected again: another launch may have made it first.
+                    _ => store.symlink_metadata(),
+                }
+            }
+            inspected => inspected,
+        };
+        match metadata {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => {
                 return Err(format!(
                     "pnpm package-manager-store {} must be a real directory",
                     store.display()
                 ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&store).map_err(|e| {
-                    format!(
-                        "Cannot create pnpm package-manager-store {}: {e}",
-                        store.display()
-                    )
-                })?;
             }
             Err(error) => {
                 return Err(format!(
@@ -353,22 +363,298 @@ pub fn ensure_pnpm_package_manager_stores(
     Ok(())
 }
 
-fn copy_executable(mut source: &std::fs::File, destination: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+/// Cached shadow copies, one per source identity, under the shadow base.
+/// Sessions get their own name for the copy, so dropping one session never
+/// removes a copy another session runs.
+const PNPM_SHADOW_CACHE: &str = "cache";
 
-    let mut destination_file = std::fs::OpenOptions::new()
+/// Identity of the store binary a cached copy was made from. The store is
+/// agent-writable and `utimes` can reset mtime, but every write moves ctime,
+/// which the agent cannot set, so a changed binary never matches an old key.
+fn pnpm_shadow_cache_key(meta: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}-{}-{}-{}.{}-{}.{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    )
+}
+
+/// Put a read-only copy of `source` at `destination`, reusing the cached copy
+/// for the same source identity. Runs under the shadow base lock.
+///
+/// The cache entry is a plain copy of the store binary, never a clone: a clone
+/// would inherit the agent-set BSD flags, xattrs and mtime of the store file.
+/// It is written under a temp name, fsynced, renamed into place, and the cache
+/// dir fsynced, so a crash never publishes a torn file under the key. It is
+/// reused only while it is a plain 0500 file of ours with the source's size.
+fn place_pnpm_shadow(
+    base: &Path,
+    source: &std::fs::File,
+    destination: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = source
+        .metadata()
+        .map_err(|e| format!("Cannot inspect pnpm store binary: {e}"))?;
+    if !pnpm_shadow_cache_is_protected() {
+        return copy_executable(source, destination);
+    }
+    let key = pnpm_shadow_cache_key(&meta);
+    let cache_dir = base.join(PNPM_SHADOW_CACHE);
+    match cache_dir.symlink_metadata() {
+        Ok(_) => validate_dir_safety(&cache_dir, "pnpm shadow cache")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_secure_dir(&cache_dir, "pnpm shadow cache")?;
+        }
+        Err(error) => {
+            return Err(format!(
+                "Cannot inspect pnpm shadow cache {}: {error}",
+                cache_dir.display()
+            ));
+        }
+    }
+    gc_pnpm_shadow_cache(&cache_dir, &key);
+    let cached = cache_dir.join(&key);
+    let reusable = |file: &std::fs::File| {
+        file.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.len() == meta.len()
+                && m.uid() == unsafe { libc::getuid() }
+                && m.mode() & 0o7777 == 0o500
+        })
+    };
+    let cached_file = match open_no_symlinks(&cached) {
+        Ok(file) if reusable(&file) => file,
+        _ => {
+            // A torn, foreign or planted entry is replaced, never trusted.
+            // `remove_file` unlinks a symlink itself, not its target.
+            let _ = std::fs::remove_file(&cached);
+            let tmp = cache_dir.join(format!("{key}.tmp.{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            let written = copy_executable(source, &tmp)
+                .and_then(|()| open_no_symlinks(&tmp).map_err(|e| e.to_string()));
+            let file = match written {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(error);
+                }
+            };
+            #[cfg(test)]
+            if let Some(path) = CHANGE_SOURCE_AFTER_COPY.with(std::cell::RefCell::take) {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                f.write_all(b"grown").unwrap();
+            }
+            // The store changed during the copy, size included: the copy
+            // serves this session only and is never cached under the key.
+            let changed = source
+                .metadata()
+                .map_or(true, |now| pnpm_shadow_cache_key(&now) != key);
+            if changed {
+                let placed = clone_or_copy_executable(&file, destination).map(drop);
+                let _ = std::fs::remove_file(&tmp);
+                return placed;
+            }
+            let published = if reusable(&file) {
+                sync_pnpm_shadow(&file, &tmp)
+            } else {
+                Err("pnpm shadow copy is incomplete".to_owned())
+            }
+            .and_then(|()| {
+                std::fs::rename(&tmp, &cached)
+                    .map_err(|e| format!("Cannot store pnpm shadow copy {}: {e}", cached.display()))
+            });
+            if let Err(error) = published {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+            // The entry is complete and synced; a lost rename only costs a
+            // fresh copy next launch.
+            if let Err(error) = std::fs::File::open(&cache_dir)
+                .map_err(|e| e.to_string())
+                .and_then(|dir| sync_pnpm_shadow(&dir, &cache_dir))
+            {
+                eprintln!("Warning: cannot sync pnpm shadow cache: {error}");
+            }
+            file
+        }
+    };
+    // Every session gets its own inode. A shared one would let one session
+    // chmod, utimes or (before Landlock ABI v3) truncate it under the others,
+    // and Seatbelt could resolve it to the cache path, which has no exec grant.
+    clone_or_copy_executable(&cached_file, destination).map(drop)
+}
+
+/// Whether the sandbox stops the agent from rewriting a cache entry in place.
+/// Landlock never mediates chmod, and truncate only from ABI v3, so below v3
+/// an agent could chmod the predictable entry, truncate and re-extend it, and
+/// restore 0500 for later sessions to reuse. There every session copies
+/// afresh. An unknown ABI counts as unprotected. bubblewrap is not relied on.
+fn pnpm_shadow_cache_is_protected() -> bool {
+    // Test seam: the ABI to assume, 0 meaning unknown.
+    #[cfg(test)]
+    if let Some(abi) = LANDLOCK_ABI.with(std::cell::Cell::get) {
+        return abi >= 3;
+    }
+    #[cfg(target_os = "linux")]
+    return crate::sandbox::available_abi_version().is_some_and(|v| v >= 3);
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// Drop cached copies for other source identities once they are a day old.
+/// Sessions hold their own clone or copy, so removing a cache entry never touches a running session.
+fn gc_pnpm_shadow_cache(cache_dir: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        if entry.file_name().to_str() == Some(keep) {
+            continue;
+        }
+        let stale = entry
+            .path()
+            .symlink_metadata()
+            .ok()
+            .filter(|m| !m.is_dir())
+            .and_then(|m| m.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn sync_pnpm_shadow(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    SYNCS.with(|n| n.set(n.get() + 1));
+    file.sync_all()
+        .map_err(|e| format!("Cannot sync pnpm shadow {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CLONE_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static LANDLOCK_ABI: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static CHANGE_SOURCE_AFTER_COPY: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Clone `source` (a cplt-owned cache entry, never the store) to a new 0500
+/// file at `destination` where the filesystem can (APFS, Btrfs, XFS), else
+/// copy it. Returns whether it cloned.
+fn clone_or_copy_executable(source: &std::fs::File, destination: &Path) -> Result<bool, String> {
+    let cloned = clone_or_fill(source, destination)?;
+    // One chmod for every path: clone, reflink and copy alike.
+    set_executable_mode(destination).map(|()| cloned)
+}
+
+fn clone_or_fill(source: &std::fs::File, destination: &Path) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+
+    // Test seam: an errno the clone call reports instead of running.
+    #[cfg(test)]
+    let forced = CLONE_ERRNO.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let forced = 0;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_dest = std::ffi::CString::new(destination.as_os_str().as_bytes())
+            .map_err(|e| format!("Invalid pnpm shadow path: {e}"))?;
+        // SAFETY: `source` owns a valid descriptor and `c_dest` is
+        // NUL-terminated. fclonefileat never overwrites an existing file.
+        if forced == 0
+            && unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, c_dest.as_ptr(), 0) }
+                == 0
+        {
+            return Ok(true);
+        }
+    }
+    let destination_file = create_executable(destination)?;
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: both descriptors are valid for the call.
+        let cloned = forced == 0
+            && unsafe {
+                libc::ioctl(
+                    destination_file.as_raw_fd(),
+                    libc::FICLONE,
+                    source.as_raw_fd(),
+                )
+            } == 0;
+        if cloned {
+            return Ok(true);
+        }
+        let errno = if forced != 0 {
+            forced
+        } else {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        };
+        // Only "this filesystem cannot reflink" falls back to a copy; any
+        // other failure is real and must not be papered over.
+        if ![libc::EOPNOTSUPP, libc::EXDEV, libc::EINVAL].contains(&errno) {
+            drop(destination_file);
+            let _ = std::fs::remove_file(destination);
+            return Err(format!(
+                "Cannot clone pnpm shadow {}: {}",
+                destination.display(),
+                std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+    }
+    fill_executable(source, destination_file).map(|()| false)
+}
+
+/// Copy `source` byte for byte to a new 0500 file: a fresh inode with no
+/// inherited flags, xattrs or timestamps.
+fn copy_executable(source: &std::fs::File, destination: &Path) -> Result<(), String> {
+    fill_executable(source, create_executable(destination)?)?;
+    set_executable_mode(destination)
+}
+
+fn create_executable(destination: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o500)
         .open(destination)
-        .map_err(|e| format!("Cannot create pnpm shadow {}: {e}", destination.display()))?;
-    std::io::copy(&mut source, &mut destination_file)
-        .map_err(|e| format!("Cannot copy pnpm executable into shadow: {e}"))?;
-    destination_file
-        .sync_all()
-        .map_err(|e| format!("Cannot sync pnpm shadow {}: {e}", destination.display()))?;
-    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o500))
-        .map_err(|e| format!("Cannot set pnpm shadow permissions: {e}"))
+        .map_err(|e| format!("Cannot create pnpm shadow {}: {e}", destination.display()))
+}
+
+fn fill_executable(
+    source: &std::fs::File,
+    mut destination_file: std::fs::File,
+) -> Result<(), String> {
+    use std::io::Seek;
+    let mut source = source;
+    source
+        .seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| std::io::copy(&mut source, &mut destination_file))
+        .map(drop)
+        .map_err(|e| format!("Cannot copy pnpm executable into shadow: {e}"))
+}
+
+/// Exactly 0500 whatever the umask: `create_new(..).mode(0o500)` is masked,
+/// and an exec bit the umask strips leaves a shadow nobody can run.
+fn set_executable_mode(destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o500)).map_err(|e| {
+        let _ = std::fs::remove_file(destination);
+        format!("Cannot set pnpm shadow permissions: {e}")
+    })
 }
 
 /// The store binary pnpm runs from, opened once so the shadow copies exactly
@@ -485,6 +771,77 @@ fn open_no_symlinks(path: &Path) -> std::io::Result<std::fs::File> {
             .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
             .open(path)
     }
+}
+
+/// Write a file cplt itself puts in the session scratch dir, replacing what is
+/// there. `path` must be canonical.
+///
+/// The writer is the unsandboxed parent and the directory is writable to a
+/// session, so no link is followed: the parent directory is opened with links
+/// refused in every component, and the content goes to a new file that is
+/// renamed over the name.
+pub(crate) fn write_session_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let (parent, name) = path.parent().zip(path.file_name()).ok_or_else(invalid)?;
+    // By component, not openat2: a container's seccomp filter may refuse that.
+    #[cfg(target_os = "linux")]
+    let dir = crate::sandbox::landlock_mod::open_no_symlinks_walk(parent)?;
+    #[cfg(not(target_os = "linux"))]
+    let dir = open_no_symlinks(parent)?;
+
+    let mut tmp = name.as_bytes().to_vec();
+    tmp.extend_from_slice(format!(".tmp.{}", std::process::id()).as_bytes());
+    let tmp = std::ffi::CString::new(tmp).map_err(|_| invalid())?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid())?;
+    // SAFETY: `dir` is an open descriptor and `tmp` a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor this File now owns.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let res = file
+        .write_all(content)
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| {
+            // SAFETY: as above; both names are relative to `dir`.
+            match unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    tmp.as_ptr(),
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    if res.is_err() {
+        // SAFETY: as above.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+    }
+    res
+}
+
+/// A temp dir named by its real path, as [`write_session_file`] needs. The
+/// macOS temp dir is reached through a link.
+#[cfg(test)]
+pub(crate) fn canonical_tempdir() -> tempfile::TempDir {
+    let root = std::fs::canonicalize(tempfile::env::temp_dir()).unwrap();
+    tempfile::tempdir_in(root).unwrap()
 }
 
 /// The store binary of the exact pnpm version pinned by the nearest
@@ -944,7 +1301,7 @@ impl ScratchDir {
     /// Create a new per-session scratch directory.
     ///
     /// Steps:
-    /// 1. Create base dir (`~/Library/Caches/cplt/tmp/`) if needed
+    /// 1. Create base dir (`~/.cplt-scratch/`) if needed
     /// 2. Canonicalize base + home and verify base is under expected prefix
     ///    (catches symlinks at any ancestor level)
     /// 3. Validate base dir ownership and permissions
@@ -954,12 +1311,18 @@ impl ScratchDir {
     pub fn create(home_dir: &Path) -> Result<Self, String> {
         let base = home_dir.join(SCRATCH_BASE);
 
+        // Bubblewrap binds only directories that exist when its arguments are
+        // built, so a new home needs its writable `~/.cache` by now. Best
+        // effort: tools fail on their own without it.
+        #[cfg(target_os = "linux")]
+        let _ = std::fs::create_dir_all(home_dir.join(".cache"));
+
         // Create base directory tree
         std::fs::create_dir_all(&base)
             .map_err(|e| format!("Cannot create scratch base {}: {e}", base.display()))?;
 
         // Canonicalize both home and base to catch symlinks at ANY ancestor level.
-        // If ~/Library is a symlink to /somewhere/else, canonicalize will resolve it,
+        // If the base is a symlink to /somewhere/else, canonicalize will resolve it,
         // and the prefix check below will reject the escape.
         let canonical_home = std::fs::canonicalize(home_dir)
             .map_err(|e| format!("Cannot canonicalize home dir {}: {e}", home_dir.display()))?;
@@ -1011,12 +1374,18 @@ impl ScratchDir {
 
     /// The directory every scratch dir is created under, whether or not one
     /// exists yet.
-    ///
-    /// Callers that must know what the session can write — the proxy list-file
-    /// check (#426) — need the tree, not this run's instance.
     #[must_use]
     pub fn base(home_dir: &Path) -> PathBuf {
         home_dir.join(SCRATCH_BASE)
+    }
+
+    /// [`Self::base`] and the base older versions used.
+    ///
+    /// Callers that must know what a session can write — the proxy list-file
+    /// check (#426) — need the trees, not this run's instance.
+    #[must_use]
+    pub fn all_bases(home_dir: &Path) -> [PathBuf; 2] {
+        [SCRATCH_BASE, LEGACY_SCRATCH_BASE].map(|b| home_dir.join(b))
     }
 
     /// Path to the scratch directory.
@@ -1040,26 +1409,26 @@ impl ScratchDir {
     /// Only deletes entries that look like our UUID-named session dirs.
     /// Runs best-effort: errors are logged but don't prevent startup.
     pub fn gc_stale(home_dir: &Path) {
-        let base = home_dir.join(SCRATCH_BASE);
-        let Some(base_file) = open_base_from_home(home_dir, &base) else {
-            return;
-        };
-        gc_stale_session_dirs(&base, &base_file);
+        for rel in [SCRATCH_BASE, LEGACY_SCRATCH_BASE] {
+            if let Some(base_file) = open_base_from_home(home_dir, rel) {
+                gc_stale_session_dirs(&home_dir.join(rel), &base_file);
+            }
+        }
     }
 }
 
 /// Open the scratch base by walking each component below the home dir with
 /// `openat(O_DIRECTORY | O_NOFOLLOW)`. The agent can write the tree around
-/// its session dir, so any component may have been swapped for a link; a
+/// [`LEGACY_SCRATCH_BASE`], so any component may have been swapped for a link; a
 /// path-based open would follow a swapped ancestor even with `O_NOFOLLOW`.
-fn open_base_from_home(home_dir: &Path, base: &Path) -> Option<std::fs::File> {
+fn open_base_from_home(home_dir: &Path, rel: &str) -> Option<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut cur = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(home_dir)
         .ok()?;
-    let parts: Vec<&str> = SCRATCH_BASE.split('/').collect();
+    let parts: Vec<&str> = rel.split('/').collect();
     for (i, part) in parts.iter().enumerate() {
         let name = std::ffi::CString::new(*part).ok()?;
         let next = if i + 1 == parts.len() {
@@ -1075,7 +1444,7 @@ fn open_base_from_home(home_dir: &Path, base: &Path) -> Option<std::fs::File> {
                     "Skipping cleanup of old scratch dirs: {} is not a plain directory \
                      under your home (a link or unreadable), so cplt will not delete \
                      anything there. No action needed.",
-                    base.display()
+                    home_dir.join(rel).display()
                 ));
                 return None;
             }
@@ -1315,7 +1684,8 @@ fn lock_session(dir: &Path) -> Option<std::fs::File> {
 
 fn lock_session_with(dir: &Path, flock: impl Fn(&std::fs::File) -> bool) -> Option<std::fs::File> {
     let marker = dir.join(SESSION_MARKER);
-    let locked = std::fs::File::create(&marker).ok().filter(|f| flock(f));
+    // The dir is new, so anything already at the name is not ours.
+    let locked = std::fs::File::create_new(&marker).ok().filter(|f| flock(f));
     if locked.is_none() {
         let _ = std::fs::remove_file(&marker);
         ui::warn(
@@ -2159,6 +2529,25 @@ mod tests {
         assert!(pnpm_home.join("package-manager-store").is_dir());
     }
 
+    /// Launches that start at once in a new home all find the store missing;
+    /// the ones that lose the race to create it must still start.
+    #[test]
+    fn concurrent_launches_create_one_pnpm_package_manager_store() {
+        for _ in 0..200 {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(".local/share/pnpm")).unwrap();
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        ensure_pnpm_package_manager_stores(home.path(), None).unwrap();
+                    });
+                }
+            });
+        }
+    }
+
     #[test]
     fn refuses_symlinked_pnpm_home_before_creating_version_store() {
         let home = tempfile::tempdir().unwrap();
@@ -2524,19 +2913,120 @@ mod tests {
         assert_eq!(session_lock_held(link.path()), None);
     }
 
+    /// A link already at the marker name is not opened, so its target is not
+    /// truncated.
+    #[test]
+    fn session_lock_does_not_follow_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let dir = tmp.path().join("session");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(SESSION_MARKER)).unwrap();
+        assert!(lock_session(&dir).is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn write_session_file_replaces_a_link_without_following_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = canonical_tempdir();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let dir = tmp.path().join("bin");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("git");
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+
+        for body in ["one", "two"] {
+            write_session_file(&file, body.as_bytes(), 0o755).unwrap();
+            let meta = std::fs::symlink_metadata(&file).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temp file left"
+        );
+    }
+
+    /// The temp name is known in advance, so it can be taken already.
+    #[test]
+    fn write_session_file_writes_only_to_a_new_temp_file() {
+        let tmp = canonical_tempdir();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let file = tmp.path().join("git");
+        let temp = tmp.path().join(format!("git.tmp.{}", std::process::id()));
+
+        std::os::unix::fs::symlink(&target, &temp).unwrap();
+        assert!(write_session_file(&file, b"x", 0o755).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+        std::fs::remove_file(&temp).unwrap();
+        std::fs::hard_link(&target, &temp).unwrap();
+        assert!(write_session_file(&file, b"x", 0o755).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn write_session_file_refuses_a_linked_directory() {
+        let tmp = canonical_tempdir();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tmp.path().join("link")).unwrap();
+        for dir in ["link", "link/sub"] {
+            let file = tmp.path().join(dir).join("f");
+            assert!(write_session_file(&file, b"x", 0o600).is_err(), "{dir}");
+        }
+        assert!(!elsewhere.join("f").exists() && !elsewhere.join("sub/f").exists());
+    }
+
+    /// Only the session's own subdirectory may be writable, so the base must
+    /// not sit in a tree every session can write.
+    #[test]
+    fn scratch_base_is_outside_every_default_writable_tree() {
+        let home = Path::new("/h");
+        let dirs: Vec<_> = crate::sandbox::HOME_TOOL_DIRS
+            .iter()
+            .map(|d| d.resolve(home, &[]))
+            .collect();
+        let roots = crate::sandbox::home_and_temp_writable_roots(home, &dirs, None);
+        let covered = |p: &Path| roots.iter().any(|r| p.starts_with(r));
+        assert!(!covered(&ScratchDir::base(home)));
+        let [_, legacy] = ScratchDir::all_bases(home);
+        assert!(covered(&legacy), "control: the older base is in one");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_home_gets_a_cache_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let _scratch = ScratchDir::create(home.path()).unwrap();
+        assert!(home.path().join(".cache").is_dir());
+    }
+
     /// The 24h sweep spares a dir whose session still holds the lock.
     #[test]
     fn gc_sweep_skips_locked_old_dirs() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
-        let live = ScratchDir::create(&home).unwrap();
-        let old = std::time::SystemTime::now() - STALE_AGE - Duration::from_secs(60);
-        std::fs::File::open(live.path())
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        ScratchDir::gc_stale(&home);
-        assert!(live.path().exists());
+        for base in ScratchDir::all_bases(&home) {
+            let (live, orphan) = (base.join("a".repeat(32)), base.join("b".repeat(32)));
+            std::fs::create_dir_all(&live).unwrap();
+            std::fs::create_dir_all(&orphan).unwrap();
+            let _lock = lock_session(&live).unwrap();
+            for dir in [&live, &orphan] {
+                age(dir, STALE_AGE + Duration::from_secs(60));
+            }
+            ScratchDir::gc_stale(&home);
+            assert!(live.exists(), "{}", base.display());
+            assert!(!orphan.exists(), "{}", base.display());
+        }
     }
 
     #[test]
@@ -2581,36 +3071,6 @@ mod tests {
         let result = ScratchDir::create(&tmp);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("symlink"));
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn scratch_dir_rejects_ancestor_symlink() {
-        // If the scratch base ancestor is a symlink, the scratch dir
-        // would escape. The canonicalize + prefix check must catch this.
-        let tmp = tempfile::env::temp_dir().join("cplt-test-ancestor-symlink");
-        let _ = std::fs::remove_dir_all(&tmp);
-        let evil_target = tmp.join("evil-target");
-        std::fs::create_dir_all(&evil_target).unwrap();
-
-        // Create the ancestor path with a symlink at the "cplt" level.
-        // Use SCRATCH_BASE to derive the correct platform-specific path
-        // (Library/Caches/cplt/tmp on macOS, .cache/cplt/tmp on Linux).
-        let scratch_base = Path::new(SCRATCH_BASE);
-        // Parent of "tmp" within the base is the "cplt" directory's parent
-        let cplt_parent = tmp.join(scratch_base.parent().and_then(|p| p.parent()).unwrap());
-        std::fs::create_dir_all(&cplt_parent).unwrap();
-        let cplt_dir = tmp.join(scratch_base.parent().unwrap());
-        std::os::unix::fs::symlink(&evil_target, &cplt_dir).unwrap();
-
-        let result = ScratchDir::create(&tmp);
-        assert!(result.is_err(), "must reject ancestor symlinks");
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("symlink") || err.contains("ancestor"),
-            "error should mention symlink: {err}"
-        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2794,6 +3254,334 @@ mod tests {
         let session_path = shadow.path().to_path_buf();
         drop(shadow);
         assert!(!session_path.exists());
+    }
+
+    /// A pnpm whose inode is hardlinked into the store, so it needs a shadow.
+    fn hardlinked_pnpm(home: &Path, body: &[u8]) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        // Cache tests must not depend on the host kernel's Landlock ABI.
+        LANDLOCK_ABI.with(|a| a.set(Some(3)));
+        let global = home.join("Library/pnpm/global");
+        let links = home.join("Library/pnpm/store/v10/links/pnpm-package");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        let pnpm = global.join("pnpm");
+        std::fs::write(&pnpm, body).unwrap();
+        std::fs::set_permissions(&pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::hard_link(&pnpm, links.join("pnpm")).unwrap();
+        (
+            pnpm,
+            std::fs::canonicalize(home)
+                .unwrap()
+                .join(PNPM_SHADOW_BASE)
+                .join(PNPM_SHADOW_CACHE),
+        )
+    }
+
+    #[test]
+    fn pnpm_shadow_reuses_cache_and_sessions_keep_their_own_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        let first = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        let cached = cache.join(pnpm_shadow_cache_key(&std::fs::metadata(&pnpm).unwrap()));
+        let cached_ino = std::fs::metadata(&cached).unwrap().ino();
+        let second = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        // Reused, not rewritten.
+        assert_eq!(std::fs::metadata(&cached).unwrap().ino(), cached_ino);
+        // A shared inode could be chmodded or truncated by another session,
+        // and Seatbelt could resolve it to the cache path: never share one.
+        assert_ne!(
+            std::fs::metadata(second.binary()).unwrap().ino(),
+            cached_ino
+        );
+        let second_bin = second.binary();
+        drop(first);
+        assert_eq!(std::fs::read(&second_bin).unwrap(), b"\xcf\xfa\xed\xfeone");
+        assert!(cached.exists());
+    }
+
+    #[test]
+    fn pnpm_shadow_cache_misses_when_the_store_binary_changes_under_old_mtime() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, _) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let mtime = std::fs::metadata(&pnpm).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // Same size, then mtime reset as an agent could with utimes.
+        let file = std::fs::OpenOptions::new().write(true).open(&pnpm).unwrap();
+        std::os::unix::fs::FileExt::write_at(&file, b"two", 4).unwrap();
+        file.set_modified(mtime).unwrap();
+        drop(file);
+        let shadow = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfetwo"
+        );
+    }
+
+    #[test]
+    fn pnpm_shadow_replaces_a_torn_cached_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let cached = cache.join(pnpm_shadow_cache_key(&std::fs::metadata(&pnpm).unwrap()));
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&cached, b"\xcf\xfa").unwrap();
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let shadow = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfeone"
+        );
+    }
+
+    #[test]
+    fn pnpm_shadow_never_follows_a_link_or_fifo_planted_in_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let cached = cache.join(pnpm_shadow_cache_key(&std::fs::metadata(&pnpm).unwrap()));
+        // Same size and mode as a good copy, so only the link check refuses it.
+        let secret = home.path().join("secret");
+        std::fs::write(&secret, b"SECRET!").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::remove_file(&cached).unwrap();
+        std::os::unix::fs::symlink(&secret, &cached).unwrap();
+        let shadow = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfeone"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"SECRET!");
+        drop(shadow);
+
+        std::fs::remove_file(&cached).unwrap();
+        let c = std::ffi::CString::new(cached.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let shadow = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfeone"
+        );
+    }
+
+    #[test]
+    fn pnpm_shadow_refuses_a_symlinked_cache_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(&cache).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &cache).unwrap();
+        assert!(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).is_err());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pnpm_shadow_syncs_new_cache_entries_only() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, _) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        SYNCS.with(|n| n.set(0));
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        // The temp file before the rename, then the cache dir after it.
+        assert_eq!(SYNCS.with(std::cell::Cell::get), 2);
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        assert_eq!(SYNCS.with(std::cell::Cell::get), 2);
+    }
+
+    fn cache_names(cache: &Path) -> Vec<String> {
+        std::fs::read_dir(cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pnpm_shadow_ignores_flags_the_agent_sets_on_the_store_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        let c = std::ffi::CString::new(pnpm.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_IMMUTABLE) }, 0);
+        let result = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path());
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), 0) }, 0);
+        let shadow = result.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfeone"
+        );
+        assert!(cache_names(&cache).iter().all(|n| !n.contains(".tmp.")));
+    }
+
+    #[test]
+    fn pnpm_shadow_gc_keeps_a_fresh_entry_for_an_old_store_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        let old = SystemTime::now() - Duration::from_hours(72);
+        std::fs::File::options()
+            .write(true)
+            .open(&pnpm)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let first = pnpm_shadow_cache_key(&std::fs::metadata(&pnpm).unwrap());
+        std::fs::write(&pnpm, b"\xcf\xfa\xed\xfetwo!").unwrap();
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        assert!(cache.join(first).exists());
+    }
+
+    #[test]
+    fn pnpm_shadow_gc_removes_day_old_entries_for_other_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let stale = cache.join("1-2-3-4.5-6.7");
+        std::fs::write(&stale, b"old").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_hours(48))
+            .unwrap();
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn pnpm_shadow_replaces_a_cached_copy_with_the_wrong_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        drop(PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path()).unwrap());
+        let cached = cache.join(pnpm_shadow_cache_key(&std::fs::metadata(&pnpm).unwrap()));
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&cached, b"\xcf\xfa\xed\xfeBAD").unwrap();
+        let shadow = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfeone"
+        );
+    }
+
+    #[test]
+    fn pnpm_shadow_does_not_cache_a_copy_of_a_changing_store_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+        let key = pnpm_shadow_cache_key(&std::fs::metadata(&pnpm).unwrap());
+        CHANGE_SOURCE_AFTER_COPY.with(|p| *p.borrow_mut() = Some(pnpm.clone()));
+        let shadow = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(shadow.binary()).unwrap(),
+            b"\xcf\xfa\xed\xfeone"
+        );
+        assert!(!cache.join(key).exists());
+        assert!(cache_names(&cache).iter().all(|n| !n.contains(".tmp.")));
+    }
+
+    #[test]
+    fn pnpm_shadow_copies_when_clone_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"\xcf\xfa\xed\xfebody").unwrap();
+        let file = std::fs::File::open(&source).unwrap();
+        CLONE_ERRNO.with(|f| f.set(libc::EOPNOTSUPP));
+        let copied = clone_or_copy_executable(&file, &dir.path().join("copy"));
+        #[cfg(target_os = "linux")]
+        let failed = {
+            CLONE_ERRNO.with(|f| f.set(libc::EIO));
+            clone_or_copy_executable(&file, &dir.path().join("io"))
+        };
+        CLONE_ERRNO.with(|f| f.set(0));
+        assert_eq!(copied, Ok(false));
+        // Any other clone error fails loudly and leaves nothing behind.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(failed.is_err());
+            assert!(!dir.path().join("io").exists());
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("copy")).unwrap(),
+            b"\xcf\xfa\xed\xfebody"
+        );
+        // HFS+ and other non-cloning volumes copy instead: either is fine.
+        assert!(clone_or_copy_executable(&file, &dir.path().join("clone")).is_ok());
+        assert_eq!(
+            std::fs::read(dir.path().join("clone")).unwrap(),
+            b"\xcf\xfa\xed\xfebody"
+        );
+    }
+
+    #[test]
+    fn pnpm_shadow_is_exactly_0500_under_a_hostile_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"\xcf\xfa\xed\xfebody").unwrap();
+        let file = std::fs::File::open(&source).unwrap();
+        let dest = dir.path().join("copy");
+        // umask is process-wide, so set it only in a forked child.
+        // SAFETY: the child only makes a few syscalls and exits with _exit.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::umask(0o111) };
+            let ok = clone_or_copy_executable(&file, &dest).is_ok()
+                && clone_or_copy_executable(&file, &dir.path().join("clone")).is_ok();
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        for name in ["copy", "clone"] {
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0o500, "{name}");
+        }
+    }
+
+    #[test]
+    fn pnpm_shadow_skips_the_cache_without_landlock_truncate() {
+        use std::os::unix::fs::MetadataExt;
+        // 0 stands for an unknown ABI, which must count as unprotected.
+        for abi in [0, 2] {
+            let home = tempfile::tempdir().unwrap();
+            let (pnpm, cache) = hardlinked_pnpm(home.path(), b"\xcf\xfa\xed\xfeone");
+            LANDLOCK_ABI.with(|a| a.set(Some(abi)));
+            let first = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path());
+            let second = PnpmShadowDir::create_if_needed(home.path(), &pnpm, home.path());
+            LANDLOCK_ABI.with(|a| a.set(Some(3)));
+            let (first, second) = (first.unwrap().unwrap(), second.unwrap().unwrap());
+            assert!(!cache.exists(), "{abi:?}");
+            assert_ne!(
+                std::fs::metadata(first.binary()).unwrap().ino(),
+                std::fs::metadata(second.binary()).unwrap().ino()
+            );
+            assert_eq!(
+                std::fs::read(second.binary()).unwrap(),
+                b"\xcf\xfa\xed\xfeone"
+            );
+        }
     }
 
     #[test]
@@ -3406,19 +4194,21 @@ mod tests {
     /// and nothing at the link's target is removed.
     #[test]
     fn gc_does_not_follow_a_symlinked_base() {
-        let tmp = tempfile::tempdir().unwrap();
-        let victim = tmp.path().join("victim");
-        let stale = victim.join("0123456789abcdef0123456789abcdef");
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join("keep"), "x").unwrap();
-        age(&stale, std::time::Duration::from_secs(25 * 3600));
-        let base = tmp.path().join(SCRATCH_BASE);
-        std::fs::create_dir_all(base.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&victim, &base).unwrap();
+        for rel in [SCRATCH_BASE, LEGACY_SCRATCH_BASE] {
+            let tmp = tempfile::tempdir().unwrap();
+            let victim = tmp.path().join("victim");
+            let stale = victim.join("0123456789abcdef0123456789abcdef");
+            std::fs::create_dir_all(&stale).unwrap();
+            std::fs::write(stale.join("keep"), "x").unwrap();
+            age(&stale, std::time::Duration::from_secs(25 * 3600));
+            let base = tmp.path().join(rel);
+            std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&victim, &base).unwrap();
 
-        ScratchDir::gc_stale(tmp.path());
+            ScratchDir::gc_stale(tmp.path());
 
-        assert!(stale.join("keep").exists(), "gc followed a symlinked base");
+            assert!(stale.join("keep").exists(), "gc followed the link at {rel}");
+        }
     }
 
     /// The worktree walk does not enter a link, even one whose target holds
@@ -3465,7 +4255,7 @@ mod tests {
     #[test]
     fn gc_does_not_follow_a_symlinked_ancestor() {
         let tmp = tempfile::tempdir().unwrap();
-        let (first, rest) = SCRATCH_BASE.split_once('/').unwrap();
+        let (first, rest) = LEGACY_SCRATCH_BASE.split_once('/').unwrap();
         let victim = tmp.path().join("victim");
         let stale = victim.join(rest).join("0123456789abcdef0123456789abcdef");
         std::fs::create_dir_all(&stale).unwrap();

@@ -165,13 +165,12 @@ pub fn prepare(scratch: &Path, home: &Path, launch_dir: &Path) -> Result<Session
     let port = free_port().map_err(|e| format!("no free loopback port: {e}"))?;
     let password = crate::scratch::generate_session_id()?;
     let body = serde_json::json!({ "port": port, "password": password }).to_string();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(config.join("opencode/service.json"))
-        .and_then(|mut f| f.write_all(body.as_bytes()))
-        .map_err(|e| format!("cannot write service.json: {e}"))?;
+    crate::scratch::write_session_file(
+        &config.join("opencode/service.json"),
+        body.as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("cannot write service.json: {e}"))?;
     let mut env = vec![
         ("XDG_CONFIG_HOME".into(), config.display().to_string()),
         ("XDG_STATE_HOME".into(), state.display().to_string()),
@@ -307,7 +306,7 @@ fn carry_in_at(
         // back over.
         _ => return Err(()),
     };
-    std::fs::write(own.join(name), &text).map_err(|_| ())?;
+    crate::scratch::write_session_file(&own.join(name), text.as_bytes(), 0o600).map_err(|_| ())?;
     Ok(Some(text))
 }
 
@@ -1135,6 +1134,7 @@ pub fn host_warnings(home: &Path) -> Vec<String> {
 /// (and whose pids the registration would name, not the host's).
 #[cfg(target_os = "macos")]
 pub struct ServiceGuard {
+    scratch: PathBuf,
     registration: PathBuf,
     port: u16,
 }
@@ -1143,6 +1143,7 @@ pub struct ServiceGuard {
 impl ServiceGuard {
     pub fn new(scratch: &Path, port: u16) -> Self {
         Self {
+            scratch: scratch.to_path_buf(),
             registration: scratch.join("opencode-v2/state/opencode/service.json"),
             port,
         }
@@ -1150,11 +1151,16 @@ impl ServiceGuard {
 
     /// The registration, and every path under the session's state dir, is
     /// agent-writable, so identity rests on neither: the process must be
-    /// sandboxed and listen on the loopback port cplt picked for this
-    /// session. A service the user started outside cplt is not sandboxed;
-    /// another session's service listens on its own port.
-    fn owns(&self, pid: i32) -> bool {
-        sandboxed(pid) && listens_on(pid, self.port)
+    /// sandboxed, be allowed to write this session's scratch dir, and listen
+    /// on the loopback port cplt picked for this session. A service the user
+    /// started outside cplt is not sandboxed; another session's profile does
+    /// not grant this scratch dir. `started` was read before these checks, so
+    /// a match after them shows they all saw the same process.
+    fn owns(&self, pid: i32, started: (u64, u64)) -> bool {
+        sandboxed(pid)
+            && may_write(pid, &self.scratch)
+            && listens_on(pid, self.port)
+            && start_time(pid) == Some(started)
     }
 }
 
@@ -1164,10 +1170,12 @@ impl Drop for ServiceGuard {
         let Some(pid) = host_service_pid(&self.registration) else {
             return;
         };
-        if !self.owns(pid) {
+        let Some(started) = start_time(pid) else {
+            return;
+        };
+        if !self.owns(pid, started) {
             return;
         }
-        let started = start_time(pid);
         // SAFETY: plain signals to a pid just checked.
         unsafe { libc::kill(pid, libc::SIGTERM) };
         for _ in 0..30 {
@@ -1178,7 +1186,7 @@ impl Drop for ServiceGuard {
         }
         // SIGTERM may have closed the listener, so the port check cannot be
         // repeated; the start time shows the pid was not reused.
-        if started.is_some() && start_time(pid) == started {
+        if start_time(pid) == Some(started) {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
@@ -1195,39 +1203,68 @@ fn start_time(pid: i32) -> Option<(u64, u64)> {
     (n == size).then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sandbox_check(
+        pid: libc::pid_t,
+        op: *const libc::c_char,
+        kind: libc::c_int,
+        ...
+    ) -> libc::c_int;
+}
+
 /// macOS hides other processes' environments, so ask Seatbelt.
 #[cfg(target_os = "macos")]
 fn sandboxed(pid: i32) -> bool {
-    unsafe extern "C" {
-        fn sandbox_check(
-            pid: libc::pid_t,
-            op: *const libc::c_char,
-            kind: libc::c_int,
-            ...
-        ) -> libc::c_int;
-    }
     // SAFETY: a null operation only asks whether `pid` is sandboxed.
     unsafe { sandbox_check(pid, std::ptr::null(), 0) == 1 }
 }
 
+/// Whether Seatbelt lets `pid` write `path`. Also true for a process with no
+/// sandbox, so ask [`sandboxed`] too; false when `path` is gone.
+#[cfg(target_os = "macos")]
+fn may_write(pid: i32, path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    /// `SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT`: the next argument is a
+    /// path, and a denial is not logged as a violation.
+    const PATH_NO_REPORT: libc::c_int = 1 | 0x4000_0000;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        sandbox_check(
+            pid,
+            c"file-write-data".as_ptr(),
+            PATH_NO_REPORT,
+            path.as_ptr(),
+        ) == 0
+    }
+}
+
 /// Whether `pid` holds a TCP listener on `port`. Runs only at teardown, when
-/// a registration names a live process.
+/// a registration names a live process. `-b` keeps lsof off kernel calls that
+/// block on a dead network mount, and `-w` drops the warnings about that.
 #[cfg(target_os = "macos")]
 fn listens_on(pid: i32, port: u16) -> bool {
     #[allow(clippy::disallowed_methods)] // absolute path
     let mut cmd = std::process::Command::new("/usr/sbin/lsof");
     crate::clean_env::helper_env(&mut cmd);
-    cmd.args(["-nP", "-a", "-t", "-sTCP:LISTEN"])
+    cmd.args(["-bwnP", "-a", "-t", "-sTCP:LISTEN"])
         .arg(format!("-p{pid}"))
-        .arg(format!("-iTCP@127.0.0.1:{port}"))
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| l.trim() == pid.to_string())
-        })
+        .arg(format!("-iTCP@127.0.0.1:{port}"));
+    prints_pid(cmd, pid, crate::git::GIT_TIMEOUT)
+}
+
+/// Whether `cmd` prints `pid` on a line of its own. It is killed after
+/// `limit`, which counts as no: a stuck check must not hold up the exit.
+#[cfg(target_os = "macos")]
+fn prints_pid(cmd: std::process::Command, pid: i32, limit: std::time::Duration) -> bool {
+    crate::git::output_bounded(cmd, limit).is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.trim() == pid.to_string())
+    })
 }
 
 /// The pid in a service registration, if that process is alive.
@@ -1588,6 +1625,105 @@ mod tests {
         assert!(grants.contains(&history), "{grants:?}");
     }
 
+    /// An `nc` on a free loopback port, under `profile` when given, with the
+    /// guard for a session whose registration names it.
+    #[cfg(target_os = "macos")]
+    fn listener(scratch: &Path, profile: Option<&str>) -> (std::process::Child, ServiceGuard) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let (prog, pre): (_, Vec<&str>) = match profile {
+            Some(p) => ("/usr/bin/sandbox-exec", vec!["-p", p, "/usr/bin/nc"]),
+            None => ("/usr/bin/nc", vec![]),
+        };
+        #[allow(clippy::disallowed_methods)] // test: absolute path
+        let mut child = std::process::Command::new(prog)
+            .args(pre)
+            .args(["-l", "127.0.0.1", &port.to_string()])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        for _ in 0..100 {
+            if listens_on(pid, port) {
+                let guard = ServiceGuard::new(scratch, port);
+                std::fs::create_dir_all(guard.registration.parent().unwrap()).unwrap();
+                std::fs::write(&guard.registration, format!("{{\"pid\":{pid}}}")).unwrap();
+                return (child, guard);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("nc never listened on {port}");
+    }
+
+    /// The registration and the port do not make a process this session's:
+    /// it must also be sandboxed and able to write this session's scratch
+    /// dir (#1172). Each case holds the port and is named by the registration.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn teardown_signals_only_this_sessions_service() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (mine, other) = (root.join("mine"), root.join("other"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let writes = |dir: &Path| {
+            format!(
+                "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"{}\"))",
+                dir.display()
+            )
+        };
+
+        for (who, profile) in [
+            ("an unsandboxed process", None),
+            ("another session's process", Some(writes(&other))),
+        ] {
+            let (mut child, guard) = listener(&mine, profile.as_deref());
+            drop(guard);
+            let ended = child.try_wait().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(ended, None, "{who} on the session port was signalled");
+        }
+
+        let (mut child, guard) = listener(&mine, Some(&writes(&mine)));
+        // Reaped as it ends, or the guard would wait for a zombie.
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        drop(guard);
+        assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    /// A pid reused between the checks is another process (#1172).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owns_rejects_a_pid_with_another_start_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut child, guard) = listener(tmp.path(), Some("(version 1)(allow default)"));
+        let pid = i32::try_from(child.id()).unwrap();
+        let (sec, usec) = start_time(pid).unwrap();
+        let same = guard.owns(pid, (sec, usec));
+        let reused = guard.owns(pid, (sec - 1, usec));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(same, "control: the session's own service is owned");
+        assert!(!reused);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stuck_listener_probe_is_cut_off() {
+        #[allow(clippy::disallowed_methods)] // test: absolute path
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo 1; exec /bin/sleep 20"]);
+        let begun = std::time::Instant::now();
+        assert!(!prints_pid(cmd, 1, std::time::Duration::from_millis(200)));
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+    }
+
     #[test]
     fn host_service_pid_needs_a_live_process() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1709,7 +1845,7 @@ mod tests {
     /// an overlay link; both files present keep today's links.
     #[test]
     fn global_config_is_loaded_by_its_real_path() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let oc = tmp.path().join("opencode");
         std::fs::create_dir_all(&oc).unwrap();
 
@@ -1955,7 +2091,7 @@ mod tests {
     /// where the token must not even be asked for.
     #[test]
     fn github_mcp_stays_off_without_its_preconditions() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let oc = tmp.path().join(".config/opencode");
         std::fs::create_dir_all(&oc).unwrap();
         let entry = r#"{"mcp":{"servers":{"gh":{"type":"remote","url":"https://api.githubcopilot.com/mcp"}}}}"#;
@@ -2053,7 +2189,7 @@ mod tests {
     /// turns it off at the next launch.
     #[test]
     fn github_mcp_from_writable_config_only_toggles_the_forced_proxy() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let oc = tmp.path().join(".config/opencode");
         std::fs::create_dir_all(&oc).unwrap();
         let hostile = r#"{"mcp":{"servers":{
@@ -2140,7 +2276,13 @@ mod tests {
 
     #[test]
     fn prepare_writes_a_private_service_config() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
+        // A link already at the name is replaced, not written through.
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let config = tmp.path().join("opencode-v2/config/opencode");
+        std::fs::create_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(&target, config.join("service.json")).unwrap();
         let s = temp_env::with_vars(
             [
                 ("XDG_CONFIG_HOME", None::<&str>),
@@ -2157,6 +2299,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         let port = v["port"].as_u64().unwrap();
         assert_eq!(v["password"].as_str().unwrap().len(), 32);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let env: std::collections::HashMap<_, _> = s.env.into_iter().collect();
@@ -2216,7 +2359,7 @@ mod tests {
     /// dotfiles-linked `~/.local/state`) must not reach a `nofollow` rule.
     #[test]
     fn history_grant_resolves_a_linked_state_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let real = tmp.path().join("real");
         std::fs::create_dir_all(&real).unwrap();
         let linked = tmp.path().join("linked");
@@ -2249,7 +2392,7 @@ mod tests {
     /// A hard-linked history file is never granted, like `grant_file`.
     #[test]
     fn history_grant_refuses_a_hard_link() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let state = tmp.path().join("state/opencode");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(tmp.path().join("other"), "x").unwrap();
@@ -2276,7 +2419,7 @@ mod tests {
     /// and the prompt history is a link to the host file.
     #[test]
     fn state_carries_models_and_history() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (host, own) = (tmp.path().join("host"), tmp.path().join("own"));
         std::fs::create_dir_all(&own).unwrap();
         assert_eq!(carry_in_state(&host, &own), Ok(None), "no host model.json");
@@ -2289,7 +2432,12 @@ mod tests {
         std::fs::remove_file(own.join("prompt-history.jsonl")).unwrap();
 
         std::fs::write(host.join("model.json"), r#"{"a":1}"#).unwrap();
+        // A link already at the name is replaced, not written through.
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, own.join("model.json")).unwrap();
         let before = carry_in_state(&host, &own).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         let dir = open_dir(&own).unwrap();
         assert_eq!(before.as_deref(), Some(r#"{"a":1}"#));
         assert_eq!(
@@ -2344,7 +2492,7 @@ mod tests {
     /// changed, and a refused host file is neither carried nor overwritten.
     #[test]
     fn state_carries_tui_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (oc, own) = (tmp.path().join("host"), tmp.path().join("own/tui"));
         let host = oc.join(TUI_DIR);
         std::fs::create_dir_all(&oc).unwrap();
@@ -2421,7 +2569,7 @@ mod tests {
     fn tui_copy_in_refuses_a_fifo() {
         use crate::untrusted::tests::{bounded, mkfifo};
         use std::os::unix::fs::FileTypeExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (oc, own) = (tmp.path().join("host"), tmp.path().join("own/tui"));
         let host = oc.join(TUI_DIR);
         std::fs::create_dir_all(&host).unwrap();
@@ -2446,7 +2594,7 @@ mod tests {
     #[test]
     fn tui_copy_back_refuses_a_fifo() {
         use crate::untrusted::tests::{bounded, mkfifo};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let (oc, own) = (tmp.path().join("host"), tmp.path().join("own/tui"));
         let host = oc.join(TUI_DIR);
         std::fs::create_dir_all(&host).unwrap();
@@ -2543,7 +2691,7 @@ mod tests {
     /// relocated `OPENCODE_CONFIG_DIR`s.
     #[test]
     fn cli_json_is_carried_and_saved_on_atomic_rename() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let home = tmp.path().join("home");
         let cfg = home.join(".config");
         let state = home.join(".local/state");
@@ -2767,7 +2915,7 @@ mod tests {
             ),
             ("invalid JSON", r#"{"plugins":["a","#),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::scratch::canonical_tempdir();
             let host = tmp.path().join("host");
             let own = tmp.path().join("own");
             std::fs::create_dir_all(&host).unwrap();

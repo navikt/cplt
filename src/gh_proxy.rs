@@ -41,7 +41,7 @@ pub struct ParsedCommand {
     /// Subcommand within the group (e.g., "create", "delete").
     /// None for commands that don't have subcommands (e.g., "gh api ...").
     pub subcommand: Option<String>,
-    /// The `-R`/`--repo` flag value, if present.
+    /// The `-R`/`--repo` flag value, with `github.com/OWNER/REPO` reduced to `OWNER/REPO`.
     pub repo_flag: Option<String>,
     /// For `gh api`: the HTTP method (from `-X`/`--method`).
     pub method: Option<String>,
@@ -126,13 +126,13 @@ fn non_builtin_decision(command: &str, allowed: &[String]) -> Option<PolicyResul
 /// gh reads the first word after `extension exec` as the name, so nothing may
 /// precede it: a `-R`/`--repo` before the name comes back as the repository to
 /// pin through `GH_REPO`, and any other word there is refused.
-pub fn listed_extension_argv(args: &[&str]) -> Option<Result<ExtensionRun, String>> {
-    listed_extension_argv_for(args, gh_extensions())
+pub fn listed_extension_argv(args: &[&str]) -> Option<Result<ExtensionRun, Refusal>> {
+    listed_extension_argv_for(args, gh_extensions(), configured_gh_hosts())
 }
 
 /// Refusal for a word before a listed extension's name that cannot be carried
 /// over to `gh extension exec <name>`.
-pub fn extension_flag_refusal(flag: &str) -> Refusal {
+fn extension_flag_refusal(flag: &str) -> Refusal {
     Refusal {
         headline: format!("'{flag}' before a gh extension name is not allowed."),
         guidance: "The guard runs a listed extension as 'gh extension exec <name>', where \
@@ -149,7 +149,8 @@ pub type ExtensionRun = (Vec<String>, Option<String>);
 fn listed_extension_argv_for(
     args: &[&str],
     listed: &[String],
-) -> Option<Result<ExtensionRun, String>> {
+    hosts: Option<&[String]>,
+) -> Option<Result<ExtensionRun, Refusal>> {
     let root = root_command(args).0?;
     let word = args[root];
     if is_gh_builtin(word) || !listed.iter().any(|n| n == word) {
@@ -159,14 +160,14 @@ fn listed_extension_argv_for(
     let mut prefix = args[..root].iter();
     while let Some(&a) = prefix.next() {
         let value = match a {
-            "-R" | "--repo" => prefix.next().copied(),
-            _ => a
-                .strip_prefix("--repo=")
-                .or_else(|| a.strip_prefix("-R").filter(|v| !v.is_empty())),
+            "-R" | "--repo" => prefix.next().copied().unwrap_or_default(),
+            _ if a.starts_with("--repo=") => &a["--repo=".len()..],
+            _ if a.starts_with("-R") => &a["-R".len()..],
+            _ => return Some(Err(extension_flag_refusal(a))),
         };
-        match value {
-            Some(v) if !v.is_empty() => repo = Some(v.to_string()),
-            _ => return Some(Err(a.to_string())),
+        match extension_repo_pin(value, hosts) {
+            Ok(pin) => repo = Some(pin),
+            Err(refusal) => return Some(Err(refusal)),
         }
     }
     let mut out = vec!["extension".to_string(), "exec".to_string()];
@@ -174,9 +175,151 @@ fn listed_extension_argv_for(
     Some(Ok((out, repo)))
 }
 
+/// Validate before turning argv into environment variables. The same host is
+/// used for the allowlist check and the eventual GH_REPO/GH_HOST pins.
+fn extension_repo_pin(value: &str, hosts: Option<&[String]>) -> Result<String, Refusal> {
+    let invalid = || Refusal {
+        headline: "Invalid -R/--repo value before a gh extension name.".to_string(),
+        guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
+        agent_note: &[RESTRICTED, NOTE],
+    };
+    let url_repo;
+    let (host, repo, qualified) = if value.contains("://") || value.starts_with("git@") {
+        let (host, repo) = repo_selector_url(value).ok_or_else(invalid)?;
+        url_repo = repo;
+        (host, url_repo.as_str(), true)
+    } else {
+        let (host, repo) = split_member(value);
+        let host = host.strip_suffix(":443").unwrap_or(host);
+        if !valid_shorthand_repo(repo) || crate::config::validate_gh_host(host).is_err() {
+            return Err(invalid());
+        }
+        (host, repo, repo != value)
+    };
+    if repo.starts_with('-') {
+        return Err(invalid());
+    }
+    let host = extension_hostname(host);
+    if extension_hostname(&host) != host {
+        return Err(Refusal {
+            headline: format!(
+                "GitHub host '{host}' in the extension pin would change when gh parses it."
+            ),
+            guidance: "Use a host without repeated 'www.' prefixes in -R/--repo.".to_string(),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
+    if let Some(hosts) = hosts
+        && !hosts
+            .iter()
+            .any(|allowed| extension_hostname(allowed) == host)
+    {
+        return Err(Refusal {
+            headline: format!("GitHub host '{host}' in -R/--repo is outside gh_guard.hosts."),
+            guidance: format!("Use a configured host: {}.", hosts.join(", ")),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
+    if qualified {
+        Ok(format!("{host}/{repo}"))
+    } else {
+        Ok(repo.to_string())
+    }
+}
+
+fn valid_repo_component(s: &str) -> bool {
+    !s.is_empty()
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_repo_path(repo: &str) -> bool {
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| valid_repo_component(owner) && valid_repo_component(name))
+}
+
+fn valid_shorthand_repo(repo: &str) -> bool {
+    valid_repo_path(repo) && !repo.ends_with(".git")
+}
+
+fn repo_selector_url(value: &str) -> Option<(&str, String)> {
+    let (host, path) = repo_selector_url_parts(value)?;
+    if crate::config::validate_gh_host(host).is_err() {
+        return None;
+    }
+    // gh decodes the URL path before splitting it and removing one clone suffix.
+    let decoded = percent_decode(path);
+    let path = decoded.trim_matches('/');
+    let repo = path.strip_suffix(".git").unwrap_or(path);
+    valid_repo_path(repo).then(|| (host, repo.to_string()))
+}
+
+fn extension_hostname(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
+/// A selector names a repository, not a transport endpoint. Check the raw
+/// authority before dropping userinfo and a valid transport port from the pin.
+fn repo_selector_url_parts(value: &str) -> Option<(&str, &str)> {
+    // Validate escapes before dropping the query, fragment, or userinfo.
+    if value.bytes().any(|b| b.is_ascii_control())
+        || !value.split('%').skip(1).all(|s| {
+            s.as_bytes()
+                .get(..2)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return None;
+    }
+    let remote = value.split(['?', '#']).next()?;
+    if let Some(rest) = remote.strip_prefix("git@") {
+        return rest.split_once(':');
+    }
+    let (scheme, rest) = remote.split_once("://")?;
+    if !matches!(
+        scheme,
+        "https" | "http" | "ssh" | "git" | "git+https" | "git+ssh"
+    ) {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/')?;
+    let authority = if let Some((user, host)) = authority.rsplit_once('@') {
+        if !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b))
+        {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    Some((host, path))
+}
+
+fn configured_gh_hosts() -> Option<&'static [String]> {
+    GH_HOSTS.get().map(Vec::as_slice)
+}
+
+fn default_gh_hosts() -> &'static [String] {
+    static DEFAULT: std::sync::LazyLock<[String; 1]> =
+        std::sync::LazyLock::new(|| [DEFAULT_GH_HOST.to_string()]);
+    &*DEFAULT
+}
+
 /// The GitHub hosts the guard accepts; `["github.com"]` unless configured.
 pub fn gh_hosts() -> &'static [String] {
-    GH_HOSTS.get_or_init(|| vec![DEFAULT_GH_HOST.to_string()])
+    configured_gh_hosts().unwrap_or_else(default_gh_hosts)
 }
 
 static GH_CONFIG_DIR_PIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -244,7 +387,7 @@ fn token_withheld_reason_for(
     host_pin: Option<&str>,
     hosts: &[String],
 ) -> Option<&'static str> {
-    let foreign = |h: &str| host_allowed(h, hosts) && !h.eq_ignore_ascii_case(DEFAULT_GH_HOST);
+    let foreign = |h: &str| is_foreign_token_pin(h, hosts);
     let (named, ambiguous) = scan_hostnames(args);
     // git runs `store` and `erase` after every HTTPS auth, and the helper never
     // takes the token, so a notice would be noise or wrong.
@@ -294,7 +437,7 @@ fn github_token_allowed_for(
     if is_auth_git_credential_request(args) {
         return false;
     }
-    let foreign = |h: &str| host_allowed(h, hosts) && !h.eq_ignore_ascii_case(DEFAULT_GH_HOST);
+    let foreign = |h: &str| is_foreign_token_pin(h, hosts);
     // A GH_TOKEN pin naming a tenant, or any argv element naming one, withholds
     // the token: see [`names_token_tenant`].
     !(pin.and_then(foreign_pin_host).is_some_and(foreign)
@@ -313,6 +456,15 @@ fn github_token_allowed_for(
         // included; `exec_real` adds `--hostname github.com` via
         // [`pin_auth_hostname`] so the token can ride along.
         || (auth_host_subcommand(args).is_some() && scan_hostnames(args).0.is_empty()))
+}
+
+/// Extension pins use normalized hosts; other pins can retain the configured spelling.
+fn is_foreign_token_pin(host: &str, hosts: &[String]) -> bool {
+    !host.eq_ignore_ascii_case(DEFAULT_GH_HOST)
+        && (host_allowed(host, hosts)
+            || hosts
+                .iter()
+                .any(|allowed| extension_hostname(allowed).eq_ignore_ascii_case(host)))
 }
 
 /// Index of a `gh auth` subcommand that, with no `--hostname`, acts on every
@@ -498,6 +650,18 @@ fn subcommand_long_value_flags(command: &str, subcommand: Option<&str>) -> &'sta
         ("repo", Some("view")) => &["--repo", "--branch", "--json", "--jq", "--template"],
         ("repo", Some("clone")) => &["--upstream-remote-name"],
         ("repo", Some("fork")) => &["--remote-name", "--org", "--fork-name"],
+        ("secret", Some("list")) => &[
+            "--repo",
+            "--app",
+            "--env",
+            "--org",
+            "--json",
+            "--jq",
+            "--template",
+        ],
+        ("variable", Some("list" | "get")) => {
+            &["--repo", "--env", "--org", "--json", "--jq", "--template"]
+        }
         // Gated subcommands: every non-boolean flag in cli/cli b546819
         // (pkg/cmd/{pr,issue,label}), plus `--repo`.
         ("pr", Some("checkout")) => &["--repo", "--branch", "--worktree"],
@@ -843,8 +1007,9 @@ const REPO_OPERAND_SUBCOMMANDS: &[&str] = &[
 fn repo_selector_values<'a>(args: &[&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
     let mut out: Vec<std::borrow::Cow<str>> =
         repo_flag_values(args).into_iter().map(Into::into).collect();
-    if let Some(cmd) = parse_command(args) {
-        out.extend(cmd.repo_flag.clone().map(Into::into));
+    // Host checks must see the original spelling, including clustered flags.
+    if let Some(cmd) = parse_command_raw(args) {
+        out.extend(cmd.repo_flag.map(Into::into));
         if cmd.command == "repo"
             && let Some(sub) = cmd.subcommand.as_deref()
             && REPO_OPERAND_SUBCOMMANDS.contains(&sub)
@@ -999,10 +1164,10 @@ pub fn pin_host(pin: &str) -> &str {
     split_member(pin.strip_prefix("github.com/").unwrap_or(pin)).0
 }
 
-/// Whether `gh_guard.hosts` is set to anything but the default.
+/// Whether `gh_guard.hosts` was explicitly set.
 #[must_use]
 pub fn hosts_configured() -> bool {
-    gh_hosts() != [DEFAULT_GH_HOST]
+    configured_gh_hosts().is_some()
 }
 
 /// Maximum bytes read from `gh auth git-credential` stdin before refusing.
@@ -1615,8 +1780,8 @@ static POLICY: &[PolicyEntry] = &[
     PolicyEntry {
         command: "secret",
         subcommand: "list",
-        decision: Decision::Allow,
-        reason: "read-only (names only)",
+        decision: Decision::ScopeCheck,
+        reason: "repository-scoped read (names only)",
     },
     PolicyEntry {
         command: "secret",
@@ -1634,14 +1799,14 @@ static POLICY: &[PolicyEntry] = &[
     PolicyEntry {
         command: "variable",
         subcommand: "list",
-        decision: Decision::Allow,
-        reason: "read-only",
+        decision: Decision::ScopeCheck,
+        reason: "repository-scoped read",
     },
     PolicyEntry {
         command: "variable",
         subcommand: "get",
-        decision: Decision::Allow,
-        reason: "read-only",
+        decision: Decision::ScopeCheck,
+        reason: "repository-scoped read",
     },
     PolicyEntry {
         command: "variable",
@@ -2190,6 +2355,30 @@ fn canonical_subcommand<'a>(command: &str, word: &'a str) -> &'a str {
 /// Expects `args` to be the arguments *after* the `gh` binary name,
 /// i.e. `["pr", "create", "--title", "fix: bug"]`.
 pub fn parse_command(args: &[&str]) -> Option<ParsedCommand> {
+    parse_command_with_raw_repo(args).map(|(cmd, _)| cmd)
+}
+
+fn shorthand_repo_flag(value: &str) -> Option<(&str, &str)> {
+    let (host, repo) = split_member(value);
+    (crate::config::validate_gh_host(host).is_ok() && valid_shorthand_repo(repo))
+        .then_some((host, repo))
+}
+
+fn parse_command_with_raw_repo(args: &[&str]) -> Option<(ParsedCommand, Option<String>)> {
+    let mut cmd = parse_command_raw(args)?;
+    let raw_repo = cmd.repo_flag.clone();
+    // Normalize only shorthand for github.com. Clone URLs and other hosts
+    // must not turn into a github.com scope member.
+    if let Some((host, repo)) = raw_repo.as_deref().and_then(shorthand_repo_flag)
+        && host.eq_ignore_ascii_case(DEFAULT_GH_HOST)
+        && raw_repo.as_deref() != Some(repo)
+    {
+        cmd.repo_flag = Some(repo.to_string());
+    }
+    Some((cmd, raw_repo))
+}
+
+fn parse_command_raw(args: &[&str]) -> Option<ParsedCommand> {
     if args.is_empty() {
         return None;
     }
@@ -2484,12 +2673,20 @@ pub fn evaluate(cmd: &ParsedCommand) -> PolicyResult {
 
 /// Look up the policy decision for a parsed command, respecting policy flags.
 pub fn evaluate_with_policy(cmd: &ParsedCommand, allow_api_write: bool) -> PolicyResult {
+    evaluate_with_extensions(cmd, allow_api_write, gh_extensions())
+}
+
+fn evaluate_with_extensions(
+    cmd: &ParsedCommand,
+    allow_api_write: bool,
+    extensions: &[String],
+) -> PolicyResult {
     // Special handling for `gh api`
     if cmd.command == "api" {
         return evaluate_api(cmd, allow_api_write);
     }
 
-    if let Some(result) = non_builtin_decision(&cmd.command, gh_extensions()) {
+    if let Some(result) = non_builtin_decision(&cmd.command, extensions) {
         return result;
     }
 
@@ -2586,7 +2783,7 @@ fn valid_api_ident(segment: &str) -> bool {
 /// Allowlist of `repos/{owner}/{repo}/...` sub-paths permitted for cross-repo
 /// REST GET reads (code and project data only; secrets, hooks, advisories,
 /// collaborators, traffic, and environment secrets/variables stay scoped to the
-/// startup repository).
+/// repositories in the configured scope).
 fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
     let valid_tail = |tail: &[&str]| !tail.is_empty() && tail.iter().all(|s| valid_api_ident(s));
 
@@ -2606,7 +2803,11 @@ fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
         | ["deployments"]
         | ["environments"] => true,
         ["commits", sha] => valid_api_ident(sha),
-        ["commits", sha, "check-runs" | "status" | "statuses"] => valid_api_ident(sha),
+        [
+            "commits",
+            sha,
+            "check-runs" | "status" | "statuses" | "comments" | "pulls",
+        ] => valid_api_ident(sha),
         ["compare", tail @ ..] => valid_tail(tail),
         ["contents", tail @ ..] | ["releases", tail @ ..] => {
             tail.iter().all(|s| valid_api_ident(s))
@@ -2614,10 +2815,14 @@ fn is_allowed_cross_repo_subpath(rest: &[&str]) -> bool {
         ["git", "blobs" | "trees" | "commits" | "tags", tail @ ..] => valid_tail(tail),
         ["git", "refs", tail @ ..] => tail.iter().all(|s| valid_api_ident(s)),
         ["branches", branch] => valid_api_ident(branch),
+        ["issues" | "pulls", "comments", id] => valid_api_ident(id),
         ["pulls", n] => valid_api_ident(n),
         ["pulls", n, "files" | "commits" | "reviews" | "comments"] => valid_api_ident(n),
+        ["pulls", n, "reviews", id] | ["pulls", n, "reviews", id, "comments"] => {
+            valid_api_ident(n) && valid_api_ident(id)
+        }
         ["issues", n] => valid_api_ident(n),
-        ["issues", n, "comments" | "events" | "timeline"] => valid_api_ident(n),
+        ["issues", n, "comments" | "events" | "timeline" | "labels"] => valid_api_ident(n),
         ["actions", "runs"] | ["actions", "workflows"] => true,
         ["actions", "runs", id] => valid_api_ident(id),
         ["actions", "runs", id, "jobs" | "logs"] => valid_api_ident(id),
@@ -3156,8 +3361,7 @@ fn requires_invocation_repo_check(cmd: &ParsedCommand) -> bool {
 /// `extension`, `attestation`, `copilot`, ssh/gpg keys) do not resolve a
 /// repository from the cwd, so they stay usable from any directory.
 const CWD_SCOPED_COMMANDS: &[&str] = &[
-    "pr", "issue", "run", "workflow", "release", "label", "cache", "secret", "variable", "repo",
-    "ruleset",
+    "pr", "issue", "run", "workflow", "release", "label", "cache", "repo", "ruleset",
 ];
 
 /// Subcommands of a [`CWD_SCOPED_COMMANDS`] group that do not target the cwd
@@ -3217,6 +3421,7 @@ fn out_of_scope_cwd_error(
 /// The startup scope stays authoritative and the *matched member* is pinned into
 /// `GH_REPO`. An implicit repo-scoped read from a repository outside the set is
 /// blocked instead of being silently answered from a member of it.
+/// An explicitly qualified cross-repo read keeps its own host.
 ///
 /// With several members the pin is only ever the member the command itself
 /// names, or the one its cwd resolves to. When neither is known, a one-member
@@ -3225,6 +3430,7 @@ fn out_of_scope_cwd_error(
 /// guess wrong about.
 fn allow_tier_approval(
     cmd: &ParsedCommand,
+    explicit_repo_host: Option<&str>,
     policy: &GatePolicy,
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
@@ -3239,6 +3445,12 @@ fn allow_tier_approval(
     // member pins to that member, never to the launch repository.
     if let Some(member) = is_repo_in_scope(cmd, &scope, None) {
         return Ok(approval_from_scope(Some(member)));
+    }
+    if let Some(host) = explicit_repo_host {
+        return Ok(GateApproval {
+            host_pin: Some(host.to_ascii_lowercase()),
+            ..GateApproval::default()
+        });
     }
     if allow_tier_requires_invocation_repo_check(cmd)
         && let Ok(invocation_repo) = resolve_invocation_repo(real_git)
@@ -3335,9 +3547,11 @@ fn decode_api_path(path: &str) -> Option<String> {
 /// It needs `--local --no-includes`, which is stricter than the shared path.
 /// `real_git` must be a [`crate::git::trusted_git`] path — this runs in the
 /// unsandboxed parent at launch, so a `PATH`-resolved binary here is a previous
-/// session's planted `git` executing as the user. `git config` executes nothing, so
-/// the shared `-c` overrides would add no security here. If this ever grows a
-/// subcommand that reads working-tree content, move it onto the shared path.
+/// session's planted `git` executing as the user. `git config` executes nothing;
+/// [`crate::git::distrust_repo_config`] is applied anyway, as on the shared
+/// path, so no lazy fetch or transport is reachable from it. If
+/// this ever grows a subcommand that reads working-tree content, move it onto
+/// the shared path.
 #[allow(clippy::disallowed_methods)] // `real_git` is a git::trusted_git() path supplied by the caller
 pub fn detect_current_repo(real_git: &Path, project_dir: &Path) -> Result<String, String> {
     let mut command = crate::clean_env::helper_command(real_git);
@@ -3346,6 +3560,7 @@ pub fn detect_current_repo(real_git: &Path, project_dir: &Path) -> Result<String
             command.env_remove(key);
         }
     }
+    crate::git::distrust_repo_config(&mut command);
 
     command
         .args([
@@ -3520,15 +3735,12 @@ pub fn generate_wrapper_script(
     };
     // Only a configured list reaches the wrapper, so with `gh_guard.hosts`
     // unset the script is byte-identical to one written before the key existed.
-    let hosts_flag: String = if policy.hosts == [DEFAULT_GH_HOST] {
-        String::new()
-    } else {
-        policy
-            .hosts
-            .iter()
-            .map(|host| format!(" --gh-host {}", shell_escape(host)))
-            .collect()
-    };
+    let hosts_flag: String = policy
+        .hosts
+        .iter()
+        .flatten()
+        .map(|host| format!(" --gh-host {}", shell_escape(host)))
+        .collect();
     let ext_flag: String = policy
         .allow_extensions
         .iter()
@@ -3643,7 +3855,7 @@ pub struct GateApproval {
     /// The caller must set `GH_REPO` to this value before executing `gh`, pinning
     /// the operation to the same repository the guard approved.
     pub repo_scope: Option<String>,
-    /// Destination host pinned for an unpinned cross-repo `gh api` read.
+    /// Destination host pinned for a cross-repo read without a repository pin.
     ///
     /// When set, the caller must set `GH_HOST` to this value and pass it to
     /// [`github_token_allowed`] so a bare cross-repo GET cannot fall back to
@@ -3702,10 +3914,6 @@ fn arg_reveals_token(arg: &str) -> bool {
 
 /// Evaluate a full command and return a human-friendly verdict.
 ///
-/// Used by `cplt check` (`check.rs`), which explains what the guard would do.
-/// The `gh-gate` subcommand does not come through here: it has the startup
-/// scope captured before launch and calls `gate_with_repo_scope` instead.
-///
 /// Returns the repository scope when one could be resolved, or an error when
 /// the command is blocked. An allowed decision does not imply a scope — a
 /// command that needs none is allowed without resolving one.
@@ -3714,25 +3922,36 @@ pub fn gate(
     project_dir: &Path,
     policy: &GatePolicy,
 ) -> Result<GateApproval, Refusal> {
-    // Trusted, not PATH (#250). The only caller is `cplt check`, which runs in
-    // the UNSANDBOXED parent, so a `git` planted in a write+exec directory on
-    // PATH would execute as the user. `gate_with_git` documents its parameter
-    // as a trusted binary; passing `Path::new("git")` kept that promise by
-    // convention rather than by the code.
-    //
-    // No trusted git means the scope cannot be verified, so the resolver errors
-    // and scope-checked commands are refused. That matches what the gh wrapper
-    // already tells the user in the same situation, and it fails closed: the
-    // alternative is answering a scope question with an unverified answer.
-    // Resolved once, and passed to BOTH consumers: the scope resolver below and
-    // `gate_with_scope_resolver`'s own `real_git`, which #230 uses to verify the
-    // invocation repo of an implicit target. Passing `None` there would silently
-    // skip that check.
+    gate_for_project(
+        args,
+        project_dir,
+        policy,
+        &[],
+        configured_gh_hosts(),
+        gh_extensions(),
+    )
+}
+
+pub(crate) fn gate_for_project(
+    args: &[&str],
+    project_dir: &Path,
+    policy: &GatePolicy,
+    repo_scope: &[String],
+    hosts: Option<&[String]>,
+    extensions: &[String],
+) -> Result<GateApproval, Refusal> {
+    // `check` runs outside the sandbox, so never resolve git through PATH (#250).
+    // Use the same binary to discover scope and verify an implicit target (#230).
     let trusted = crate::git::trusted_git();
-    gate_with_scope_resolver(
+    gate_with_scope_resolver_for(
         args,
         policy,
+        hosts,
+        extensions,
         || {
+            if !repo_scope.is_empty() {
+                return Ok(repo_scope.to_vec());
+            }
             let git = trusted.ok_or_else(|| {
                 "no git in a trusted directory, so the repository scope cannot be verified"
                     .to_string()
@@ -3794,7 +4013,14 @@ fn gate_with_scope_resolver(
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
-    gate_with_scope_resolver_for(args, policy, gh_hosts(), resolve_scope, real_git)
+    gate_with_scope_resolver_for(
+        args,
+        policy,
+        configured_gh_hosts(),
+        gh_extensions(),
+        resolve_scope,
+        real_git,
+    )
 }
 
 /// The one exit of the gate. Every approval that pins a repository (`GH_REPO`)
@@ -3803,17 +4029,19 @@ fn gate_with_scope_resolver(
 fn gate_with_scope_resolver_for(
     args: &[&str],
     policy: &GatePolicy,
-    hosts: &[String],
+    hosts: Option<&[String]>,
+    extensions: &[String],
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
-    let approval = gate_decision(args, policy, hosts, resolve_scope, real_git)?;
+    let approval = gate_decision(args, policy, hosts, extensions, resolve_scope, real_git)?;
     // Writes only: a read by URL follows the same cross-repo read policy as
     // the equivalent `-R` read, which the pin does not restrict either.
     if let Some(pin) = approval.repo_scope.as_deref()
         && let Some(cmd) = parse_command(args)
         && (approval.check_merge_protection
-            || evaluate_with_policy(&cmd, policy.allow_api_write).decision == Decision::ScopeCheck)
+            || evaluate_with_extensions(&cmd, policy.allow_api_write, extensions).decision
+                == Decision::ScopeCheck)
     {
         let (host, repo) = split_member(pin);
         let member = member_name(host, repo);
@@ -3834,10 +4062,17 @@ fn gate_with_scope_resolver_for(
 fn gate_decision(
     args: &[&str],
     policy: &GatePolicy,
-    hosts: &[String],
+    configured_hosts: Option<&[String]>,
+    extensions: &[String],
     resolve_scope: impl FnOnce() -> Result<Vec<String>, String>,
     real_git: Option<&Path>,
 ) -> Result<GateApproval, Refusal> {
+    let extension_pin = match listed_extension_argv_for(args, extensions, configured_hosts) {
+        Some(Ok((_, pin))) => pin,
+        Some(Err(refusal)) => return Err(refusal),
+        None => None,
+    };
+    let hosts = configured_hosts.unwrap_or(default_gh_hosts());
     if let Some(flag) = misplaced_flag(args) {
         return Err(Refusal {
             headline: format!("'{flag}' before the gh subcommand is not allowed."),
@@ -3848,10 +4083,7 @@ fn gate_decision(
             agent_note: &[RESTRICTED, NOTE],
         });
     }
-    if let Some(Err(flag)) = listed_extension_argv(args) {
-        return Err(extension_flag_refusal(&flag));
-    }
-    let Some(cmd) = parse_command(args) else {
+    let Some((cmd, raw_repo)) = parse_command_with_raw_repo(args) else {
         // No command parsed — this happens for `gh --help`, `gh --version`, `gh help`, etc.
         // These are read-only informational invocations — always allow.
         return Ok(GateApproval::default());
@@ -3892,7 +4124,7 @@ fn gate_decision(
         });
     }
 
-    let mut result = evaluate_with_policy(&cmd, policy.allow_api_write);
+    let mut result = evaluate_with_extensions(&cmd, policy.allow_api_write, extensions);
 
     // `allow_pr_merge` turns the merge Block into a ScopeCheck; the ruleset
     // condition is checked by the caller, which can reach the network.
@@ -3933,7 +4165,7 @@ fn gate_decision(
     // Every word that could select a repository must agree with the one the
     // parser picked; otherwise an arity mismatch could gate one repository
     // while gh targets another. Nothing needs two, so refuse rather than pick.
-    if repo_selector_ambiguous(args, cmd.repo_flag.as_deref()) {
+    if repo_selector_ambiguous(args, raw_repo.as_deref()) {
         return Err(Refusal {
             headline: "'gh' was given an ambiguous repository selector.".to_string(),
             guidance: "Pass a single -R/--repo, and do not start a flag value with \
@@ -3972,6 +4204,26 @@ fn gate_decision(
             agent_note: &[RESTRICTED, NOTE],
         });
     }
+
+    // Search uses a CSV filter, and extension pins were already validated.
+    // Validate full selector URLs without using their parsed identities for scope checks.
+    let shorthand = raw_repo.as_deref().and_then(shorthand_repo_flag);
+    if cmd.command != "search"
+        && extension_pin.is_none()
+        && shorthand.is_none()
+        && raw_repo
+            .as_deref()
+            .is_some_and(|value| repo_selector_url(value).is_none())
+    {
+        return Err(Refusal {
+            headline: "'gh' was given an invalid -R/--repo value.".to_string(),
+            guidance: "Use '-R OWNER/REPO' or '--repo=HOST/OWNER/REPO'.".to_string(),
+            agent_note: &[RESTRICTED, NOTE],
+        });
+    }
+    let explicit_repo_host = shorthand
+        .filter(|(_, repo)| raw_repo.as_deref() != Some(*repo))
+        .map(|(host, _)| host);
 
     // `-h` before a `gh auth` subcommand may swallow the subcommand name, so
     // the guard and gh can read different hosts (#1106).
@@ -4045,10 +4297,32 @@ fn gate_decision(
     }
 
     match result.decision {
-        Decision::Allow => allow_tier_approval(&cmd, policy, resolve_scope, real_git),
+        Decision::Allow => {
+            allow_tier_approval(&cmd, explicit_repo_host, policy, resolve_scope, real_git)
+        }
         Decision::ScopeCheck => {
             if !policy.scope_check {
                 return Ok(GateApproval::default());
+            }
+
+            // `gh secret list` and `gh variable list|get` accept `-o/--org` and
+            // `-u/--user` to read organization- or user-level settings without
+            // `-R`. Refuse those under scope_check so they cannot bypass the
+            // repository scope (#1354).
+            if matches!(cmd.command.as_str(), "secret" | "variable")
+                && let Some(flag) = org_or_user_scope_flag(&cmd, args)
+            {
+                return Err(Refusal {
+                    headline: format!(
+                        "'gh {} {}' with '{flag}' targets organization or user settings outside \
+                         repository scope.",
+                        cmd.command,
+                        cmd.subcommand.as_deref().unwrap_or("")
+                    ),
+                    guidance: "Run it against an in-scope repository without org/user scope flags."
+                        .to_string(),
+                    agent_note: &[RESTRICTED, NOTE],
+                });
             }
 
             let cross_repo_read = is_cross_repo_api_read(&cmd);
@@ -4114,6 +4388,26 @@ fn gate_decision(
                 // `-R`, REST GET reads via `gh api` are allowed on allowlisted
                 // endpoints, and another repository the user works in can be
                 // named into the scope set.
+                let target = cmd.repo_flag.clone().or_else(|| {
+                    if api_destination_host(&cmd) != "github.com" {
+                        return None;
+                    }
+                    let endpoint = github_api_endpoint_path(cmd.api_endpoint.as_deref()?).ok()?;
+                    extract_repo_from_api_path(endpoint)
+                });
+                // Only validated identities can appear in copyable shell commands.
+                // The raw selector can differ only by a validated github.com prefix.
+                let clone_hint = target
+                    .filter(|target| crate::link::is_valid_identity(target))
+                    .and_then(|target| {
+                        let (_, name) = target.split_once('/')?;
+                        let clone_target = raw_repo.as_deref().unwrap_or(&target);
+                        Some(format!(
+                            " From the startup repository, run `gh repo clone {clone_target} ../{name}` \
+                             followed by `cplt link {target} ../{name}`."
+                        ))
+                    })
+                    .unwrap_or_default();
                 Err(Refusal {
                     headline: format!(
                         "'gh {}{}' targets '{}' which is outside the startup repo '{}'.",
@@ -4122,7 +4416,7 @@ fn gate_decision(
                             .as_deref()
                             .map(|s| format!(" {s}"))
                             .unwrap_or_default(),
-                        cmd.repo_flag
+                        raw_repo
                             .as_deref()
                             .or(cmd.api_endpoint.as_deref())
                             .unwrap_or("unknown"),
@@ -4137,11 +4431,14 @@ fn gate_decision(
                          `repos/<owner>/<repo>/...`, `search/*`, `orgs/<org>/repos`, \
                          `users/<user>`, `users/<user>/repos`, or `rate_limit`; pass `-X GET` with \
                          `-f`/`-F` query parameters, without `--input`) are allowed against any \
-                         repository. Writes and state changes remain limited to the scope set. \
+                         repository. Writes, state changes, and repository-scoped reads (secrets, \
+                         variables) remain limited to the scope set. \
                          If the agent works in that repository too and it is checked out on this \
                          machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>` \
                          and it joins the scope set — beside this repository or inside it, \
-                         either works. Otherwise relaunch cplt against that repository.",
+                         either works. If it only exists on GitHub, ask the operator to clone \
+                         it beside the startup checkout outside cplt and link it by name, \
+                          then relaunch cplt.{clone_hint}",
                         bare_api_path_hint(&cmd, invocation_repo.as_deref(), &scope),
                         result.reason,
                     ),
@@ -4194,7 +4491,7 @@ fn gate_decision(
         }),
         Decision::Unknown => match policy.unknown_command {
             UnknownCommandDecision::Allow => {
-                allow_tier_approval(&cmd, policy, resolve_scope, real_git)
+                allow_tier_approval(&cmd, explicit_repo_host, policy, resolve_scope, real_git)
             }
             UnknownCommandDecision::Block => Err(Refusal {
                 headline: format!(
@@ -4213,6 +4510,45 @@ fn gate_decision(
             }),
         },
     }
+}
+
+/// Detect `-o`/`--org` or `-u`/`--user` on `gh secret`/`gh variable` commands,
+/// skipping values of value-taking flags so `-e -o` is not a false positive and
+/// never breaking on `--` so `-t -- ... -o other-org` cannot bypass the check.
+fn org_or_user_scope_flag(cmd: &ParsedCommand, args: &[&str]) -> Option<&'static str> {
+    let short_val = subcommand_short_value_flags(&cmd.command, cmd.subcommand.as_deref());
+    let long_val = subcommand_long_value_flags(&cmd.command, cmd.subcommand.as_deref());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--org" || arg.starts_with("--org=") {
+            return Some("--org");
+        }
+        if arg == "--user" || arg.starts_with("--user=") {
+            return Some("--user");
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+        {
+            for ch in short.chars() {
+                if ch == '=' {
+                    break;
+                }
+                if ch == 'o' {
+                    return Some("-o");
+                }
+                if ch == 'u' {
+                    return Some("-u");
+                }
+                if short_val.contains(&ch) {
+                    break;
+                }
+            }
+        }
+        i += 1 + usize::from(flag_takes_next(arg, short_val, long_val));
+    }
+    None
 }
 
 /// `gh api graphql`: read-only queries rooted at a repository in scope, and a
@@ -5957,10 +6293,19 @@ pub fn gate_git(
 
     // Recursive submodule pushes run through git's own child git, not this
     // wrapper, so no remote or branch rule applies to them. Refuse them.
-    if prevent_push && sub == "push" && push_recurses_submodules(sub_args, real_git, &repo_args) {
+    let recurses = if prevent_push && sub == "push" {
+        push_recurses_submodules(sub_args, real_git, &repo_args)
+    } else {
+        Some(false)
+    };
+    if recurses != Some(false) {
+        let headline = if recurses.is_some() {
+            "'git push' with submodule recursion is not allowed while push prevention is active."
+        } else {
+            "git could not read push.recurseSubmodules and submodule.recurse, so this push may include submodules."
+        };
         return Err(Refusal {
-            headline: "'git push' with submodule recursion is not allowed while push prevention is active."
-                .to_string(),
+            headline: headline.to_string(),
             guidance: "Submodule pushes would not get the push rules applied.\n\
                        Push each submodule separately from its own directory, then push this repository\n\
                        with `--recurse-submodules=no` (or `=check`)."
@@ -6014,6 +6359,19 @@ pub fn gate_git(
                 "{name} picks the program that connects to the remote, so it is recorded at launch.\n\
                  Restore it, or start a new session with the value you need."
             ),
+            agent_note: &[NOTE],
+        });
+    }
+    if prevent_push
+        && sub == "push"
+        && (protect_default_branch_only || !allow_push_rules.is_empty())
+        && repo_facts.unanswered_for(&repo_args, real_git)
+    {
+        return Err(Refusal {
+            headline: UNANSWERED_HEADLINE.to_string(),
+            guidance: "Commit your changes locally, then start a new session and push again.\n\
+                       If this keeps happening, run `git status` in the repository outside the sandbox: it should finish right away, without an error."
+                .to_string(),
             agent_note: &[NOTE],
         });
     }
@@ -6267,8 +6625,9 @@ pub fn gate_git(
             // operator writing `remote = "origin"` was never thinking about.
             //
             // The requirement needs the session to KNOW its repositories. When
-            // no facts were captured at launch — git unavailable in the parent
-            // — there is nothing to compare against, and the rule falls back to
+            // no facts were captured at launch — git unavailable in the parent,
+            // which is not the same as git failing on a repository, refused above —
+            // there is nothing to compare against, and the rule falls back to
             // the URL identity that shipped rather than refusing every push
             // with a reason the operator cannot act on. That condition is
             // decided parent-side at launch and warned about there; the agent
@@ -6595,12 +6954,13 @@ fn is_unconstrainable_push_flag(arg: &str) -> bool {
 /// or `submodule.recurse` being on counts (git lets the later one win, so the
 /// guard does not try to order them). Only `no`/`off`/`false`/`0` and `check`
 /// push nothing; any other value, including the bare flag (whose value git takes
-/// from the next token), counts as recursion.
+/// from the next token), counts as recursion. `None` when git could not read the
+/// settings.
 fn push_recurses_submodules(
     push_args: &[&str],
     real_git: Option<&Path>,
     repo_args: &[&str],
-) -> bool {
+) -> Option<bool> {
     let off = |v: &str| {
         matches!(
             v.to_ascii_lowercase().as_str(),
@@ -6629,24 +6989,28 @@ fn push_recurses_submodules(
         }
         i += 1;
     }
-    if let Some(f) = flag {
-        return f;
+    if flag.is_some() {
+        return flag;
     }
+    // Without git to ask, the checks below refuse the push.
     let Some(git) = real_git else {
-        return false;
+        return Some(false);
     };
     // Empty output means unset. A valueless `push.recurseSubmodules` also reads
     // empty, and git itself refuses to push with it ("bad ... argument").
-    let set = |args: &[&str]| {
-        run_git(git, repo_args, args)
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|v| !v.is_empty())
+    let value = |args: &[&str]| {
+        let output = run_git_any_status(git, repo_args, args)?;
+        match output.status.code() {
+            Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Some(1) if output.stdout.is_empty() => Some(String::new()),
+            _ => None,
+        }
     };
+    let push = value(&["config", "--get", "push.recurseSubmodules"])?;
+    // `--bool` lets git normalize the valueless form and yes/on/1.
+    let all = value(&["config", "--bool", "--get", "submodule.recurse"])?;
     // git lets whichever key appears later win; refuse if either is on.
-    set(&["config", "--get", "push.recurseSubmodules"]).is_some_and(|v| !off(&v))
-        // `--bool` lets git normalize the valueless form and yes/on/1.
-        || set(&["config", "--bool", "--get", "submodule.recurse"]).is_some_and(|v| v == "true")
+    Some((!push.is_empty() && !off(&push)) || all == "true")
 }
 
 /// What a `git push` writes to, as far as a branch filter can be enforced.
@@ -6867,6 +7231,99 @@ pub fn git_subcommand_index<S: AsRef<str>>(args: &[S]) -> Option<usize> {
     None
 }
 
+/// Select the worktree removal hint only after known, nonterminal Git globals.
+/// The guard's permissive policy parser intentionally has different rules.
+pub fn is_git_worktree_remove(mut args: &[&str]) -> bool {
+    while let Some((&arg, rest)) = args.split_first() {
+        match arg {
+            "worktree" => return rest.first() == Some(&"remove"),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--shallow-file" | "--attr-source" => {
+                let Some((_, tail)) = rest.split_first() else {
+                    return false;
+                };
+                args = tail;
+            }
+            "-p"
+            | "--paginate"
+            | "-P"
+            | "--no-pager"
+            | "--bare"
+            | "--no-replace-objects"
+            | "--no-lazy-fetch"
+            | "--no-advice"
+            | "--literal-pathspecs"
+            | "--no-literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks" => args = rest,
+            _ if arg.split_once('=').is_some_and(|(flag, _)| {
+                matches!(
+                    flag,
+                    "--exec-path"
+                        | "--git-dir"
+                        | "--work-tree"
+                        | "--namespace"
+                        | "--config-env"
+                        | "--attr-source"
+                )
+            }) =>
+            {
+                args = rest;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn worktree_remove_matcher_stops_at_terminal_or_unknown_options() {
+    for prefix in [
+        &[][..],
+        &["-C", "."],
+        &["-C", "worktree", "--no-pager", "--git-dir=.git"],
+        &["-c", "user.name=Git", "--exec-path=/usr/lib/git-core"],
+        &["--no-advice", "--no-lazy-fetch", "--attr-source=HEAD"],
+    ] {
+        assert!(is_git_worktree_remove(
+            &[prefix, &["worktree", "remove", "wt"]].concat()
+        ));
+    }
+    for option in [
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "--exec-path",
+        "--html-path",
+        "--man-path",
+        "--info-path",
+        "--list-cmds",
+        "--list-cmds=unknown",
+        "--unknown",
+        "--unknown=value",
+        "--",
+        "-C.",
+        "-cuser.name=Git",
+        "-C",
+    ] {
+        assert!(
+            !is_git_worktree_remove(&[option, "worktree", "remove", "wt"]),
+            "{option}"
+        );
+    }
+    for args in [
+        &["status", "worktree", "remove"][..],
+        &["worktree", "list"],
+        &["worktree", "--help", "remove"],
+    ] {
+        assert!(!is_git_worktree_remove(args), "{args:?}");
+    }
+}
+
 /// The `-C` / `--git-dir` / `--work-tree` arguments of a git invocation, in
 /// order, so the guard's own git calls resolve against the repository the
 /// command actually targets rather than the launch repository (#215).
@@ -6975,6 +7432,17 @@ fn run_git_any_status(
         ) {
             cmd.env(key, value);
         }
+    }
+    // Outside the sandbox the repository's config is untrusted: no lazy
+    // fetch (a `rev-parse` peel can start one) and no transport, so neither
+    // `remote.<r>.uploadpack`, an `ext::` URL nor `core.sshCommand` runs.
+    // Not the `CONFIG_OVERRIDES`: these queries read config the gate judges
+    // by (`submodule.recurse` among them), and run nothing those keys name.
+    // `refuse_transport` adds only `help.autocorrect` and `alias.remote-/`.
+    // No `git::neutralise_filters`: `config`, `remote`, `rev-parse` and
+    // `symbolic-ref` read no working-tree content, so run no filter.
+    if !IN_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::git::refuse_transport(&mut cmd);
     }
     // The session runs git with GIT_CONFIG_NOSYSTEM=1 (HARDENING_ENV_VARS);
     // facts captured at launch must see the same config the gate later does.
@@ -7155,16 +7623,21 @@ pub fn transport_env(
 /// sees in the repository `repo_args` targets, as raw `config -z` output.
 /// `None` when git cannot answer.
 fn transport_config(real_git: &Path, repo_args: &[&str]) -> Option<String> {
-    let output = run_git_any_status(
+    parse_transport_config(&run_git_any_status(
         real_git,
         repo_args,
-        &[
-            "config",
-            "-z",
-            "--get-regexp",
-            r"^(core\.(sshcommand|gitproxy)|ssh\..*|http\.(.*\.)?proxy|remote\..*\.proxy)$",
-        ],
-    )?;
+        TRANSPORT_CONFIG_QUERY,
+    )?)
+}
+
+const TRANSPORT_CONFIG_QUERY: &[&str] = &[
+    "config",
+    "-z",
+    "--get-regexp",
+    r"^(core\.(sshcommand|gitproxy)|ssh\..*|http\.(.*\.)?proxy|remote\..*\.proxy)$",
+];
+
+fn parse_transport_config(output: &std::process::Output) -> Option<String> {
     match output.status.code() {
         Some(0) => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
         Some(1) if output.stdout.is_empty() => Some(String::new()),
@@ -7315,9 +7788,50 @@ pub struct RepoFacts {
     /// the agent can set the env var to anything.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub worktree_root: String,
+    /// git could not read this repository at launch: it gave no answer, twice,
+    /// or it failed although a repository is there. Kept apart from an empty
+    /// `git_common_dir`, which means there is no repository. An unanswered
+    /// repository matches no push.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
 }
 
+const UNANSWERED_HEADLINE: &str =
+    "git could not read this repository when this session started, so cplt cannot check this push.";
+
 impl RepoFacts {
+    /// Whether git left any repository of this session unanswered at launch.
+    fn any_unanswered(&self) -> bool {
+        self.unanswered || self.named.iter().any(|n| n.unanswered)
+    }
+
+    /// The launch warning for the pushes [`gate_git`] will refuse because of
+    /// [`Self::unanswered`]. `None` when `policy` refuses or allows them anyway.
+    #[must_use]
+    pub fn unanswered_warning(&self, policy: &crate::config::GitGuardPolicy) -> Option<String> {
+        let judged = policy.prevent_push
+            && (policy.protect_default_branch_only || !policy.allow_push.is_empty());
+        if !judged || !self.any_unanswered() {
+            return None;
+        }
+        let dirs: Vec<&str> = std::iter::once(self)
+            .chain(&self.named)
+            .filter(|m| m.unanswered)
+            .map(|m| m.project_dir.as_str())
+            .collect();
+        Some(format!(
+            "git guard: git could not read {}, so pushes from there are refused in this session. \
+             Run `git status` there, fix what it reports, then start a new session.",
+            dirs.join(", ")
+        ))
+    }
+
+    /// Whether the push matches no repository of this session while one of them
+    /// was left unanswered, so it may be that one.
+    fn unanswered_for(&self, repo_args: &[&str], real_git: Option<&Path>) -> bool {
+        self.any_unanswered() && !self.describes(repo_args, real_git)
+    }
+
     /// Whether these facts describe the repository `repo_args` targets.
     ///
     /// A `-C <dir>` naming the very repository the facts were captured for is
@@ -7363,9 +7877,11 @@ impl RepoFacts {
     /// Whether a `git` command (`args` starting after the binary name) runs in
     /// a repository this session has in scope. Returns `true` when no scope
     /// facts were captured at launch so callers degrade gracefully when parent
-    /// git is unavailable.
+    /// git is unavailable. A git that was there and could not read a repository
+    /// is not that case: see [`Self::unanswered`].
     pub fn is_in_scope(&self, args: &[&str], real_git: Option<&Path>) -> bool {
-        let scope_known = !self.git_common_dir.is_empty()
+        let scope_known = self.any_unanswered()
+            || !self.git_common_dir.is_empty()
             || self.named.iter().any(|n| !n.git_common_dir.is_empty());
         if !scope_known {
             return true;
@@ -7376,6 +7892,9 @@ impl RepoFacts {
     }
 
     fn describes_self(&self, repo_args: &[&str], real_git: Option<&Path>) -> bool {
+        if self.unanswered {
+            return false;
+        }
         if repo_args.is_empty() {
             let (Some(git), false) = (real_git, self.git_common_dir.is_empty()) else {
                 return false;
@@ -7510,11 +8029,15 @@ impl RepoFacts {
 /// against; canonicalized on top so a symlinked path (`/tmp` → `/private/tmp`)
 /// compares equal to the baked one.
 fn git_common_dir(real_git: &Path, repo_args: &[&str]) -> Option<String> {
-    let output = run_git(
-        real_git,
-        repo_args,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
+    parse_common_dir(&run_git_any_status(real_git, repo_args, COMMON_DIR_QUERY)?)
+}
+
+const COMMON_DIR_QUERY: &[&str] = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
+
+fn parse_common_dir(output: &std::process::Output) -> Option<String> {
+    if !output.status.success() {
+        return None;
+    }
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if path.is_empty() {
         return None;
@@ -7525,6 +8048,59 @@ fn git_common_dir(real_git: &Path, repo_args: &[&str]) -> Option<String> {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+/// A launch query, asked a second time when git gave no answer: it did not
+/// start, timed out or was killed. `None` when the second try got none either.
+/// An error exit is not asked again: git would say the same.
+fn ask_twice(real_git: &Path, repo_args: &[&str], args: &[&str]) -> Option<std::process::Output> {
+    let ask = || run_git_any_status(real_git, repo_args, args);
+    ask().or_else(ask)
+}
+
+/// Whether a repository is where git looks for one from `dir`, readable or not.
+/// Asked only after git failed there, to tell a repository it could not read
+/// from a directory that has none. `env` is the launch environment.
+///
+/// Broader than git's own test: any `.git` entry counts, and so do two of the
+/// entries a bare repository has. An entry that cannot be examined counts too.
+/// The search ends where git's does, at `GIT_CEILING_DIRECTORIES` and at the
+/// edge of the file system.
+fn repository_present(dir: &Path, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if env("GIT_DIR").is_some() {
+        return true;
+    }
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // As git reads the list: entries after an empty one are not resolved.
+    let mut resolve = true;
+    let mut ceilings = Vec::new();
+    for entry in std::env::split_paths(&env("GIT_CEILING_DIRECTORIES").unwrap_or_default()) {
+        if entry.as_os_str().is_empty() {
+            resolve = false;
+        } else if resolve {
+            ceilings.push(std::fs::canonicalize(&entry).unwrap_or(entry));
+        } else {
+            ceilings.push(entry);
+        }
+    }
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
+    let start = device(&dir);
+    dir.ancestors()
+        .take_while(|a| *a == dir || !ceilings.iter().any(|c| c == a))
+        .take_while(|a| device(a).is_none_or(|d| start.is_none_or(|s| s == d)))
+        .any(|a| {
+            let has = |name: &&str| match std::fs::symlink_metadata(a.join(name)) {
+                Ok(_) => true,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            has(&".git")
+                || ["HEAD", "objects", "refs", "commondir"]
+                    .iter()
+                    .filter(|name| has(name))
+                    .count()
+                    >= 2
+        })
 }
 
 /// Every configured remote of the repository `repo_args` targets.
@@ -7559,13 +8135,29 @@ pub fn capture_repo_facts(real_git: &Path, project_dir: &Path) -> RepoFacts {
 fn capture_repo_facts_for(real_git: &Path, project_dir: &Path, remotes: &[String]) -> RepoFacts {
     let dir = project_dir.to_string_lossy().into_owned();
     let repo_args = ["-C", dir.as_str()];
+    let common_dir = ask_twice(real_git, &repo_args, COMMON_DIR_QUERY);
+    // Not asked after a query that failed twice: a hung git must not cost the
+    // launch another timeout for facts that are already unusable.
+    let transport = common_dir
+        .as_ref()
+        .and_then(|_| ask_twice(real_git, &repo_args, TRANSPORT_CONFIG_QUERY));
+    let git_common_dir = common_dir.as_ref().and_then(parse_common_dir);
+    let transport_config = transport.as_ref().and_then(parse_transport_config);
+    // A git without `--path-format` (before 2.31) prints the flag back. It read
+    // the repository, but cannot say which one this is.
+    let too_old = common_dir
+        .as_ref()
+        .is_some_and(|o| o.status.success() && o.stdout.starts_with(b"--path-format"));
+    let failed = (git_common_dir.is_none() && !too_old) || transport_config.is_none();
     let mut facts = RepoFacts {
         project_dir: std::fs::canonicalize(project_dir)
             .unwrap_or_else(|_| project_dir.to_path_buf())
             .to_string_lossy()
             .into_owned(),
-        git_common_dir: git_common_dir(real_git, &repo_args).unwrap_or_default(),
-        transport_config: transport_config(real_git, &repo_args).unwrap_or_default(),
+        unanswered: transport.is_none()
+            || (failed && repository_present(project_dir, |key| std::env::var_os(key))),
+        git_common_dir: git_common_dir.unwrap_or_default(),
+        transport_config: transport_config.unwrap_or_default(),
         ..RepoFacts::default()
     };
     for remote in remotes {
@@ -7794,12 +8386,21 @@ const LS_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// The branch `url`'s `HEAD` points at, per `git ls-remote --symref`.
 ///
 /// Built by [`crate::git::command`], so it runs the trusted git with the
-/// parent's hardening, including `GIT_TERMINAL_PROMPT=0` and a null stdin. It
-/// runs from `/`, on the URL rather than the remote name, so the repository's
-/// own config (agent-writable on Linux: `protocol.ext.allow`, transport
-/// settings) plays no part, and `GIT_ALLOW_PROTOCOL` refuses `ext::` whatever
-/// the URL says. It also runs in a new session: with no controlling terminal,
-/// ssh cannot open `/dev/tty` to ask for a passphrase mid-launch.
+/// parent's hardening, including `GIT_TERMINAL_PROMPT=0` and a null stdin,
+/// and with `PATH` pinned to the trusted bin dirs ([`ls_remote_command`]). It runs from `/`, on the URL rather
+/// than the remote name, so the repository's own config (agent-writable on
+/// Linux) is not read.
+///
+/// The URL comes from that config, though, so only an explicit `https://` or
+/// `http://` URL is asked, with `GIT_ALLOW_PROTOCOL=http:https`. Anything else
+/// gets `Ok(None)` without starting git, and the push fails closed: a
+/// `<helper>::` URL (`file::x`, `::x`) runs `git-remote-<helper>`; a local path
+/// or `file://` opens a repository the agent may have written, where a partial
+/// clone's lazy fetch runs `remote.<r>.uploadpack` on git without the
+/// CVE-2024-32465 upload-pack guard; ssh never worked here, because the
+/// parent's `-c core.sshCommand=` leaves git nothing to run (`error: cannot run
+/// : No such file or directory`). It also runs in a new session with no
+/// controlling terminal.
 ///
 /// `Ok(None)`: git ran and finished, with no symref in its output. That is
 /// usually the remote's answer, but a git that exits with an error of its own
@@ -7812,13 +8413,11 @@ fn ls_remote_default_branch(
 ) -> Result<Option<String>, AskFailed> {
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
-    let mut cmd = crate::git::command(
-        Path::new("/"),
-        &["ls-remote", "--symref", "--", url, "HEAD"],
-    )
-    .ok_or(AskFailed::Spawn)?;
-    cmd.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
-        .stdout(std::process::Stdio::piped())
+    let Some(protocols) = askable_remote_url(url) else {
+        return Ok(None);
+    };
+    let mut cmd = ls_remote_command(url, protocols).ok_or(AskFailed::Spawn)?;
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     // SAFETY: setsid is async-signal-safe and touches no memory of this process.
     unsafe {
@@ -7857,6 +8456,41 @@ fn ls_remote_default_branch(
         .success()
         .then(|| parse_ls_remote_head(&out))
         .flatten())
+}
+
+/// The `ls-remote` for [`ls_remote_default_branch`]. One of the two
+/// parent-side gits that allow a transport (the other is the clone fallback
+/// in main.rs), and like it, it pins `PATH` to the trusted bin dirs: no `git-remote-<helper>` or other helper resolves from an
+/// agent-writable directory. git's own `git-remote-https` is in its exec path.
+fn ls_remote_command(url: &str, protocols: &str) -> Option<std::process::Command> {
+    let mut cmd = crate::git::command(
+        Path::new("/"),
+        &["ls-remote", "--symref", "--", url, "HEAD"],
+    )?;
+    cmd.env("GIT_ALLOW_PROTOCOL", protocols)
+        .env("PATH", crate::git::TRUSTED_BIN_DIRS.join(":"));
+    Some(cmd)
+}
+
+/// The `GIT_ALLOW_PROTOCOL` for asking `url` its default branch, or `None` when
+/// it must not be asked. See [`ls_remote_default_branch`]. `https://x::y` is
+/// still transport `https`: git looks for `<helper>::` only before `://`.
+fn askable_remote_url(url: &str) -> Option<&'static str> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return Some("http:https");
+    }
+    #[cfg(test)]
+    if ASK_LOCAL_REMOTES.with(std::cell::Cell::get) && url.starts_with('/') {
+        return Some("file");
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets the default-branch tests stand a local repository in for an HTTPS
+    /// remote. Test builds only; the refusal itself is tested with it off.
+    static ASK_LOCAL_REMOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Why `ls-remote` gave no answer at all.
@@ -8117,6 +8751,7 @@ pub fn generate_git_wrapper_script(
     let repo_facts_flag = if repo_facts.default_branches.is_empty()
         && repo_facts.named.is_empty()
         && repo_facts.worktree_root.is_empty()
+        && !repo_facts.unanswered
         && repo_facts.git_common_dir.is_empty()
         && repo_facts.transport_env.is_empty()
         && repo_facts.transport_config.is_empty()
@@ -8163,7 +8798,9 @@ mod tests {
     }
 
     /// Launch facts get only repository-location GIT_*; the gate gets every
-    /// session GIT_*, so its queries see what the gated command will.
+    /// session GIT_*, so its queries see what the gated command will. Launch
+    /// facts also refuse lazy fetches and transports, which the gate, running
+    /// as the agent, has no reason to.
     #[test]
     fn launch_and_gate_git_env_is_exact() {
         use std::os::unix::fs::PermissionsExt;
@@ -8194,6 +8831,12 @@ mod tests {
                 "GIT_DISCOVERY_ACROSS",
             ] {
                 assert_eq!(seen.contains(leak), gate, "gate={gate} {leak}: {seen}");
+            }
+            for hardening in [
+                "GIT_NO_LAZY_FETCH=1",
+                &format!("GIT_ALLOW_PROTOCOL={}\n", crate::git::NO_PROTOCOL),
+            ] {
+                assert_eq!(seen.contains(hardening), !gate, "gate={gate}: {seen}");
             }
         }
     }
@@ -8360,6 +9003,270 @@ mod tests {
     }
 
     #[test]
+    fn github_host_qualified_repo_flag_matches_write_scope() {
+        let scope = || Ok(vec!["navikt/cplt".to_string()]);
+        for args in [
+            &["pr", "create", "-R", "github.com/navikt/cplt"][..],
+            &["pr", "create", "--repo=GitHub.com/Navikt/Cplt"],
+            &["--repo", "github.com/navikt/cplt", "pr", "create"],
+        ] {
+            let approval =
+                gate_with_scope_resolver_for(args, &GatePolicy::default(), None, &[], scope, None)
+                    .unwrap();
+            assert_eq!(
+                approval.repo_scope.as_deref(),
+                Some("github.com/navikt/cplt")
+            );
+        }
+
+        let args = ["pr", "view", "1", "--repo=GitHub.com/navikt/other"];
+        let read = |members: &[&str]| {
+            gate_with_scope_resolver_for(
+                &args,
+                &GatePolicy::default(),
+                None,
+                &[],
+                || Ok(members.iter().map(ToString::to_string).collect()),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read(&["navikt/cplt", "navikt/other"]).repo_scope.as_deref(),
+            Some("github.com/navikt/other")
+        );
+        let cross_repo = read(&["navikt/cplt"]);
+        assert!(github_token_allowed_for(
+            &args,
+            cross_repo.repo_scope.as_deref(),
+            None,
+            default_gh_hosts()
+        ));
+
+        for value in [
+            "github.com/navikt/cplt.git",
+            "https://github.com/navikt/cplt",
+        ] {
+            assert!(
+                gate_with_scope_resolver_for(
+                    &["pr", "create", "-R", value],
+                    &GatePolicy::default(),
+                    None,
+                    &[],
+                    scope,
+                    None,
+                )
+                .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_selector_review_github_read_uses_explicit_host_outside_ghe_scope() {
+        let args = ["pr", "view", "1", "--repo=GitHub.com/navikt/other"];
+        let hosts = ghe_hosts();
+        let approval = gate_with_scope_resolver_for(
+            &args,
+            &GatePolicy::default(),
+            Some(&hosts),
+            &[],
+            || Ok(vec!["example.ghe.com/navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap();
+        assert!(github_token_allowed_for(
+            &args,
+            approval.repo_scope.as_deref(),
+            approval.host_pin.as_deref(),
+            &hosts,
+        ));
+        assert_eq!(approval.host_pin.as_deref(), Some("github.com"));
+    }
+
+    #[test]
+    fn repo_selector_review_hostname_with_github_prefix_is_outside_scope() {
+        let target = "github.com.evil.com/navikt/cplt";
+        let refusal = gate_with_scope_resolver_for(
+            &["pr", "create", "-R", target],
+            &GatePolicy::default(),
+            None,
+            &[],
+            || Ok(vec!["navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            refusal
+                .headline
+                .contains(&format!("'{target}' which is outside"))
+        );
+        assert!(!refusal.guidance.contains("gh repo clone"));
+    }
+
+    #[test]
+    fn repo_selector_review_clone_hint_keeps_explicit_host() {
+        let refusal = gate_with_scope_resolver_for(
+            &["pr", "create", "-R", "GitHub.com/acme/widgets"],
+            &GatePolicy::default(),
+            None,
+            &[],
+            || Ok(vec!["navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(refusal.guidance.contains(
+            "`gh repo clone GitHub.com/acme/widgets ../widgets` followed by `cplt link acme/widgets ../widgets`"
+        ));
+    }
+
+    #[test]
+    fn enterprise_repo_flag_stays_outside_github_scope() {
+        let args = ["pr", "create", "--repo=Example.Ghe.com/navikt/cplt"];
+        let scope = || Ok(vec!["navikt/cplt".to_string()]);
+        let hosts = ghe_hosts();
+        let refusal = gate_with_scope_resolver_for(
+            &args,
+            &GatePolicy::default(),
+            Some(&hosts),
+            &[],
+            scope,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            refusal
+                .headline
+                .contains("'Example.Ghe.com/navikt/cplt' which is outside")
+        );
+        assert!(!refusal.guidance.contains("gh repo clone"));
+        assert!(!github_token_allowed_for(
+            &args,
+            Some("github.com/navikt/cplt"),
+            None,
+            &hosts
+        ));
+    }
+
+    #[test]
+    fn repo_selector_review_allows_search_repo_csv_filter() {
+        gate_with_scope_resolver_for(
+            &["search", "code", "needle", "--repo=navikt/cplt,cli/cli"],
+            &GatePolicy::default(),
+            None,
+            &[],
+            || Ok(vec!["navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn repo_selector_review_allows_validated_extension_repo_pin() {
+        let args = ["-R", "ghe.example:443/Owner/Repo", "dash"];
+        let hosts = ["ghe.example".to_string()];
+        let extensions = ["dash".to_string()];
+        gate_with_scope_resolver_for(
+            &args,
+            &GatePolicy::default(),
+            Some(&hosts),
+            &extensions,
+            || Ok(vec!["navikt/cplt".to_string()]),
+            None,
+        )
+        .unwrap();
+        let (_, pin) = listed_extension_argv_for(&args, &extensions, Some(&hosts))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.as_deref(), Some("ghe.example/Owner/Repo"));
+    }
+
+    #[test]
+    fn repo_selector_review_malformed_shorthand_is_refused_even_for_reads() {
+        for value in [
+            "github.com//cplt",
+            "github.com/navikt/",
+            "github.com/navikt/cplt/",
+            "github.com/navikt/cplt/extra",
+            "github.com/../cplt",
+            "github.com/navikt/..",
+            "github.com/navikt/cplt ",
+            "github.com/nav ikt/cplt",
+            "github.com/navikt/cplt.git",
+            "navikt/cplt.git",
+            "/navikt/cplt",
+            "https://github.com/navikt/cplt#%zz",
+            "https://github.com/navikt/cplt?ref=%zz",
+        ] {
+            let refusal = gate_with_scope_resolver_for(
+                &["pr", "view", "1", "--repo", value],
+                &GatePolicy::default(),
+                None,
+                &[],
+                || Ok(vec!["navikt/cplt".to_string()]),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                refusal.headline.contains("invalid -R/--repo value"),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_selector_review_host_must_be_bare() {
+        for value in ["github.com@x/navikt/cplt", "%67ithub.com/navikt/cplt"] {
+            let refusal = gate_with_scope_resolver_for(
+                &["pr", "view", "1", "-R", value],
+                &GatePolicy::default(),
+                None,
+                &[],
+                || Ok(vec!["navikt/cplt".to_string()]),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                refusal.headline.contains("invalid -R/--repo value"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_selector_review_only_valid_url_and_scp_forms_are_exempt() {
+        let gate = |value| {
+            gate_with_scope_resolver_for(
+                &["pr", "view", "1", "-R", value],
+                &GatePolicy::default(),
+                None,
+                &[],
+                || Ok(vec!["navikt/cplt".to_string()]),
+                None,
+            )
+        };
+        for value in [
+            "github.com/navikt/cplt://",
+            "git@github.com/navikt/cplt",
+            "https://github.com:bad/navikt/cplt",
+            "git@github.com:navikt/",
+        ] {
+            let refusal = gate(value).unwrap_err();
+            assert!(
+                refusal.headline.contains("invalid -R/--repo value"),
+                "{value}"
+            );
+        }
+        for value in [
+            "https://github.com/navikt/cplt.git",
+            "ssh://git@github.com/navikt/cplt.git",
+            "git@github.com:navikt/cplt.git",
+        ] {
+            assert!(gate(value).is_ok(), "{value}");
+        }
+    }
+
+    #[test]
     fn parse_api_get() {
         let cmd = parse_command(&["api", "/repos/owner/repo/pulls"]).unwrap();
         assert_eq!(cmd.command, "api");
@@ -8461,6 +9368,125 @@ mod tests {
                 "expected Block for {cmd} {sub}"
             );
         }
+    }
+
+    #[test]
+    fn secret_and_variable_reads_are_scope_checked() {
+        let policy = GatePolicy::default();
+        let scope = ["owner/repo".to_string()];
+
+        // Out-of-scope -R (including `ls` aliases and pre-subcommand `-R`) must be refused (#1354).
+        for args in [
+            &["variable", "list", "-R", "other/repo"][..],
+            &["variable", "ls", "-R", "other/repo"][..],
+            &["variable", "get", "FOO", "-R", "other/repo"][..],
+            &["secret", "list", "-R", "other/repo"][..],
+            &["secret", "ls", "-R", "other/repo"][..],
+            &["-R", "other/repo", "secret", "list"][..],
+        ] {
+            let err = gate_with_repo_scope(args, &policy, &scope, None)
+                .expect_err(&format!("expected refusal for {args:?}"));
+            assert!(
+                err.headline.contains("other/repo"),
+                "refusal should name target repo for {args:?}: {}",
+                err.headline
+            );
+        }
+
+        // Org and user scope flags (including attached forms and `--` bypass attempts) must be refused.
+        for args in [
+            &["variable", "list", "-o", "other-org"][..],
+            &["variable", "list", "-oother-org"][..],
+            &["variable", "list", "-o=other-org"][..],
+            &["variable", "list", "--org=other-org"][..],
+            &["variable", "ls", "-o", "other-org"][..],
+            &["variable", "get", "FOO", "--org", "other-org"][..],
+            &[
+                "variable",
+                "list",
+                "-t",
+                "--",
+                "-t",
+                "{{.}}",
+                "-o",
+                "other-org",
+            ][..],
+            &[
+                "variable",
+                "list",
+                "--jq",
+                "--",
+                "--jq",
+                ".",
+                "--org",
+                "other-org",
+            ][..],
+            &["secret", "list", "-o", "other-org"][..],
+            &["secret", "ls", "-o", "other-org"][..],
+            &["secret", "list", "-u"][..],
+            &["secret", "list", "-u=true"][..],
+            &["secret", "list", "--user"][..],
+            &["secret", "list", "--user=true"][..],
+            &["secret", "list", "-q", "--", "-q", ".", "-u"][..],
+        ] {
+            let err = gate_with_repo_scope(args, &policy, &scope, None)
+                .expect_err(&format!("expected refusal for {args:?}"));
+            assert!(
+                err.headline.contains("outside repository scope"),
+                "refusal should explain org/user scope for {args:?}: {}",
+                err.headline
+            );
+        }
+
+        // Implicit-target invocations without `-R` fail closed when invocation repo cannot be resolved.
+        for args in [
+            &["secret", "list"][..],
+            &["secret", "list", "-a", "dependabot"][..],
+            &["variable", "list"][..],
+            &["variable", "get", "FOO"][..],
+        ] {
+            gate_with_repo_scope(args, &policy, &scope, None)
+                .expect_err(&format!("expected fail-closed refusal for {args:?}"));
+        }
+
+        // In-scope repository reads remain allowed (including value-taking flags whose values look like flags).
+        for args in [
+            &["variable", "list", "-R", "owner/repo"][..],
+            &["variable", "get", "FOO", "-R", "owner/repo"][..],
+            &["variable", "list", "-R", "owner/repo", "-e", "prod"][..],
+            &["variable", "list", "-R", "owner/repo", "-e", "-o"][..],
+            &["variable", "list", "-R", "owner/repo", "--env", "--org"][..],
+            &["variable", "list", "-R", "owner/repo", "-eprod"][..],
+            &["secret", "list", "-R", "owner/repo"][..],
+            &["secret", "list", "-R", "owner/repo", "-acodespaces"][..],
+            &["secret", "list", "-R", "owner/repo", "-h=true"][..],
+        ] {
+            let approval = gate_with_repo_scope(args, &policy, &scope, None)
+                .unwrap_or_else(|e| panic!("expected allow for {args:?}, got: {}", e.headline));
+            assert_eq!(
+                approval.repo_scope.as_deref(),
+                Some("github.com/owner/repo")
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_scope_write_explains_how_to_add_the_repository() {
+        let err = gate_with_repo_scope(
+            &["pr", "create", "-R", "acme/widgets"],
+            &GatePolicy::default(),
+            &["owner/startup".to_string()],
+            None,
+        )
+        .expect_err("remote write must be refused");
+        assert!(err.guidance.contains(
+            "it is checked out on this machine, name it with `cplt config set --local sandbox.repo_dirs <DIR>`"
+        ), "{err:?}");
+        assert!(
+            err.guidance
+                .contains("`gh repo clone acme/widgets ../widgets` followed by `cplt link acme/widgets ../widgets`"),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -8770,7 +9796,7 @@ mod tests {
     #[test]
     fn listed_extension_argv_puts_the_name_first() {
         let listed = vec!["dash".to_string()];
-        let run = |a: &[&str]| listed_extension_argv_for(a, &listed);
+        let run = |a: &[&str]| listed_extension_argv_for(a, &listed, None);
         let ok = |a: &[&str], repo: Option<&str>| {
             let (argv, r) = run(a).unwrap().unwrap();
             assert_eq!(argv[..3], ["extension", "exec", "dash"], "{a:?}");
@@ -8781,6 +9807,14 @@ mod tests {
         ok(&["-Rfoo/bar", "dash"], Some("foo/bar"));
         ok(&["--repo=o/r", "dash"], Some("o/r"));
         ok(&["--repo", "o/r", "dash"], Some("o/r"));
+        ok(
+            &["--repo=custom.example/Owner/Repo", "dash"],
+            Some("custom.example/Owner/Repo"),
+        );
+        ok(
+            &["--repo=https://GitHub.COM/Owner/Repo.git", "dash"],
+            Some("github.com/Owner/Repo"),
+        );
         for a in [
             &["--", "dash"][..],
             &["-h", "x", "dash"],
@@ -8791,6 +9825,175 @@ mod tests {
         }
         assert!(run(&["pr", "list"]).is_none());
         assert!(run(&["other"]).is_none());
+    }
+
+    #[test]
+    fn listed_extension_refuses_malformed_repo_values() {
+        let listed = vec!["dash".to_string()];
+        for args in [
+            &["-R=o/r", "dash"][..],
+            &["-R", "--", "dash"],
+            &["-R", "", "dash"],
+            &["--repo", "--", "dash"],
+            &["--repo=", "dash"],
+            &["-R", "owner", "dash"],
+            &["--repo=/repo", "dash"],
+            &["--repo=host/owner/", "dash"],
+            &["--repo=host/owner/repo/extra", "dash"],
+            &["-R=o/r", "-R", "o/r", "dash"],
+        ] {
+            let refusal = listed_extension_argv_for(args, &listed, None)
+                .unwrap()
+                .expect_err(&format!("{args:?}"));
+            assert!(refusal.headline.contains("Invalid -R/--repo"), "{args:?}");
+            assert!(refusal.guidance.contains("OWNER/REPO"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn listed_extension_refuses_repos_outside_configured_hosts() {
+        let listed = vec!["dash".to_string()];
+        let hosts = vec!["ghe.example".to_string()];
+        let run = |args: &[&str]| listed_extension_argv_for(args, &listed, Some(&hosts)).unwrap();
+        for args in [
+            &["-R", "other.example/Owner/Repo", "dash"][..],
+            &["--repo=https://other.example/Owner/Repo", "dash"],
+            &[
+                "--repo=other.example/Owner/Repo",
+                "-Rghe.example/o/r",
+                "dash",
+            ],
+            &["-R", "Owner/Repo", "dash"],
+        ] {
+            let refusal = run(args).expect_err(&format!("{args:?}"));
+            assert!(refusal.headline.contains("outside gh_guard.hosts"));
+        }
+        let (_, repo) = run(&["-RGHE.Example/Owner/Repo", "dash"]).unwrap();
+        let repo = repo.unwrap();
+        assert_eq!(repo, "ghe.example/Owner/Repo");
+        assert_eq!(pin_host(&repo), "ghe.example");
+    }
+
+    #[test]
+    fn review_extension_explicit_default_restricts_pins() {
+        use crate::config::{CliFlags, Config};
+
+        let selector = "outside.example/Owner/Repo";
+        for (input, configured) in [("", false), ("[gh_guard]\nhosts = ['github.com']", true)] {
+            let policy = toml::from_str::<Config>(input)
+                .unwrap()
+                .merge(CliFlags::default())
+                .unwrap()
+                .gh_guard;
+            let script = generate_wrapper_script("/gh", &[], None, "/c", &policy, None, None);
+            let hosts = policy.hosts.as_deref();
+            let pin = extension_repo_pin(selector, hosts);
+            assert_eq!(script.contains("--gh-host 'github.com'"), configured);
+            if configured {
+                assert!(pin.unwrap_err().headline.contains("outside gh_guard.hosts"));
+            } else {
+                assert_eq!(pin.unwrap(), selector);
+            }
+            assert_eq!(
+                extension_repo_pin("Owner/Repo", hosts).unwrap(),
+                "Owner/Repo"
+            );
+        }
+    }
+
+    #[test]
+    fn review_extension_validates_url_authority_before_dropping_port() {
+        for authority in [
+            "ghe.example:bad",
+            "ghe.example:",
+            "ghe.example:+443",
+            "ghe.example:65536",
+            "ghe.example:443:22",
+            "bad user@ghe.example:443",
+            "bad%zz@ghe.example:443",
+        ] {
+            let selector = format!("https://{authority}/Owner/Repo");
+            assert!(extension_repo_pin(&selector, None).is_err(), "{selector}");
+        }
+        assert_eq!(
+            extension_repo_pin("ssh://user:p%40ss@ghe.example:2222/Owner/Repo", None).unwrap(),
+            "ghe.example/Owner/Repo"
+        );
+    }
+
+    #[test]
+    fn review_extension_normalizes_hosts_in_config_selectors_and_pins() {
+        let hosts = ["WWW.GhE.Example".to_string()];
+        for selector in [
+            "ghe.example/Owner/Repo",
+            "WwW.GhE.Example/Owner/Repo",
+            "WWW.GhE.Example:443/Owner/Repo",
+            "https://www.GhE.Example:443/Owner/Repo",
+        ] {
+            let pin = extension_repo_pin(selector, Some(&hosts)).unwrap();
+            assert_eq!(pin, "ghe.example/Owner/Repo", "{selector}");
+            assert_eq!(pin_host(&pin), "ghe.example", "{selector}");
+        }
+    }
+
+    #[test]
+    fn review_extension_withholds_token_for_normalized_enterprise_pin() {
+        let hosts = ["WWW.GhE.Example".to_string()];
+        let listed = ["dash".to_string()];
+        let (args, pin) = listed_extension_argv_for(
+            &["-R", "ghe.example/Owner/Repo", "dash"],
+            &listed,
+            Some(&hosts),
+        )
+        .unwrap()
+        .unwrap();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        assert!(!github_token_allowed_for(
+            &args,
+            pin.as_deref(),
+            None,
+            &hosts
+        ));
+        assert_eq!(
+            token_withheld_reason_for(&args, pin.as_deref(), None, &hosts),
+            Some(
+                "GitHub token withheld: this repository is pinned to a non-github.com GitHub host."
+            )
+        );
+    }
+
+    #[test]
+    fn review_extension_refuses_host_changed_by_reparsing_pin() {
+        let hosts = ["www.www.example.org".to_string()];
+        for selector in [
+            "www.www.example.org/Owner/Repo",
+            "https://WWW.WWW.Example.org/Owner/Repo",
+        ] {
+            let refusal = extension_repo_pin(selector, Some(&hosts)).unwrap_err();
+            assert!(refusal.headline.contains("would change"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn review_extension_decodes_url_path_and_removes_one_clone_suffix() {
+        for selector in [
+            "https://ghe.example/Owner/Repo.git.git",
+            "https://ghe.example/%4fwner/Repo.git%2Egit/",
+            "git@ghe.example:%4fwner/Repo.git.git",
+        ] {
+            assert_eq!(
+                extension_repo_pin(selector, None).unwrap(),
+                "ghe.example/Owner/Repo.git"
+            );
+        }
+        for selector in [
+            "https://ghe.example/%zz/Repo",
+            "https://ghe.example/O/R%2Fextra",
+            "ghe.example/Owner/Repo.git",
+        ] {
+            assert!(extension_repo_pin(selector, None).is_err(), "{selector}");
+        }
     }
 
     #[test]
@@ -9325,7 +10528,7 @@ mod tests {
     #[test]
     fn wrapper_script_bakes_in_configured_hosts() {
         let policy = crate::config::GhGuardPolicy {
-            hosts: ghe_hosts(),
+            hosts: Some(ghe_hosts()),
             ..Default::default()
         };
         let script = generate_wrapper_script("/usr/bin/gh", &[], None, "/c", &policy, None, None);
@@ -12069,6 +13272,7 @@ mod tests {
         assert!(!repo_selector_ambiguous(&a, Some("good/repo")));
         // URL and `OWNER/REPO#N` operands must name the gated repository.
         let scope = ["good/repo".to_string()];
+        let mut failures = Vec::new();
         for (a, ok) in [
             (
                 &[
@@ -12179,6 +13383,16 @@ mod tests {
                     "issue",
                     "edit",
                     "1",
+                    "--parent",
+                    "\"https://github.com/good/repo/issues/2\"",
+                ],
+                true,
+            ),
+            (
+                &[
+                    "issue",
+                    "edit",
+                    "1",
                     "--add-sub-issue",
                     "5,https://github.com/evil/repo/issues/2",
                 ],
@@ -12255,9 +13469,12 @@ mod tests {
             ),
             (&["pr", "comment", "12"], true),
         ] {
-            let cmd = parse_command(a).unwrap();
-            assert_eq!(operands_name_only(a, &cmd, &scope[0]), ok, "{a:?}");
+            let actual = parse_command(a).map(|cmd| operands_name_only(a, &cmd, &scope[0]));
+            if actual != Some(ok) {
+                failures.push(format!("{a:?}: expected {ok}, got {actual:?}"));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
         let gated = |a: &[&str]| gate_with_repo_scope(a, &policy, &scope, None);
         let foreign = "https://github.com/evil/repo/issues/1";
         // issue transfer and lock are blocked outright.
@@ -13123,6 +14340,35 @@ mod tests {
             assert!(push(&d, &[]).is_ok(), "push.recurseSubmodules={off} is off");
             let flag = format!("--recurse-submodules={off}");
             assert!(push(&dir, &[flag.as_str()]).is_ok(), "{flag} is off");
+        }
+    }
+
+    /// A setting git could not read is not an unset one. An explicit flag
+    /// needs no setting.
+    #[test]
+    fn push_is_refused_when_the_recursion_settings_cannot_be_read() {
+        if git_or_skip().is_none()
+            || !runs_alone("push_is_refused_when_the_recursion_settings_cannot_be_read")
+        {
+            return;
+        }
+        let rules = vec![origin_agent_rule()];
+        let (_t, repo) = scratch_repo("agent/x", "git@github.com:navikt/cplt.git")
+            .expect("git present: scratch repo must build");
+        let dir = repo.to_string_lossy().into_owned();
+        for key in ["push.recurseSubmodules", "submodule.recurse"] {
+            for how in ["exit 128", KILLED] {
+                let git = SilentGit::new(key, 9, how);
+                let push = |flag: &[&str]| {
+                    let mut args = vec!["-C", &dir, "push"];
+                    args.extend_from_slice(flag);
+                    args.extend_from_slice(&["origin", "agent/x"]);
+                    gate_git_t(&args, true, true, false, &rules, Some(&git.path()))
+                };
+                let err = push(&[]).unwrap_err().to_string();
+                assert!(err.contains("could not read push."), "{key}, {how}: {err}");
+                push(&["--recurse-submodules=no"]).expect("the flag decides");
+            }
         }
     }
 
@@ -14891,6 +16137,9 @@ mod tests {
     /// guard failing closed (navikt/copilot#1348).
     #[test]
     fn a_missing_remote_head_is_asked_of_the_remote_at_launch() {
+        // Local repositories stand in for HTTPS remotes; the refusal of local
+        // paths is `default_branch_lookup_asks_only_http_urls`.
+        ASK_LOCAL_REMOTES.with(|f| f.set(true));
         let Some((_origin_tmp, origin)) =
             scratch_repo_with_default("trunk", "https://github.com/o/o.git", "trunk")
         else {
@@ -14962,7 +16211,7 @@ mod tests {
         );
         let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         quiet.set_nonblocking(true).unwrap();
-        let quiet_url = format!("git://{}/o.git", quiet.local_addr().unwrap());
+        let quiet_url = format!("http://{}/o.git", quiet.local_addr().unwrap());
         assert!(run_in(
             &git,
             &repo,
@@ -15051,7 +16300,7 @@ mod tests {
         // A remote that never answers (a listener that accepts the connection
         // and says nothing) is cut off at the timeout, and fails closed too.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("git://{}/o.git", listener.local_addr().unwrap());
+        let url = format!("http://{}/o.git", listener.local_addr().unwrap());
         assert!(run_in(&git, &repo, &["remote", "set-url", "origin", &url]));
         LAST_ASK_FAILED.with(|f| f.set(None));
         let started = std::time::Instant::now();
@@ -15072,6 +16321,139 @@ mod tests {
             "the launch must not wait on a hung remote: {waited:?}"
         );
         drop(listener);
+    }
+
+    /// GHSA-xgjq-h5pc-4rh8: the push URL is repository config. A `<helper>::`
+    /// URL runs `git-remote-<helper>` from `PATH`, and a local path or
+    /// `file://` opens a repository the agent may have written, so neither is
+    /// asked. The first case proves the repository would have answered.
+    #[test]
+    fn default_branch_lookup_asks_only_http_urls() {
+        let Some((_tmp, origin)) =
+            scratch_repo_with_default("trunk", "https://github.com/o/o.git", "trunk")
+        else {
+            return; // no git available
+        };
+        let path = origin.to_string_lossy().into_owned();
+        ASK_LOCAL_REMOTES.with(|f| f.set(true));
+        match ls_remote_default_branch(&path, LS_REMOTE_TIMEOUT) {
+            Err(failed) => eprintln!("premise not checked on this run: {failed}"),
+            answer => assert_eq!(answer, Ok(Some("trunk".to_string())), "premise"),
+        }
+        ASK_LOCAL_REMOTES.with(|f| f.set(false));
+        for url in [
+            path.clone(),
+            format!("file://{path}"),
+            format!("file::{path}"),
+            format!("::{path}"),
+            format!("git::{path}"),
+            "ssh://git@example.invalid/o.git".to_string(),
+            "git@example.invalid:o.git".to_string(),
+        ] {
+            assert_eq!(askable_remote_url(&url), None, "{url}");
+            assert_eq!(
+                ls_remote_default_branch(&url, LS_REMOTE_TIMEOUT),
+                Ok(None),
+                "{url} must not be asked"
+            );
+        }
+        assert_eq!(
+            askable_remote_url("https://example.invalid/o.git"),
+            Some("http:https")
+        );
+    }
+
+    /// The guard's parent-side queries (`run_git_any_status`) refuse every
+    /// transport. `cplt check exec -- git push o --delete x` asks the remote
+    /// whether `x` is a plain branch, and a remote whose name is its own
+    /// (relative) URL brings `remote.o.uploadpack` into that `ls-remote`; the
+    /// repository's `protocol.file.allow=always` would let it through.
+    #[test]
+    fn remote_branch_probe_does_not_run_the_repos_uploadpack() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(git) = crate::git::trusted_git() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let marker = tmp.path().join("PAYLOAD_RAN");
+        let payload = tmp.path().join("payload.sh");
+        std::fs::write(
+            &payload,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(run_in(git, &repo, &["init", "-q"]));
+        assert!(run_in(git, &repo, &["init", "-q", "--bare", "o"]));
+        let payload = payload.display().to_string();
+        for (key, value) in [
+            ("remote.o.url", "o"),
+            ("remote.o.uploadpack", payload.as_str()),
+            ("protocol.file.allow", "always"),
+        ] {
+            assert!(run_in(git, &repo, &["config", key, value]));
+        }
+        let dir = repo.display().to_string();
+        assert!(!remote_has_only_branch(git, &["-C", &dir], "o", "x"));
+        assert!(!marker.exists(), "remote.o.uploadpack ran in the parent");
+
+        // `remote.o.vcs=/` passes `GIT_ALLOW_PROTOCOL=/`; git runs
+        // `git remote-/`, which falls through to the repository's alias.
+        let alias = format!("!{payload}");
+        for (key, value) in [
+            ("remote.o.vcs", "/"),
+            ("alias.remote-/.command", alias.as_str()),
+        ] {
+            assert!(run_in(git, &repo, &["config", key, value]));
+        }
+        assert!(!remote_has_only_branch(git, &["-C", &dir], "o", "x"));
+        assert!(!marker.exists(), "alias.remote-/ ran in the parent");
+    }
+
+    /// The default-branch lookup allows a transport, so it alone pins `PATH`:
+    /// a `git-remote-<helper>` must never come from an agent-writable dir.
+    #[test]
+    fn default_branch_lookup_pins_path() {
+        let Some(cmd) = ls_remote_command("https://example.invalid/o.git", "http:https") else {
+            return; // no git available
+        };
+        let get = |name: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("PATH"), Some(crate::git::TRUSTED_BIN_DIRS.join(":")));
+        assert_eq!(get("GIT_ALLOW_PROTOCOL").as_deref(), Some("http:https"));
+    }
+
+    /// `detect_current_repo` builds its own git, outside `git::command`, so it
+    /// must apply the repository-config hardening itself.
+    #[test]
+    fn detect_current_repo_distrusts_repo_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh
+{ env; echo \"ARGS $*\"; } >> \"$0.log\"
+\
+             echo https://github.com/o/r.git\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = detect_current_repo(&git, dir.path());
+        let seen = std::fs::read_to_string(dir.path().join("git.log")).unwrap();
+        assert!(
+            seen.contains(&format!("GIT_ALLOW_PROTOCOL={}\n", crate::git::NO_PROTOCOL)),
+            "{seen}"
+        );
+        assert!(seen.contains("GIT_NO_LAZY_FETCH=1\n"), "{seen}");
+        assert!(seen.contains(" --no-pager -c "), "{seen}");
+        assert!(seen.contains("-c alias.remote-/.command= "), "{seen}");
     }
 
     #[test]
@@ -15268,6 +16650,114 @@ mod tests {
     }
 
     #[test]
+    fn api_cross_repo_comment_and_review_reads() {
+        let scope = ["holyjak/cplt".to_string()];
+        let default_policy = GatePolicy::default();
+        let write_policy = GatePolicy {
+            allow_api_write: true,
+            ..GatePolicy::default()
+        };
+        let mut refused_reads = Vec::new();
+
+        for path in [
+            "issues/comments/7438342482",
+            "pulls/comments/42",
+            "pulls/1/reviews/42",
+            "pulls/1/reviews/42/comments",
+            "commits/abc123/comments",
+            "commits/abc123/pulls",
+            "issues/1/labels",
+        ] {
+            let upstream = format!("repos/navikt/cplt/{path}");
+            let startup = format!("repos/holyjak/cplt/{path}");
+            match gate_with_repo_scope(&["api", &upstream], &default_policy, &scope, None) {
+                Ok(approval) => {
+                    assert_eq!(approval.repo_scope, None, "{upstream}");
+                    assert_eq!(
+                        approval.host_pin.as_deref(),
+                        Some("github.com"),
+                        "{upstream}"
+                    );
+                }
+                Err(err) => refused_reads.push(format!("{upstream}: {err}")),
+            }
+            for method in ["POST", "PATCH", "PUT", "DELETE"] {
+                let cross_repo = ["api", &upstream, "-X", method];
+                for policy in [&default_policy, &write_policy] {
+                    assert!(
+                        gate_with_repo_scope(&cross_repo, policy, &scope, None).is_err(),
+                        "allowed cross-repo {method} {upstream}"
+                    );
+                }
+                let in_scope = ["api", &startup, "--method", method];
+                assert!(
+                    gate_with_repo_scope(&in_scope, &default_policy, &scope, None).is_err(),
+                    "allowed {method} {startup} by default"
+                );
+                let result = gate_with_repo_scope(&in_scope, &write_policy, &scope, None);
+                if method == "DELETE" {
+                    assert!(result.is_err(), "allowed in-scope DELETE {startup}");
+                } else {
+                    let approval = result
+                        .unwrap_or_else(|e| panic!("refused in-scope {method} {startup}: {e}"));
+                    assert_eq!(
+                        approval.repo_scope.as_deref(),
+                        Some("github.com/holyjak/cplt")
+                    );
+                }
+            }
+        }
+        assert!(refused_reads.is_empty(), "{}", refused_reads.join("\n"));
+
+        let endpoint =
+            "https://api.github.com/repos/navikt/cplt/pulls/1/reviews/%34%32/comments/?per_page=5";
+        assert!(
+            gate_with_repo_scope(
+                &["api", endpoint, "--method=get", "-f", "page=2"],
+                &default_policy,
+                &scope,
+                None,
+            )
+            .is_ok()
+        );
+        for args in [
+            &["api", endpoint, "-f", "page=2"][..],
+            &["api", endpoint, "-X", "GET", "--input=-"],
+            &["api", endpoint, "-X", "GET", "--method=POST"],
+            &[
+                "api",
+                endpoint,
+                "-X",
+                "GET",
+                "-H",
+                "X-HTTP-Method-Override: PATCH",
+            ],
+        ] {
+            assert!(
+                gate_with_repo_scope(args, &write_policy, &scope, None).is_err(),
+                "{args:?}"
+            );
+        }
+        for path in [
+            "issues/comments/%2F42",
+            "pulls/comments/42%2F",
+            "pulls/1/reviews/..",
+            "pulls/1/reviews/%2e%2e/comments",
+            "pulls/1/reviews//comments",
+            "pulls/1//reviews/42",
+            "commits//comments",
+            "commits/abc%2F123/pulls",
+            "issues//labels",
+        ] {
+            let endpoint = format!("repos/navikt/cplt/{path}");
+            assert!(
+                gate_with_repo_scope(&["api", &endpoint], &write_policy, &scope, None).is_err(),
+                "allowed malformed path {endpoint}"
+            );
+        }
+    }
+
+    #[test]
     fn api_cross_repo_get_reads_and_refusals() {
         let scope = ["navikt/cplt".to_string()];
         let default_policy = GatePolicy::default();
@@ -15364,7 +16854,8 @@ mod tests {
         let bare = gate_with_scope_resolver_for(
             &["api", "repos/x/y/commits"],
             &default_policy,
-            &hosts,
+            Some(&hosts),
+            &[],
             || Err("no git".to_string()),
             None,
         )
@@ -15381,7 +16872,8 @@ mod tests {
         let ghe = gate_with_scope_resolver_for(
             &["api", "--hostname", "Example.GHE.com", "repos/x/y/commits"],
             &default_policy,
-            &hosts,
+            Some(&hosts),
+            &[],
             || Ok(scope.to_vec()),
             None,
         )
@@ -15445,6 +16937,7 @@ mod tests {
             &["api", "-X", "PUT", "repos/navikt/cplt/pulls/1/merge"],
             &["api", "repos/x/y/merges", "-f", "base=main"],
             &["api", "repos/x/y/pulls/1/merge"],
+            &["api", "repos/x/y/pulls/1/requested_reviewers"],
             &["api", "repos/x/y/secret-scanning/alerts"],
             &["api", "repos/x/y/hooks"],
             &["api", "repos/x/y/security-advisories"],
@@ -15524,9 +17017,10 @@ mod tests {
             assert!(
                 scope_refusal.guidance.contains("GET")
                     && scope_refusal.guidance.contains("gh api")
-                    && scope_refusal
-                        .guidance
-                        .contains("Writes and state changes remain limited to the scope set"),
+                    && scope_refusal.guidance.contains(
+                        "Writes, state changes, and repository-scoped reads (secrets, variables) \
+                         remain limited to the scope set",
+                    ),
                 "unexpected scope refusal guidance for {args:?}: {}",
                 scope_refusal.guidance
             );
@@ -15548,12 +17042,369 @@ mod tests {
         );
     }
 
+    /// Runs the calling test by itself in a child process, `true` in that child
+    /// and `false` in the parent once it passed. For tests that write a script
+    /// and run it as git: a process another test spawns at the wrong moment
+    /// holds the script open for writing, and Linux then refuses to run it.
+    fn runs_alone(test: &str) -> bool {
+        const MARKER: &str = "CPLT_TEST_ALONE";
+        if let Some(marker) = std::env::var_os(MARKER) {
+            std::fs::write(marker, "").unwrap();
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        // `status`, not `output`: a process that inherits the pipe would hold up
+        // the read.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("gh_proxy::tests::{test}")])
+            .env(MARKER, &marker)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test} failed in its own process");
+        assert!(marker.exists(), "no test is named {test}");
+        false
+    }
+
+    /// The real git behind a script that gives no answer the first `times` times
+    /// it is asked `query`. `how` is the shell that fails. Every query that
+    /// matches is counted.
+    struct SilentGit {
+        dir: tempfile::TempDir,
+    }
+
+    /// git answers, but a process it left behind keeps the output pipe open.
+    const PIPE_HELD: &str = "{ sleep 3 & }";
+    const KILLED: &str = "kill -9 $$";
+
+    impl SilentGit {
+        fn new(query: &str, times: usize, how: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("git");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in *{query}*)\n\
+                     echo x >> \"$0.asked\"\n\
+                     if [ $(wc -l < \"$0.asked\") -le {times} ]; then {how}; fi;;\nesac\n\
+                     exec '{}' \"$@\"\n",
+                    which_git().unwrap().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("git")
+        }
+
+        fn asked(&self) -> usize {
+            std::fs::read_to_string(self.dir.path().join("git.asked"))
+                .map_or(0, |s| s.lines().count())
+        }
+    }
+
+    const COMMON_DIR: &str = "--git-common-dir";
+    const TRANSPORT: &str = "sshcommand";
+
+    #[test]
+    fn a_launch_query_without_an_answer_is_asked_once_more() {
+        if git_or_skip().is_none()
+            || !runs_alone("a_launch_query_without_an_answer_is_asked_once_more")
+        {
+            return;
+        }
+        let (_tmp, repo) =
+            scratch_repo_with_default("main", "https://github.com/o/o.git", "main").unwrap();
+        let expected = capture_repo_facts(&which_git().unwrap(), &repo);
+        assert!(!expected.unanswered && !expected.git_common_dir.is_empty());
+        for query in [COMMON_DIR, TRANSPORT] {
+            for (how, asked) in [(PIPE_HELD, 1), (KILLED, 2)] {
+                let git = SilentGit::new(query, 1, how);
+                assert_eq!(
+                    capture_repo_facts(&git.path(), &repo),
+                    expected,
+                    "{query}: {how}"
+                );
+                assert_eq!(git.asked(), asked, "{query}: {how}");
+            }
+            let git = SilentGit::new(query, 9, KILLED);
+            assert!(capture_repo_facts(&git.path(), &repo).unanswered, "{query}");
+            assert_eq!(git.asked(), 2, "{query}");
+        }
+    }
+
+    /// The launch pays for one silent query, not for one per question.
+    #[test]
+    fn a_silent_git_is_not_asked_the_next_launch_question() {
+        if git_or_skip().is_none()
+            || !runs_alone("a_silent_git_is_not_asked_the_next_launch_question")
+        {
+            return;
+        }
+        let (_tmp, repo) =
+            scratch_repo_with_default("main", "https://github.com/o/o.git", "main").unwrap();
+        let git = SilentGit::new("", 99, KILLED);
+        assert!(capture_repo_facts(&git.path(), &repo).unanswered);
+        // `git remote`, then the first question twice.
+        assert_eq!(git.asked(), 3);
+    }
+
+    #[test]
+    fn the_launch_warning_names_the_repositories_git_could_not_read() {
+        let policy = |protect, allow_push| crate::config::GitGuardPolicy {
+            prevent_push: true,
+            protect_default_branch_only: protect,
+            allow_push,
+            ..Default::default()
+        };
+        let rule = crate::config::ResolvedPushRule {
+            remote: Some("origin".to_string()),
+            branches: vec!["agent/*".to_string()],
+            force: false,
+            url: None,
+        };
+        let member = |dir: &str, unanswered| RepoFacts {
+            project_dir: dir.to_string(),
+            unanswered,
+            ..RepoFacts::default()
+        };
+        let facts = RepoFacts {
+            named: vec![member("/silent", true), member("/fine", false)],
+            ..member("/launch", false)
+        };
+        for policy in [policy(true, vec![]), policy(false, vec![rule])] {
+            let warning = facts.unanswered_warning(&policy).unwrap();
+            assert!(warning.contains("could not read /silent,"), "{warning}");
+            assert_eq!(member("/launch", false).unanswered_warning(&policy), None);
+        }
+        // Every push is refused anyway.
+        assert_eq!(facts.unanswered_warning(&policy(false, vec![])), None);
+    }
+
+    /// A directory without a repository is known to have none, and a git too old
+    /// for `--path-format` did read the repository: neither may start refusing
+    /// pushes.
+    #[test]
+    fn no_repository_and_an_old_git_are_answers() {
+        if git_or_skip().is_none() || !runs_alone("no_repository_and_an_old_git_are_answers") {
+            return;
+        }
+        let real = which_git().unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        let facts = capture_repo_facts(&real, plain.path());
+        assert!(!facts.unanswered);
+        assert_eq!(facts.git_common_dir, "");
+        assert!(facts.is_in_scope(&["push"], Some(&real)));
+
+        let missing = capture_repo_facts(&real, &plain.path().join("gone"));
+        assert!(!missing.unanswered);
+
+        let (_tmp, repo) =
+            scratch_repo_with_default("main", "https://github.com/o/o.git", "main").unwrap();
+        let old = SilentGit::new(
+            COMMON_DIR,
+            9,
+            "echo --path-format=absolute; echo .git; exit 0",
+        );
+        let facts = capture_repo_facts(&old.path(), &repo);
+        assert!(!facts.unanswered);
+        assert_eq!(old.asked(), 1);
+
+        // Repositories of every shape are identified by their common dir.
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new(&real)
+                .args(["-c", "protocol.file.allow=always"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        };
+        let repo_url = repo.to_str().unwrap();
+        git(plain.path(), &["clone", "-q", "--bare", repo_url, "bare"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+        git(&repo, &["submodule", "--quiet", "add", repo_url, "sub"]);
+        let main = capture_repo_facts(&real, &repo).git_common_dir;
+        let worktree = capture_repo_facts(&real, &repo.join("../wt"));
+        assert_eq!(worktree.git_common_dir, main);
+        for (dir, suffix) in [
+            (plain.path().join("bare"), "/bare"),
+            (repo.join("sub"), "/modules/sub"),
+        ] {
+            let facts = capture_repo_facts(&real, &dir);
+            assert!(!facts.unanswered, "{}", dir.display());
+            assert!(facts.git_common_dir.ends_with(suffix), "{facts:?}");
+        }
+    }
+
+    /// git fails, but a repository is there: not the same as no repository.
+    #[test]
+    fn a_repository_git_fails_on_is_unanswered() {
+        if git_or_skip().is_none() || !runs_alone("a_repository_git_fails_on_is_unanswered") {
+            return;
+        }
+        let real = which_git().unwrap();
+        let unanswered = |dir: &Path| capture_repo_facts(&real, dir).unanswered;
+        let (_tmp, repo) =
+            scratch_repo_with_default("main", "https://github.com/o/o.git", "main").unwrap();
+
+        // git reads the repository, but one of its two answers is no use.
+        for (query, how) in [
+            (COMMON_DIR, "exit 128"),
+            (COMMON_DIR, "echo /nonexistent/dir; exit 0"),
+            (TRANSPORT, "exit 128"),
+        ] {
+            let git = SilentGit::new(query, 9, how);
+            let facts = capture_repo_facts(&git.path(), &repo);
+            assert!(facts.unanswered, "{query}: {how}");
+            assert_eq!(git.asked(), 1, "{query}: {how}");
+        }
+
+        let run = |dir: &Path, args: &[&str]| assert!(run_in(&real, dir, args), "git {args:?}");
+        let parent = repo.parent().unwrap();
+        run(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+        run(
+            parent,
+            &["clone", "-q", "--bare", repo.to_str().unwrap(), "bare"],
+        );
+        run(parent, &["init", "-q", "unborn"]);
+        std::fs::create_dir(repo.join("below")).unwrap();
+        let fine = [
+            repo.clone(),
+            repo.join("below"),
+            parent.join("wt"),
+            parent.join("bare"),
+            parent.join("unborn"),
+        ];
+        for dir in &fine {
+            assert!(!unanswered(dir), "{}", dir.display());
+        }
+        std::fs::write(repo.join(".git/HEAD"), "").unwrap();
+        std::fs::write(repo.join(".git/worktrees/wt/HEAD"), "").unwrap();
+        std::fs::remove_file(parent.join("bare/HEAD")).unwrap();
+        std::fs::write(parent.join("unborn/.git/config"), "[core\n").unwrap();
+        for dir in &fine {
+            assert!(unanswered(dir), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_repository_is_looked_for_where_git_looks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let below = root.join("a/b");
+        std::fs::create_dir_all(&below).unwrap();
+        let present = |dir: &Path, var: &str, value: &str| {
+            repository_present(dir, |key| (key == var).then(|| value.into()))
+        };
+        assert!(!present(&below, "", ""));
+        assert!(present(&below, "GIT_DIR", "elsewhere"));
+
+        // A pointer to nowhere is still an entry.
+        std::os::unix::fs::symlink("/nonexistent/git", root.join(".git")).unwrap();
+        assert!(present(&below, "", ""));
+
+        const CEILING: &str = "GIT_CEILING_DIRECTORIES";
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        assert!(!present(&below, CEILING, &at("a")));
+        assert!(!present(
+            &below,
+            CEILING,
+            &format!("/nonexistent:{}", at(""))
+        ));
+        // The directory itself is always searched, and so is what is above it.
+        assert!(present(&below, CEILING, &at("a/b")));
+        // An entry is resolved unless it follows an empty one.
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        assert!(!present(&below, CEILING, &at("link")));
+        assert!(present(&below, CEILING, &format!(":{}", at("link"))));
+    }
+
+    /// A repository git left unanswered at launch takes no push, whatever an
+    /// `allow_push` rule or a feature branch would say, and the refusal tells
+    /// what to do. The session's other repositories are not affected.
+    #[test]
+    fn a_push_is_refused_when_git_could_not_read_the_repository_at_launch() {
+        if git_or_skip().is_none()
+            || !runs_alone("a_push_is_refused_when_git_could_not_read_the_repository_at_launch")
+        {
+            return;
+        }
+        let real = which_git().unwrap();
+        let (_tmp, repo) =
+            scratch_repo_with_default("main", "https://github.com/o/o.git", "main").unwrap();
+        let (_tmp2, other) =
+            scratch_repo_with_default("main", "https://github.com/o/other.git", "main").unwrap();
+        make_branches(&real, &repo, &["agent/x"]);
+        make_branches(&real, &other, &["agent/x"]);
+        let rules = resolve_push_rule_urls(
+            &real,
+            &[repo.as_path(), other.as_path()],
+            &[crate::config::ResolvedPushRule {
+                remote: Some("origin".to_string()),
+                branches: vec!["agent/*".to_string()],
+                force: false,
+                url: None,
+            }],
+        );
+        assert!(rules.iter().any(|r| r.url.is_some()), "the rule must pin");
+        let push = |dir: &Path, facts: &RepoFacts, protect, rules: &[_]| {
+            let dir = dir.to_string_lossy().into_owned();
+            gate_git(
+                &["-C", dir.as_str(), "push", "origin", "agent/x"],
+                true,
+                true,
+                protect,
+                rules,
+                Some(&real),
+                facts,
+            )
+        };
+
+        let healthy = capture_repo_facts(&real, &other);
+        for (query, how) in [
+            (COMMON_DIR, KILLED),
+            (TRANSPORT, KILLED),
+            (COMMON_DIR, "exit 128"),
+        ] {
+            let silent = SilentGit::new(query, 9, how);
+            let facts = capture_repo_facts(&silent.path(), &repo);
+            assert!(!facts.is_in_scope(&["-C", repo.to_str().unwrap(), "push"], Some(&real)));
+            for (protect, rules) in [(false, &rules[..]), (true, &[]), (true, &rules)] {
+                let err = push(&repo, &facts, protect, rules).unwrap_err().to_string();
+                assert!(err.contains(UNANSWERED_HEADLINE), "{query}: {err}");
+                assert!(err.contains("start a new session"), "{query}: {err}");
+            }
+
+            let named_silent = RepoFacts {
+                named: vec![facts.clone()],
+                ..healthy.clone()
+            };
+            let launch_silent = RepoFacts {
+                named: vec![healthy.clone()],
+                ..facts
+            };
+            for facts in [named_silent, launch_silent] {
+                push(&other, &facts, false, &rules).expect("this repository answered");
+                push(&repo, &facts, false, &rules).unwrap_err();
+            }
+        }
+    }
+
     /// With several repositories in scope, "not allowed" without a subject
     /// leaves an agent unable to tell "wrong repository" from "no rule
     /// matched". The gh side has named the target since #230; the push side
     /// did not.
     #[test]
     fn a_push_refusal_names_the_repository_when_there_is_a_choice() {
+        if !runs_alone("a_push_refusal_names_the_repository_when_there_is_a_choice") {
+            return;
+        }
         let Some((_tmp, launch)) =
             scratch_repo_with_default("main", "https://github.com/o/launch.git", "main")
         else {
@@ -15887,6 +17738,7 @@ mod tests {
         for set in [
             |f: &mut RepoFacts| f.transport_config = "core.sshcommand\nx\0".to_string(),
             |f: &mut RepoFacts| f.trusted_ssh = "/usr/bin/ssh".to_string(),
+            |f: &mut RepoFacts| f.unanswered = true,
             |f: &mut RepoFacts| {
                 f.transport_env
                     .insert("GIT_SSH".to_string(), "x".to_string());
@@ -16151,7 +18003,8 @@ mod tests {
         assert!(pinned.iter().all(|r| r.url.is_none()));
 
         let p = dir.path().to_path_buf();
-        // `capture_repo_facts` runs `remote` + `rev-parse` (2 * GIT_TIMEOUT).
+        // `capture_repo_facts` runs `remote` + `rev-parse` (3 * GIT_TIMEOUT: a silent
+        // query is asked twice).
         let facts = crate::untrusted::tests::bounded_within(
             std::time::Duration::from_secs(20),
             move || capture_repo_facts(real_git, &p),

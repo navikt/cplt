@@ -205,9 +205,38 @@ fn file_value(
 /// An approved-or-not `.cplt.toml` as `config get --json` needs it: the
 /// proposal plus the keys the launch gate (`trust::granted_keys`) approved.
 pub struct RepoLayer<'a> {
-    pub config: &'a crate::repo_config::RepoConfig,
-    pub dir: &'a std::path::Path,
-    pub approved: &'a [&'a str],
+    loaded: Option<&'a crate::repo_config::LoadedRepoConfig>,
+    approved: Vec<String>,
+    recorded: Option<crate::trust::RecordedDeny>,
+}
+
+impl<'a> RepoLayer<'a> {
+    pub fn new(
+        loaded: Option<&'a crate::repo_config::LoadedRepoConfig>,
+        dir: &std::path::Path,
+    ) -> Self {
+        use crate::trust;
+        let approved = loaded.map_or_else(Vec::new, |l| {
+            let entry = trust::load_trust(dir);
+            let verdict = trust::verdict(entry.as_ref(), dir, l);
+            trust::granted_keys_targets(entry.as_ref(), verdict, &l.config.propose, &l.targets)
+        });
+        Self {
+            loaded,
+            approved,
+            recorded: trust::RecordedDeny::load(dir),
+        }
+    }
+
+    pub(crate) fn apply(&self, resolved: &mut super::types::Resolved) {
+        if let Some(l) = self.loaded {
+            let approved: Vec<&str> = self.approved.iter().map(String::as_str).collect();
+            resolved.apply_repo_config_resolved(&l.config, &l.dir, &approved, &l.targets);
+        }
+        if let Some(recorded) = &self.recorded {
+            recorded.apply(resolved);
+        }
+    }
 }
 
 /// `cplt config get --json KEY`: the typed effective value, the layer that
@@ -218,7 +247,7 @@ pub struct RepoLayer<'a> {
 /// Everything else is `Ok(None)`, because a value guessed from the files can
 /// differ from launch, which is worse for a launcher than no value. The value
 /// comes from the launch's own merge with the managed layer and
-/// `apply_repo_config` on top (an unapproved proposal sets nothing, a repo
+/// `apply_repo_config_resolved` on top (an unapproved widening proposal sets nothing, a repo
 /// `[deny]` applies without approval, an entry launch drops is not reported).
 /// The source comes from re-resolving with layers added one at a time
 /// (default, user, local, managed, repo); booleans use the resolver's own
@@ -250,7 +279,7 @@ pub fn key_json(
             .map_err(|e| e.to_string())?;
         // Launch order: the repo's proposal, then the managed layer.
         if let Some(x) = repo.filter(|_| rp) {
-            r.apply_repo_config(x.config, x.dir, x.approved);
+            x.apply(&mut r);
         }
         if let Some(m) = managed.filter(|_| mg) {
             r.apply_managed(m);

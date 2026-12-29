@@ -6,6 +6,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 use super::env::build_sandbox_env;
 use super::policy::HardeningCategory;
@@ -240,7 +241,7 @@ fn configure_command(
     cplt_exec_denied: Option<&Path>,
     // #1057: the OpenCode store's parent is agent-writable; no handover.
     opencode_auth_refused: Option<&str>,
-) {
+) -> Result<(), String> {
     for arg in copilot_args {
         cmd.arg(arg);
     }
@@ -492,7 +493,7 @@ fn configure_command(
             pnpm_shadow_dir,
             worktree_root,
             cplt_exec_denied,
-        );
+        )?;
         if gh_guard.enabled && scratch.join("bin").join("gh").is_file() {
             route_github_credentials_through_gh_guard(cmd, inherit_env);
         }
@@ -506,6 +507,7 @@ fn configure_command(
             &crate::scratch::pnpm_path_roots(home_dir, env_home.as_deref()),
         );
     }
+    Ok(())
 }
 
 /// Inject GH_TOKEN into the command env if not already present.
@@ -991,21 +993,16 @@ fn install_command_wrappers(
     pnpm_shadow_dir: Option<&Path>,
     worktree_root: Option<&Path>,
     cplt_exec_denied: Option<&Path>,
-) {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Find cplt binary (ourselves)
-    let Ok(cplt_bin) = std::env::current_exe() else {
-        return;
-    };
-
+) -> Result<(), String> {
     let bin_dir = scratch_dir.join("bin");
-    if std::fs::create_dir_all(&bin_dir).is_err() {
-        return;
-    }
-
+    let mut installed: Vec<&str> = Vec::new();
+    let cplt_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        // Nothing to install, so nothing is lost.
+        Err(_) if !gh_guard.enabled && !git_guard.enabled => PathBuf::new(),
+        Err(e) => return Err(format!("cannot find the cplt binary for the guards: {e}")),
+    };
     let cplt_str = cplt_bin.to_string_lossy();
-    let mut installed_any = false;
 
     // The git both wrappers bake in and run INSIDE the sandbox.
     //
@@ -1155,11 +1152,8 @@ fn install_command_wrappers(
                     .as_deref(),
             )
         };
-        let wrapper_path = bin_dir.join("gh");
-        if std::fs::write(&wrapper_path, script).is_ok() {
-            let _ = std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755));
-            installed_any = true;
-        }
+        write_guard_wrapper(&bin_dir, "gh", &script)?;
+        installed.push("gh");
     }
 
     // Install git guard wrapper (only if git_guard enabled). It runs
@@ -1238,7 +1232,11 @@ fn install_command_wrappers(
         // captured; when it could not be, the rule falls back to URL identity
         // alone. Say so rather than leaving the operator with a rule that is
         // quieter than they think.
-        if !git_guard.allow_push.is_empty()
+        if let Some(warning) = repo_facts.unanswered_warning(&git_guard) {
+            if !quiet {
+                ui::warn(&warning);
+            }
+        } else if !git_guard.allow_push.is_empty()
             && repo_facts.git_common_dir.is_empty()
             && repo_facts.named.iter().all(|n| n.git_common_dir.is_empty())
             && !quiet
@@ -1290,16 +1288,17 @@ fn install_command_wrappers(
                 &repo_facts,
             )
         };
-        let wrapper_path = bin_dir.join("git");
-        if std::fs::write(&wrapper_path, script).is_ok() {
-            let _ = std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755));
-            installed_any = true;
-        }
+        write_guard_wrapper(&bin_dir, "git", &script)?;
+        installed.push("git");
+    }
+
+    if let Some(w) = guards_not_executable(&bin_dir, &installed) {
+        ui::warn(&w);
     }
 
     // Prepend {scratch}/bin to PATH so wrappers shadow the real binaries.
     let mut prefixes = Vec::new();
-    if installed_any {
+    if !installed.is_empty() {
         prefixes.push(bin_dir.as_path());
     }
     if let Some(shadow) = pnpm_shadow_dir {
@@ -1308,6 +1307,50 @@ fn install_command_wrappers(
     if !prefixes.is_empty() {
         prepend_path(cmd, &prefixes);
     }
+    Ok(())
+}
+
+/// Write one guard wrapper. An error stops the launch: without the wrapper the
+/// session would run the real command with the guard configured but absent.
+fn write_guard_wrapper(bin_dir: &Path, name: &str, script: &str) -> Result<(), String> {
+    let path = bin_dir.join(name);
+    std::fs::create_dir_all(bin_dir)
+        .and_then(|()| crate::scratch::write_session_file(&path, script.as_bytes(), 0o755))
+        .map_err(|e| {
+            format!(
+                "cannot write the {name} guard wrapper {}: {e}. The guard is on, so cplt does \
+                 not start without it. Check that the directory is writable and the disk is \
+                 not full.",
+                path.display()
+            )
+        })
+}
+
+/// The warning for guard wrappers the system will not execute, which is how a
+/// `noexec` filesystem looks: the shell skips such a file on PATH and runs the
+/// real command. Warned, not refused: sessions on such a home start today.
+fn guards_not_executable(bin_dir: &Path, installed: &[&str]) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let blocked: Vec<&str> = installed
+        .iter()
+        .copied()
+        .filter(|name| {
+            std::ffi::CString::new(bin_dir.join(name).as_os_str().as_bytes())
+                // SAFETY: `p` is a NUL-terminated path that outlives the call.
+                .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } != 0)
+        })
+        .collect();
+    if blocked.is_empty() {
+        return None;
+    }
+    let guards = blocked.join(" and ");
+    Some(format!(
+        "The {guards} guard does not work in this session: files in {} cannot be executed \
+         (is the filesystem mounted noexec?), so {guards} commands run without it. Mount a \
+         filesystem that allows execution at ~/.cplt-scratch. See \"Scratch directories live \
+         in ~/.cplt-scratch\" in docs/known-impacts.md.",
+        bin_dir.display()
+    ))
 }
 
 /// Point git's credential helper for `https://github.com` at the `gh` on PATH,
@@ -1385,7 +1428,6 @@ fn install_push_hint_helper(
     sandbox: &crate::sandbox::PreparedSandbox,
     inherit_env: bool,
 ) {
-    use std::os::unix::fs::PermissionsExt;
     let (Some(hint), Some(scratch)) =
         (sandbox.push_hint.as_deref(), sandbox.scratch_dir.as_deref())
     else {
@@ -1393,10 +1435,14 @@ fn install_push_hint_helper(
     };
     let dir = scratch.join("bin");
     let path = dir.join("cplt-push-hint-credential");
-    if std::fs::create_dir_all(&dir).is_err()
-        || std::fs::write(&path, push_hint_helper_script(hint)).is_err()
-        || std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).is_err()
-    {
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| {
+        crate::scratch::write_session_file(&path, push_hint_helper_script(hint).as_bytes(), 0o755)
+    }) {
+        ui::warn(&format!(
+            "The hint for a failed git push will not be shown in this session: cannot write \
+             {}: {e}",
+            path.display()
+        ));
         return;
     }
     let current = match cmd.get_envs().find(|(k, _)| *k == "GIT_CONFIG_COUNT") {
@@ -1441,7 +1487,6 @@ fn install_open_url_shims(
     sandbox: &crate::sandbox::PreparedSandbox,
     inherit_env: bool,
 ) {
-    use std::os::unix::fs::PermissionsExt;
     let (Some(socket), Some(dir)) = (sandbox.mcp_socket.as_deref(), sandbox.open_url_shim_dir())
     else {
         return;
@@ -1449,7 +1494,14 @@ fn install_open_url_shims(
     let Ok(cplt) = std::env::current_exe() else {
         return;
     };
-    if std::fs::create_dir_all(&dir).is_err() {
+    let failed = |path: &Path, e: &std::io::Error| {
+        ui::warn(&format!(
+            "MCP login links will not open in the browser in this session: cannot write {}: {e}",
+            path.display()
+        ));
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        failed(&dir, &e);
         return;
     }
     for name in crate::mcp_broker::OPEN_URL_SHIMS {
@@ -1471,9 +1523,8 @@ fn install_open_url_shims(
             )
         };
         let path = dir.join(name);
-        if std::fs::write(&path, script).is_err()
-            || std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).is_err()
-        {
+        if let Err(e) = crate::scratch::write_session_file(&path, script.as_bytes(), 0o755) {
+            failed(&path, &e);
             return;
         }
     }
@@ -1642,10 +1693,13 @@ fn restore_terminal_stop_signals() {
     }
 }
 
-/// Forward SIGTERM/SIGHUP to an already-spawned child and wait for it,
+/// Forward the first SIGTERM or SIGHUP to an already-spawned child and wait for it,
 /// translating the exit status to a u8 exit code (128 + signal if killed).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn forward_and_wait(child: std::process::Child) -> u8 {
+    if crate::supervisor::active() {
+        return wait_supervised(child, None, false);
+    }
     forward_and_wait_status(child).0
 }
 
@@ -1653,20 +1707,45 @@ fn forward_and_wait(child: std::process::Child) -> u8 {
 /// (#1157). Helper waits (an unconfirmed bwrap) use `forward_and_wait`, so a
 /// discarded helper's signal is never reported as the agent's.
 fn wait_agent(child: std::process::Child) -> u8 {
+    if crate::supervisor::active() {
+        return wait_supervised(child, Some(false), false);
+    }
     crate::session_summary::agent_spawned();
     let (code, signal) = forward_and_wait_status(child);
     crate::session_summary::agent_exited(signal);
     code
 }
 
+fn wait_supervised(child: std::process::Child, target: Option<bool>, failed_setup: bool) -> u8 {
+    if let Some(bubblewrap) = target {
+        crate::session_summary::supervised_child_started(bubblewrap);
+    }
+    let status = match crate::supervisor::wait(child, target.is_some(), failed_setup) {
+        Ok(status) => {
+            if target.is_some() {
+                crate::session_summary::supervised_child_exited(status.code(), status.signal());
+            }
+            Some(crate::supervisor::status_code(status))
+        }
+        Err(e) => {
+            ui::error(&format!("Error waiting for child: {e}"));
+            None
+        }
+    };
+    let stop = crate::supervisor::stop_exit_code();
+    // Caller loss owns the public status, even if the direct child caught TERM.
+    if crate::supervisor::caller_lost() {
+        return 143;
+    }
+    status.or(stop).unwrap_or(1)
+}
+
 /// [`forward_and_wait`], plus the signal that killed the child, if any.
 fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) {
     let child_pid = child.id() as i32;
-    install_signal_forwarding(child_pid);
 
-    // Clear CHILD_PID before the child is reaped, so a late SIGTERM/SIGHUP
-    // can never be forwarded to a recycled pid (#724). WNOWAIT waits for exit
-    // but leaves the zombie in place: the pid stays ours until `wait()` below.
+    // WNOWAIT leaves the zombie in place so we can disarm forwarding before
+    // reaping frees the PID for reuse (#727).
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let r = unsafe {
@@ -1677,12 +1756,17 @@ fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) 
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        if r == 0 {
-            CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             break;
         }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            break;
+    }
+    // If a handler on another thread claimed the PID before we disarmed it,
+    // keep the PID reserved until that handler has returned from kill().
+    if CHILD_PID.compare_exchange(child_pid, 0, SeqCst, SeqCst) == Err(FORWARDING) {
+        while CHILD_PID.load(SeqCst) == FORWARDING {
+            #[cfg(test)]
+            signal_test_hooks::WAITER_BLOCKED.store(true, SeqCst);
+            std::thread::yield_now();
         }
     }
 
@@ -1695,9 +1779,6 @@ fn forward_and_wait_status(mut child: std::process::Child) -> (u8, Option<i32>) 
         ),
         Err(e) => {
             ui::error(&format!("Error waiting for child: {e}"));
-            unsafe {
-                libc::kill(child_pid, libc::SIGTERM);
-            }
             (1, None)
         }
     }
@@ -1893,12 +1974,16 @@ fn seal_fds(max: libc::c_int, keep: &[std::os::unix::io::RawFd]) {
 fn spawn_and_wait(cmd: &mut Command) -> u8 {
     ignore_terminal_stop_signals();
 
-    let child = match cmd.spawn() {
-        Ok(c) => c,
+    let child = match spawn_forwarded_child(cmd) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            restore_terminal_stop_signals();
+            return stop_exit_code().unwrap();
+        }
         Err(e) => {
             ui::error(&spawn_error_message(&e));
             restore_terminal_stop_signals();
-            return 1;
+            return stop_exit_code().unwrap_or(1);
         }
     };
 
@@ -1907,37 +1992,109 @@ fn spawn_and_wait(cmd: &mut Command) -> u8 {
     status
 }
 
-/// Pid the SIGTERM/SIGHUP handler forwards to; 0 means none.
-static CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Positive while armed, 0 between children, or one of the forwarding states below.
+static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+const FORWARDING: i32 = -1;
+const FORWARDED: i32 = -2;
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-fn install_signal_forwarding(child_pid: i32) {
-    use std::sync::atomic::Ordering;
+/// Exit status for a launch or check cancelled by the supervisor's first stop signal.
+pub fn stop_exit_code() -> Option<u8> {
+    if crate::supervisor::active() {
+        return crate::supervisor::stop_exit_code();
+    }
+    let sig = STOP_SIGNAL.load(SeqCst);
+    (sig != 0).then_some((128 + sig) as u8)
+}
 
-    CHILD_PID.store(child_pid, Ordering::SeqCst);
-
+pub(super) fn install_signal_forwarding() {
     extern "C" fn forward_signal(sig: i32) {
-        use std::sync::atomic::Ordering;
-        let pid = CHILD_PID.load(Ordering::SeqCst);
-        if pid > 0 {
-            unsafe {
-                libc::kill(pid, sig);
+        if STOP_SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst).is_ok() {
+            forward_pending_signal();
+        }
+    }
+
+    let _ = install_stop_handlers(forward_signal, false);
+}
+
+pub(super) fn install_supervised_signal_forwarding() -> std::io::Result<()> {
+    install_stop_handlers(crate::supervisor::record_signal, true)
+}
+
+fn install_stop_handlers(handler: extern "C" fn(i32), supervised: bool) -> std::io::Result<()> {
+    for sig in [libc::SIGHUP, libc::SIGTERM] {
+        // SAFETY: both signal numbers are valid and sigaction writes into `old`.
+        unsafe {
+            let mut old = std::mem::zeroed::<libc::sigaction>();
+            if libc::sigaction(sig, std::ptr::null(), &raw mut old) != 0 {
+                let err = std::io::Error::last_os_error();
+                if supervised {
+                    return Err(err);
+                }
+                ui::warn(&format!(
+                    "Could not read disposition for signal {sig}: {err}"
+                ));
+                continue;
+            }
+            // An ignored disposition survives exec; a caught handler becomes SIG_DFL.
+            if old.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            if libc::signal(sig, handler as *const () as libc::sighandler_t) == libc::SIG_ERR {
+                let err = std::io::Error::last_os_error();
+                if supervised {
+                    return Err(err);
+                }
+                ui::warn(&format!(
+                    "Could not install forwarding for signal {sig}: {err}"
+                ));
             }
         }
-        unsafe {
-            libc::signal(sig, libc::SIG_DFL);
-        }
     }
+    Ok(())
+}
 
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            forward_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGHUP,
-            forward_signal as *const () as libc::sighandler_t,
-        );
+fn forward_pending_signal() {
+    let sig = STOP_SIGNAL.load(SeqCst);
+    // The publisher and handler both check after recording their half of the
+    // handoff. Only one can claim the PID, even when they race on two threads.
+    if sig != 0
+        && let Ok(pid) =
+            CHILD_PID.fetch_update(SeqCst, SeqCst, |pid| (pid > 0).then_some(FORWARDING))
+    {
+        #[cfg(test)]
+        signal_test_hooks::pause_before_kill();
+        // SAFETY: the waiter keeps this PID reserved until we publish completion.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            let errno = libc::__error();
+            #[cfg(target_os = "linux")]
+            let errno = libc::__errno_location();
+            let saved_errno = *errno;
+            libc::kill(pid, sig);
+            *errno = saved_errno;
+        }
+        CHILD_PID.store(FORWARDED, SeqCst);
     }
+}
+
+fn publish_child_pid(pid: i32) {
+    CHILD_PID.store(pid, SeqCst);
+    forward_pending_signal();
+}
+
+fn spawn_forwarded_child(cmd: &mut Command) -> std::io::Result<Option<std::process::Child>> {
+    if crate::supervisor::active() {
+        return crate::supervisor::authorize(|| cmd.spawn()).transpose();
+    }
+    // A stop after this check belongs to this launch, even if spawn has not
+    // returned a PID yet. A stop already recorded cancels the launch entirely.
+    if stop_exit_code().is_some() {
+        return Ok(None);
+    }
+    let child = cmd.spawn()?;
+    publish_child_pid(child.id() as i32);
+    Ok(Some(child))
 }
 
 // ── macOS: Seatbelt / sandbox-exec ────────────────────────────
@@ -1955,23 +2112,32 @@ pub fn preflight(sandbox: &super::PreparedSandbox) -> Result<(), String> {
     // Absolute: `sandbox-exec` only ever lives in /usr/bin (SIP-protected), and
     // resolving it by name would go through the parent's PATH, which contains
     // directories the sandbox itself grants the agent write+exec on.
-    let output = crate::clean_env::helper_command(SANDBOX_EXEC)
-        .arg("-p")
+    let mut cmd = crate::clean_env::helper_command(SANDBOX_EXEC);
+    cmd.arg("-p")
         .arg(&sandbox.profile_text)
-        .arg("/usr/bin/true")
-        .output()
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::E2BIG) {
-                format!(
-                    "Sandbox profile is too large to pass to sandbox-exec ({} bytes; the \
+        .arg("/usr/bin/true");
+    let output = if crate::supervisor::active() {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::supervisor::spawn_setup_child(&mut cmd)
+            .and_then(|child| crate::supervisor::helper_output(child, &[]))
+    } else {
+        cmd.output()
+    }
+    .map_err(|e| {
+        if e.raw_os_error() == Some(libc::E2BIG) {
+            format!(
+                "Sandbox profile is too large to pass to sandbox-exec ({} bytes; the \
                      argument list must fit in kern.argmax, 1 MiB, alongside the environment). \
                      Reduce the number of allow/deny grants.",
-                    sandbox.profile_text.len()
-                )
-            } else {
-                format!("Failed to run sandbox-exec: {e}")
-            }
-        });
+                sandbox.profile_text.len()
+            )
+        } else {
+            format!("Failed to run sandbox-exec: {e}")
+        }
+    });
 
     let output = output?;
     if output.status.success() {
@@ -2015,7 +2181,7 @@ pub fn exec(
     let mut cmd = Command::new(SANDBOX_EXEC);
     cmd.arg("-p").arg(&sandbox.profile_text).arg(copilot_bin);
 
-    configure_command(
+    if let Err(e) = configure_command(
         &mut cmd,
         copilot_args,
         &sandbox.project_dir,
@@ -2044,7 +2210,10 @@ pub fn exec(
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
         sandbox.opencode_auth_refused.as_deref(),
-    );
+    ) {
+        ui::error(&e);
+        return 1;
+    }
 
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
     if let Some(n) = apply_session_env(
@@ -2179,7 +2348,7 @@ pub fn exec(
     // Direct Landlock + seccomp path (also the auto-detect fallback).
     let mut cmd = Command::new(copilot_bin);
 
-    configure_command(
+    if let Err(e) = configure_command(
         &mut cmd,
         copilot_args,
         &sandbox.project_dir,
@@ -2208,7 +2377,10 @@ pub fn exec(
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
         sandbox.opencode_auth_refused.as_deref(),
-    );
+    ) {
+        ui::error(&e);
+        return 1;
+    }
 
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
     if let Some(n) = apply_session_env(
@@ -2280,10 +2452,10 @@ fn bwrap_fallback_lost_warnings(
         // Security-relevant, not just a downgrade: below Landlock
         // ABI v9 (kernel 7.1) nothing else restricts connect(2) to
         // a pathname UNIX socket, so losing the masks re-opens the
-        // D-Bus / systemd / container-daemon escape entirely.
+        // D-Bus / systemd / WSL / container-daemon escape entirely.
         out.push(format!(
             "{socket_masks} UNIX-socket mask(s) are NOT applied in this run (D-Bus, systemd, \
-             container runtimes). Below kernel 7.1 Landlock cannot gate connect(2) \
+             WSL interop, container runtimes). Below kernel 7.1 Landlock cannot gate connect(2) \
              to a pathname socket, so those sockets are reachable from the agent."
         ));
     }
@@ -2308,6 +2480,7 @@ const BWRAP_POLICY_TRANSFER_TIMEOUT_MS: i32 = 15_000;
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolicyTransferError {
+    Cancelled,
     TimedOut,
     Closed,
     Syscall,
@@ -2331,6 +2504,9 @@ fn transfer_policy_bytes(
     let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
     let mut sent = 0usize;
     while sent < policy_bytes.len() {
+        if crate::supervisor::checkpoint().is_err() {
+            return Err(PolicyTransferError::Cancelled);
+        }
         let remaining = &policy_bytes[sent..];
         let n = unsafe { libc::write(fd, remaining.as_ptr().cast(), remaining.len()) };
         if n > 0 {
@@ -2364,13 +2540,14 @@ fn transfer_policy_bytes(
             .checked_sub(elapsed)
             .ok_or(PolicyTransferError::TimedOut)?;
         let left_ms = left.as_millis().min(i32::MAX as u128) as i32;
-        let r = unsafe { libc::poll(&raw mut pfd, 1, left_ms.max(1)) };
-        if r < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+        let r = match setup_poll(&mut pfd, left_ms.max(1)) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) if crate::supervisor::stop_exit_code().is_some() => {
+                return Err(PolicyTransferError::Cancelled);
             }
-            return Err(PolicyTransferError::Syscall);
-        }
+            Err(_) => return Err(PolicyTransferError::Syscall),
+        };
         if r == 0 {
             return Err(PolicyTransferError::TimedOut);
         }
@@ -2380,9 +2557,13 @@ fn transfer_policy_bytes(
 }
 
 #[cfg(target_os = "linux")]
-fn stop_bwrap_child(child: &mut std::process::Child) {
+fn stop_bwrap_child(mut child: std::process::Child) {
+    if crate::supervisor::active() {
+        let _ = wait_supervised(child, None, true);
+        return;
+    }
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = forward_and_wait(child);
 }
 
 /// Run the agent under bwrap: `bwrap [ns args] -- <cplt re-entry helper>`.
@@ -2488,7 +2669,7 @@ fn exec_bwrap(
 
     let mut cmd = Command::new(&wrapper.bwrap_path);
     cmd.args(&bwrap_argv);
-    configure_command(
+    if let Err(e) = configure_command(
         &mut cmd,
         &[],
         &sandbox.project_dir,
@@ -2517,7 +2698,20 @@ fn exec_bwrap(
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
         sandbox.opencode_auth_refused.as_deref(),
-    );
+    ) {
+        ui::error(&e);
+        // SAFETY: descriptors this function opened and nothing else holds;
+        // the info pair is -1 when unused.
+        unsafe {
+            for fd in [policy_read_fd, policy_write_fd, read_fd, write_fd] {
+                libc::close(fd);
+            }
+            for fd in info_fds.into_iter().filter(|fd| *fd >= 0) {
+                libc::close(fd);
+            }
+        }
+        return BwrapOutcome::Ran(1);
+    }
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
     if let Some(n) = apply_session_env(
         &mut cmd,
@@ -2574,17 +2768,24 @@ fn exec_bwrap(
     seal_inherited_fds(&mut cmd, keep);
 
     ignore_terminal_stop_signals();
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    let child = match spawn_forwarded_child(&mut cmd) {
+        Ok(Some(c)) => c,
+        outcome => {
             restore_terminal_stop_signals();
             unsafe {
                 libc::close(policy_read_fd);
                 libc::close(policy_write_fd);
                 libc::close(read_fd);
                 libc::close(write_fd);
+                if info_fds[0] >= 0 {
+                    libc::close(info_fds[0]);
+                    libc::close(info_fds[1]);
+                }
             }
-            return bwrap_setup_failed(wrapper, &format!("failed to spawn bwrap: {e}"));
+            return match outcome {
+                Err(e) => bwrap_setup_failed(wrapper, &format!("failed to spawn bwrap: {e}")),
+                Ok(_) => BwrapOutcome::Ran(stop_exit_code().unwrap()),
+            };
         }
     };
 
@@ -2606,13 +2807,22 @@ fn exec_bwrap(
     if let Err(err) = transfer {
         // Kill and reap bwrap before closing the write end: closing first
         // would hand the helper EOF on a truncated policy.
-        stop_bwrap_child(&mut child);
+        if crate::supervisor::active() {
+            unsafe { libc::close(read_fd) };
+        }
+        stop_bwrap_child(child);
         unsafe {
             libc::close(policy_write_fd);
-            libc::close(read_fd);
+            if !crate::supervisor::active() {
+                libc::close(read_fd);
+            }
+            if info_fds[0] >= 0 {
+                libc::close(info_fds[0]);
+            }
         }
         restore_terminal_stop_signals();
         let detail = match err {
+            PolicyTransferError::Cancelled => "launch cancelled during policy transfer",
             PolicyTransferError::TimedOut => "timed out transferring policy to namespace helper",
             PolicyTransferError::Closed => {
                 "namespace helper closed policy pipe before receiving the full policy"
@@ -2626,15 +2836,15 @@ fn exec_bwrap(
     }
 
     let mut protect = || -> bool {
+        if stop_exit_code().is_some() {
+            return false;
+        }
         if info_fds[0] < 0 {
             return true;
         }
         let result = read_info_pid(info_fds[0]).and_then(crate::worktree_ns::attach_and_protect);
-        unsafe {
-            libc::close(info_fds[0]);
-        }
         match result {
-            Ok(()) => true,
+            Ok(()) => stop_exit_code().is_none(),
             Err(e) => {
                 ui::error(&format!("sandbox.allow_git_worktrees: {e}"));
                 false
@@ -2644,6 +2854,9 @@ fn exec_bwrap(
     let confirm = read_confirm_byte(read_fd, &mut protect);
     unsafe {
         libc::close(read_fd);
+        if info_fds[0] >= 0 {
+            libc::close(info_fds[0]);
+        }
     }
 
     match confirm {
@@ -2653,7 +2866,7 @@ fn exec_bwrap(
             // whoever raced the bind mount turn off bubblewrap at will.
             let _ = forward_and_wait(child);
             restore_terminal_stop_signals();
-            return BwrapOutcome::Ran(1);
+            return BwrapOutcome::Ran(stop_exit_code().unwrap_or(1));
         }
         ConfirmResult::Eof => {
             // Helper never completed the confirm handshake and never execed the
@@ -2669,7 +2882,7 @@ fn exec_bwrap(
             // ack byte, a helper that wrote its confirm byte right after `poll`
             // timed out will see EOF/ECONNRESET on its ack read and exit without
             // calling `execve`. Kill and reap `bwrap` before falling back (#588).
-            stop_bwrap_child(&mut child);
+            stop_bwrap_child(child);
             restore_terminal_stop_signals();
             return bwrap_setup_failed(
                 wrapper,
@@ -2682,7 +2895,11 @@ fn exec_bwrap(
     // fallback's warnings (masks not applied) belong above the banner too.
     on_launch();
     crate::session_summary::set_backend("bwrap");
-    let code = wait_agent(child);
+    let code = if crate::supervisor::active() {
+        wait_supervised(child, Some(true), false)
+    } else {
+        wait_agent(child)
+    };
     restore_terminal_stop_signals();
     BwrapOutcome::Ran(code)
 }
@@ -2716,6 +2933,9 @@ fn bwrap_setup_failed(
     wrapper: &super::bubblewrap::BubblewrapWrapper,
     detail: &str,
 ) -> BwrapOutcome {
+    if let Some(code) = stop_exit_code() {
+        return BwrapOutcome::Ran(code);
+    }
     if wrapper.strict {
         // Strict comes from --use-bubblewrap, the MCP broker, or
         // sandbox.allow_git_config_write = false (#386); name all three.
@@ -2829,6 +3049,20 @@ fn read_confirm_byte(fd: i32, before_ack: &mut dyn FnMut() -> bool) -> ConfirmRe
     read_confirm_byte_with_timeout(fd, 15_000, before_ack)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn setup_poll(pfd: &mut libc::pollfd, ms: i32) -> std::io::Result<i32> {
+    #[cfg(target_os = "linux")]
+    if crate::supervisor::active() {
+        return crate::supervisor::poll_setup(pfd.fd, pfd.events, ms);
+    }
+    let ready = unsafe { libc::poll(pfd, 1, ms) };
+    if ready < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(ready)
+    }
+}
+
 /// The `child-pid` from bwrap's `--info-fd` JSON (#965), bounded in time and size.
 #[cfg(target_os = "linux")]
 fn read_info_pid(fd: i32) -> Result<i32, String> {
@@ -2841,9 +3075,14 @@ fn read_info_pid(fd: i32) -> Result<i32, String> {
             revents: 0,
         };
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let r = unsafe { libc::poll(&raw mut pfd, 1, left.as_millis() as i32) };
-        if r <= 0 {
-            break;
+        match setup_poll(&mut pfd, left.as_millis() as i32) {
+            Ok(r) if r > 0 => {}
+            Err(e)
+                if crate::supervisor::active() && e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            _ => break,
         }
         let mut chunk = [0u8; 512];
         let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
@@ -2874,21 +3113,26 @@ fn read_confirm_byte_with_timeout(
     timeout_ms: i32,
     before_ack: &mut dyn FnMut() -> bool,
 ) -> ConfirmResult {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
-        let r = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-        if r < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return ConfirmResult::Unknown;
-        }
-        if r == 0 {
-            return ConfirmResult::Unknown; // timeout — do not ack
+        let ms = if crate::supervisor::active() {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return ConfirmResult::Unknown;
+            };
+            (left.as_millis() as i32).max(1)
+        } else {
+            timeout_ms
+        };
+        match setup_poll(&mut pfd, ms) {
+            Ok(r) if r > 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return ConfirmResult::Unknown,
         }
         let mut buf = [0u8; 1];
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
@@ -2908,6 +3152,25 @@ fn read_confirm_byte_with_timeout(
         if !before_ack() {
             return ConfirmResult::Refused;
         }
+        #[cfg(target_os = "linux")]
+        if crate::supervisor::active() {
+            return supervised_ack(fd, deadline, || {
+                let ack = 1u8;
+                let n = unsafe {
+                    libc::send(
+                        fd,
+                        (&raw const ack).cast(),
+                        1,
+                        libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                    )
+                };
+                if n == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
         let ack = [1u8];
         loop {
             #[cfg(target_os = "linux")]
@@ -2922,6 +3185,198 @@ fn read_confirm_byte_with_timeout(
             } else {
                 ConfirmResult::Eof
             };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supervised_ack(
+    fd: i32,
+    deadline: std::time::Instant,
+    mut send: impl FnMut() -> std::io::Result<()>,
+) -> ConfirmResult {
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return ConfirmResult::Unknown;
+        }
+        match crate::supervisor::authorize(&mut send) {
+            None => return ConfirmResult::Refused,
+            Some(Ok(())) => return ConfirmResult::Confirmed,
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => loop {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return ConfirmResult::Unknown;
+                };
+                match crate::supervisor::poll_setup(
+                    fd,
+                    libc::POLLOUT,
+                    (left.as_millis() as i32).max(1),
+                ) {
+                    Ok(r) if r > 0 => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => return ConfirmResult::Unknown,
+                }
+            },
+            Some(Err(_)) => return ConfirmResult::Eof,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
+mod supervisor_setup_tests {
+    use super::*;
+    use crate::supervisor::test_hooks::{POLL, isolated, lose_caller};
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    fn cancel_at_io(events: i16) {
+        POLL.with(|hook| {
+            hook.replace(Some(Box::new(move |fds| {
+                assert_eq!(fds.len(), 2, "setup must also poll the stop descriptor");
+                assert_eq!(fds[1].events & events, events);
+                lose_caller();
+            })))
+        });
+    }
+
+    #[test]
+    fn supervisor_stops_stalled_policy_transfer() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_stops_stalled_policy_transfer",
+            || {
+                let (_read, write) = io::pipe().unwrap();
+                cancel_at_io(libc::POLLOUT);
+                assert_eq!(
+                    transfer_policy_bytes(write.as_raw_fd(), &vec![0; 1 << 20], 1000),
+                    Err(PolicyTransferError::Cancelled)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn supervisor_stops_stalled_info_read() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_stops_stalled_info_read",
+            || {
+                let (read, _write) = io::pipe().unwrap();
+                cancel_at_io(libc::POLLIN);
+                assert!(read_info_pid(read.as_raw_fd()).is_err());
+                assert_eq!(stop_exit_code(), Some(143));
+            },
+        );
+    }
+
+    #[test]
+    fn supervisor_stops_stalled_confirm_read() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_stops_stalled_confirm_read",
+            || {
+                let (owner, _helper) = UnixStream::pair().unwrap();
+                cancel_at_io(libc::POLLIN);
+                let result = read_confirm_byte_with_timeout(owner.as_raw_fd(), 1000, &mut || {
+                    panic!("must not protect or ACK")
+                });
+                assert_eq!(result, ConfirmResult::Unknown);
+                assert_eq!(stop_exit_code(), Some(143));
+            },
+        );
+    }
+
+    #[test]
+    fn supervisor_stop_after_protection_prevents_ack() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_stop_after_protection_prevents_ack",
+            || {
+                let (owner, mut helper) = UnixStream::pair().unwrap();
+                helper.write_all(&[1]).unwrap();
+                let result = read_confirm_byte_with_timeout(owner.as_raw_fd(), 1000, &mut || {
+                    lose_caller();
+                    true
+                });
+                assert_eq!(result, ConfirmResult::Refused);
+                drop(owner);
+                let mut ack = Vec::new();
+                helper.read_to_end(&mut ack).unwrap();
+                assert!(ack.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn supervisor_ack_first_commits_once() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_ack_first_commits_once",
+            || {
+                let (mut owner, mut helper) = UnixStream::pair().unwrap();
+                let result = supervised_ack(
+                    owner.as_raw_fd(),
+                    Instant::now() + Duration::from_secs(1),
+                    || {
+                        lose_caller();
+                        owner.write_all(&[1])
+                    },
+                );
+                assert_eq!(result, ConfirmResult::Confirmed);
+                drop(owner);
+                let mut ack = Vec::new();
+                helper.read_to_end(&mut ack).unwrap();
+                assert_eq!(ack, [1]);
+                assert_eq!(crate::supervisor::authorize(|| ()), None);
+            },
+        );
+    }
+
+    fn interrupted_ack(kind: io::ErrorKind) {
+        let (owner, _helper) = UnixStream::pair().unwrap();
+        let mut attempts = 0;
+        let result = supervised_ack(
+            owner.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            || {
+                attempts += 1;
+                lose_caller();
+                Err(kind.into())
+            },
+        );
+        assert_ne!(result, ConfirmResult::Confirmed);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn supervisor_ack_eintr_cannot_retry_after_stop() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_ack_eintr_cannot_retry_after_stop",
+            || interrupted_ack(io::ErrorKind::Interrupted),
+        );
+    }
+
+    #[test]
+    fn supervisor_ack_eagain_cannot_retry_after_stop() {
+        isolated(
+            "sandbox::exec::supervisor_setup_tests::supervisor_ack_eagain_cannot_retry_after_stop",
+            || interrupted_ack(io::ErrorKind::WouldBlock),
+        );
+    }
+}
+
+#[cfg(test)]
+mod signal_test_hooks {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    pub(super) static PAUSE_KILL: AtomicBool = AtomicBool::new(false);
+    pub(super) static PID_CLAIMED: AtomicBool = AtomicBool::new(false);
+    pub(super) static WAITER_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn pause_before_kill() {
+        if PAUSE_KILL.load(SeqCst) {
+            PID_CLAIMED.store(true, SeqCst);
+            while PAUSE_KILL.load(SeqCst) {
+                std::hint::spin_loop();
+            }
         }
     }
 }
@@ -2943,18 +3398,249 @@ mod child_pid_tests {
 
     /// #724: once the child is reaped, the forwarding handler must have no pid.
     #[test]
-    #[allow(clippy::disallowed_methods)] // fixed /bin/sh
     fn forward_and_wait_clears_child_pid() {
-        let child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 3"])
-            .spawn()
-            .unwrap();
-        assert_eq!(forward_and_wait(child), 3);
-        assert_eq!(CHILD_PID.load(std::sync::atomic::Ordering::SeqCst), 0);
+        check_forwarded_signals("clear");
+    }
+
+    #[test]
+    fn term_then_hup_forwards_once() {
+        check_forwarded_signals("term-hup");
+    }
+
+    #[test]
+    fn repeated_term_survives_through_cleanup() {
+        check_forwarded_signals("term-term");
+    }
+
+    #[test]
+    fn hup_is_forwarded_as_hup() {
+        check_forwarded_signals("hup");
+    }
+
+    #[test]
+    fn inherited_hup_ignore_survives_spawn() {
+        check_forwarded_signals("ignored-hup");
+    }
+
+    #[test]
+    fn stop_cancels_further_children_after_distinct_pids() {
+        check_forwarded_signals("cancel");
+    }
+
+    #[test]
+    fn hup_before_publish_is_forwarded() {
+        check_forwarded_signals("pending-hup");
+    }
+
+    #[test]
+    fn waiter_keeps_pid_reserved_until_kill_finishes() {
+        check_forwarded_signals("in-flight");
+    }
+
+    fn check_forwarded_signals(case: &str) {
+        use std::os::unix::process::CommandExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = signal_test_command("signal_supervisor");
+        let hup_disposition = if case == "ignored-hup" {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: signal is async-signal-safe and changes only the forked fixture.
         unsafe {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            cmd.pre_exec(move || {
+                for (signal, disposition) in [
+                    (libc::SIGHUP, hup_disposition),
+                    (libc::SIGTERM, libc::SIG_DFL),
+                ] {
+                    if libc::signal(signal, disposition) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
+        let output = cmd
+            .env("CPLT_SIGNAL_TEST_CASE", case)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{case}: {}\n{}\n{}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[allow(clippy::disallowed_methods)] // Re-exec the test binary to isolate signal dispositions.
+    fn signal_test_command(test: &str) -> Command {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", &format!("{module}::{test}")]);
+        cmd
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture"]
+    #[allow(clippy::disallowed_methods)] // Fixed /bin/sh for the signal target.
+    fn signal_supervisor() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        let Ok(case) = std::env::var("CPLT_SIGNAL_TEST_CASE") else {
+            return;
+        };
+        let home = std::env::var_os("HOME").unwrap();
+        let scratch = crate::scratch::ScratchDir::create(Path::new(&home)).unwrap();
+        let path = scratch.path().to_owned();
+        install_signal_forwarding();
+        if case == "ignored-hup" {
+            let mut child = spawn_forwarded_child(
+                Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "echo ready; /bin/cat >/dev/null; kill -HUP \"$$\"; exit 0",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap()
+            .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "ready");
+            // SAFETY: raise sends HUP to this isolated supervisor fixture.
+            assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+            drop(child.stdin.take());
+            assert_eq!(forward_and_wait(child), 0, "child must survive HUP");
+            assert_eq!(stop_exit_code(), None, "supervisor must ignore HUP");
+            return;
+        }
+        let previous_pid = if matches!(case.as_str(), "clear" | "cancel") {
+            let child = spawn_forwarded_child(Command::new("/bin/sh").args(["-c", "exit 3"]))
+                .unwrap()
+                .unwrap();
+            let pid = child.id();
+            assert_eq!(forward_and_wait(child), 3);
+            assert_eq!(CHILD_PID.load(SeqCst), 0);
+            if case == "clear" {
+                return;
+            }
+            Some(pid)
+        } else {
+            None
+        };
+        // cat keeps the shell alive until both raises complete. EOF also lets
+        // the target exit if a regression kills the supervisor.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap 'echo TERM' TERM; trap 'echo HUP' HUP; echo ready; /bin/cat >/dev/null; exit 0",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+        let mut child = if case == "cancel" {
+            spawn_forwarded_child(&mut cmd).unwrap().unwrap()
+        } else {
+            cmd.spawn().unwrap()
+        };
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        assert_ne!(previous_pid, Some(child.id()));
+        if case == "pending-hup" {
+            assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        }
+        if case != "cancel" {
+            publish_child_pid(child.id() as i32);
+        }
+        if case == "in-flight" {
+            check_wait_during_kill(child);
+            return;
+        }
+        let signals: &[i32] = match case.as_str() {
+            "term-hup" => &[libc::SIGTERM, libc::SIGHUP],
+            "term-term" => &[libc::SIGTERM, libc::SIGTERM],
+            "hup" => &[libc::SIGHUP],
+            "pending-hup" => &[],
+            "cancel" => &[libc::SIGTERM],
+            _ => unreachable!(),
+        };
+        for &sig in signals {
+            // raise returns after the handler on this thread has run.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+        }
+        drop(child.stdin.take());
+        assert_eq!(forward_and_wait(child), 0);
+        let received = lines.collect::<Result<Vec<_>, _>>().unwrap();
+        let expected = if matches!(case.as_str(), "hup" | "pending-hup") {
+            "HUP"
+        } else {
+            "TERM"
+        };
+        assert_eq!(received, [expected]);
+        if case == "cancel" {
+            assert_eq!(stop_exit_code(), Some(128 + libc::SIGTERM as u8));
+            let unexpected =
+                spawn_forwarded_child(Command::new("/bin/sh").args(["-c", "exit 4"])).unwrap();
+            if let Some(child) = unexpected {
+                let _ = forward_and_wait(child);
+                panic!("started another child after the stop request");
+            }
+        }
+        if case == "term-term" {
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }
+        drop(scratch);
+        assert!(!path.exists());
+    }
+
+    fn check_wait_during_kill(mut child: std::process::Child) {
+        use signal_test_hooks::{PAUSE_KILL, PID_CLAIMED, WAITER_BLOCKED};
+        use std::sync::mpsc::TryRecvError;
+        use std::time::{Duration, Instant};
+
+        PAUSE_KILL.store(true, SeqCst);
+        let handler = std::thread::spawn(|| unsafe { libc::raise(libc::SIGTERM) });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !PID_CLAIMED.load(SeqCst) {
+            assert!(Instant::now() < deadline, "handler did not claim PID");
+            std::thread::yield_now();
+        }
+
+        let pid = child.id();
+        drop(child.stdin.take()); // Let the child exit while the handler still owns its PID.
+        let (send, done) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || send.send(forward_and_wait(child)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !WAITER_BLOCKED.load(SeqCst) {
+            assert_eq!(
+                done.try_recv(),
+                Err(TryRecvError::Empty),
+                "waiter reaped before kill"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "waiter did not reach the reap guard"
+            );
+            std::thread::yield_now();
+        }
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let reserved = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        PAUSE_KILL.store(false, SeqCst);
+        assert_eq!(reserved, 0, "exited child must still be waitable");
+        assert_eq!(handler.join().unwrap(), 0);
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -3149,13 +3835,16 @@ mod gh_config_dir_pin_tests {
     /// launch, so the gate can pin it.
     #[test]
     fn installed_gh_wrapper_bakes_in_the_launch_gh_config_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let home = tmp.path().join("home");
         let bin = tmp.path().join("path");
         let scratch = tmp.path().join("scratch");
-        for d in [&home, &bin, &scratch] {
+        for d in [&home, &bin, &scratch.join("bin")] {
             std::fs::create_dir_all(d).unwrap();
         }
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, scratch.join("bin/gh")).unwrap();
         let gh = bin.join("gh");
         std::fs::write(&gh, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3191,9 +3880,11 @@ mod gh_config_dir_pin_tests {
                     None,
                     None,
                     None,
-                );
+                )
+                .unwrap();
             },
         );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         let script = std::fs::read_to_string(scratch.join("bin/gh")).unwrap();
         assert!(
             script.contains(&format!(" --gh-config-dir '{h}/.config/gh' ")),
@@ -3215,14 +3906,39 @@ mod gh_config_dir_pin_tests {
 }
 
 #[cfg(test)]
+mod guard_executability_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_wrapper_that_cannot_run_is_named_in_the_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, mode) in [("gh", 0o755), ("git", 0o644)] {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(super::guards_not_executable(tmp.path(), &["gh"]), None);
+        let w = super::guards_not_executable(tmp.path(), &["gh", "git"]).unwrap();
+        assert!(w.starts_with("The git guard does not work"), "{w}");
+        assert!(
+            w.contains("noexec") && w.contains("known-impacts.md"),
+            "{w}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod git_transport_env_record_tests {
     /// The git wrapper records the transport env vars the agent starts with,
     /// so the gate can compare them at push time.
     #[test]
     fn installed_git_wrapper_records_the_child_transport_env() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::scratch::canonical_tempdir();
         let scratch = tmp.path().join("scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(scratch.join("bin")).unwrap();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, scratch.join("bin/git")).unwrap();
         let gh_guard = crate::config::GhGuardPolicy {
             enabled: false,
             ..Default::default()
@@ -3249,10 +3965,13 @@ mod git_transport_env_record_tests {
             None,
             None,
             None,
-        );
-        let Ok(script) = std::fs::read_to_string(scratch.join("bin/git")) else {
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        if scratch.join("bin/git").is_symlink() {
             return; // no git available
-        };
+        }
+        let script = std::fs::read_to_string(scratch.join("bin/git")).unwrap();
         assert!(
             script
                 .contains(r#""transport_env":{"GIT_SSH":"/k/ssh","GIT_SSH_COMMAND":"ssh -i key"}"#),

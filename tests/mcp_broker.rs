@@ -194,11 +194,29 @@ if sys.platform.startswith("linux"):
     rt = os.environ.get("XDG_RUNTIME_DIR")
     if rt:
         print("RTBUS:" + str(reach(rt + "/bus")), flush=True)
+        # pnpm 12's store lock dir (#1347): usable, in a runtime dir that
+        # passes pnpm's own owner and mode test, with the rest still hidden.
+        import fcntl
+        st = os.stat(rt)
+        print("RTPNPM:" + str(st.st_uid == os.getuid() and st.st_mode & 0o322 == 0o300), flush=True)
+        for d in ("pnpm-dir-locks", "pnpm-store-operation-locks"):
+            try:
+                f = open("%s/%s-%d/probe.lock" % (rt, d, os.getuid()), "w")
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                print("LOCK:" + d, flush=True)
+            except OSError as x:
+                print("NOLOCK:%s %s" % (d, x), flush=True)
+        # lstat, not a listing: Landlock denies reading the masked dir.
+        print("RTSEEN:" + str(os.path.lexists(rt + "/bus")), flush=True)
+    # User grants inside a runtime dir (#1383).
+    for d in ("granted-read", "granted-write"):
+        print("GRANT:%s:%s" % (d, os.path.exists("{fake_rt}/" + d + "/host-file")), flush=True)
     print("TMP:" + ",".join(sorted(os.listdir("/tmp"))), flush=True)
     if "{session_bus}":
         print("SESSBUS:" + str(reach("{session_bus}")), flush=True)
 "#,
             cplt = binary_path().display(),
+            fake_rt = home_path.join("runtime").display(),
             session_bus = session_bus.as_deref().unwrap_or("")
         ),
     )
@@ -211,7 +229,23 @@ if sys.platform.startswith("linux"):
     // A fake session bus in a runtime dir of our own: the broker must hide it.
     let fake_rt = home_path.join("runtime");
     std::fs::create_dir(&fake_rt).unwrap();
+    // SAFETY: getuid() takes no arguments and always succeeds.
+    let uid = unsafe { libc::getuid() };
+    // As host pnpm leaves it: not granted, so the broker must hide it too.
+    std::fs::create_dir(fake_rt.join(format!("pnpm-dir-locks-{uid}"))).unwrap();
     let _bus = std::os::unix::net::UnixListener::bind(fake_rt.join("bus")).unwrap();
+    // One grant from the command line, one from the user config (#1383).
+    let grants = ["granted-read", "granted-write"].map(|d| fake_rt.join(d));
+    for d in &grants {
+        std::fs::create_dir(d).unwrap();
+        std::fs::write(d.join("host-file"), "").unwrap();
+    }
+    let user_config = home_path.join(".config/cplt/config.toml");
+    std::fs::write(
+        &user_config,
+        format!("[allow]\nwrite = [{:?}]\n", grants[1].display().to_string()),
+    )
+    .unwrap();
     for runtime in [None, Some(fake_rt.clone())] {
         let mut cmd = cplt_cmd();
         match &runtime {
@@ -226,7 +260,10 @@ if sys.platform.startswith("linux"):
                 "--default-allowlist",
                 "--agent",
                 "copilot",
+                "--allow-read",
             ])
+            .arg(&grants[0])
+            .env("CPLT_CONFIG", &user_config)
             .env("HOME", &home_path)
             .env_remove("XDG_CONFIG_HOME")
             .env(
@@ -301,7 +338,53 @@ if sys.platform.startswith("linux"):
                     stdout.contains("RTBUS:False"),
                     "session bus reachable: {stdout}"
                 );
+                assert!(
+                    stdout.contains("LOCK:pnpm-store-operation-locks\n"),
+                    "{stdout}"
+                );
+                assert!(
+                    fake_rt
+                        .join(format!("pnpm-store-operation-locks-{uid}/probe.lock"))
+                        .exists(),
+                    "host pnpm must see the same lock file"
+                );
+                assert!(
+                    stdout.contains("NOLOCK:pnpm-dir-locks "),
+                    "pnpm-dir-locks guards more than the store: {stdout}"
+                );
+                assert!(
+                    stdout.contains("RTPNPM:True"),
+                    "pnpm would fall back to /tmp: {stdout}"
+                );
+                assert!(
+                    stdout.contains("RTSEEN:False"),
+                    "the rest of the runtime dir must stay hidden: {stdout}"
+                );
             }
+            // Without the runtime dir mask the same grants work: no warning.
+            let hidden = runtime.is_some();
+            for d in ["granted-read", "granted-write"] {
+                assert!(
+                    stdout.contains(&format!(
+                        "GRANT:{d}:{}\n",
+                        if hidden { "False" } else { "True" }
+                    )),
+                    "{stdout}"
+                );
+            }
+            let warning = format!(
+                "The MCP broker hides the runtime dir {} from the sandbox, so these grants have \
+                 no effect inside it in this run: allow.read {}, allow.write {}. ",
+                fake_rt.display(),
+                grants[0].display(),
+                grants[1].display()
+            );
+            assert_eq!(stderr.contains(&warning), hidden, "{stderr}");
+            assert_eq!(
+                stderr.contains("The MCP broker hides the runtime dir"),
+                hidden,
+                "{stderr}"
+            );
             let tmp = stdout
                 .lines()
                 .find_map(|l| l.strip_prefix("TMP:"))
