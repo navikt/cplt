@@ -2265,12 +2265,13 @@ run at the same time. These setups may notice the change:
   filesystem that allows execution at `~/.cplt-scratch`, owned by you with mode
   `0700`. `--no-scratch-dir` is not a workaround for this, since it turns the
   guards off as well.
-- `--allow-write`, `allow.write`, `allow.socket` and `--project-dir` are refused
-  when they name `~/.cplt-scratch` or something in it, because it holds the
-  files of every session. A session can already write its own `$TMPDIR`; to
-  share files between sessions, grant a directory elsewhere. A grant that covers
-  the whole home directory still works, with a warning that it includes
-  `~/.cplt-scratch`.
+- Read, write, exec and socket grants (such as `--allow-read` or `allow.write`)
+  and `--project-dir` are refused when they name `~/.cplt-scratch` or something
+  in it, because it holds the files of every session. A session can already
+  read, write and run files in its own `$TMPDIR`; to
+  share files between sessions, grant a directory elsewhere. A write grant that
+  covers the whole home directory still works, with a warning that it includes
+  `~/.cplt-scratch`. A read grant does too, without the warning.
 - If a gh or git guard is on and its wrapper cannot be written, for example
   because the disk is full, cplt does not start.
 - cplt must be able to create `~/.cplt-scratch`. Where the top level of the home
