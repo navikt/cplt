@@ -6,7 +6,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 
 use super::env::build_sandbox_env;
 use super::policy::HardeningCategory;
@@ -1997,6 +1997,7 @@ static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 const FORWARDING: i32 = -1;
 const FORWARDED: i32 = -2;
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static LAUNCHED: AtomicBool = AtomicBool::new(false);
 
 /// Exit status for a launch or check cancelled by the supervisor's first stop signal.
 pub fn stop_exit_code() -> Option<u8> {
@@ -2007,7 +2008,13 @@ pub fn stop_exit_code() -> Option<u8> {
     (sig != 0).then_some((128 + sig) as u8)
 }
 
-pub(super) fn install_signal_forwarding() {
+/// Latch TERM and HUP instead of dying from them, so the caller can return and
+/// run its cleanup. Call before creating anything that needs cleanup and before
+/// starting a thread. A supervised launch already has its own handlers.
+pub fn install_signal_forwarding() {
+    if crate::supervisor::active() {
+        return;
+    }
     extern "C" fn forward_signal(sig: i32) {
         if STOP_SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst).is_ok() {
             forward_pending_signal();
@@ -2015,6 +2022,31 @@ pub(super) fn install_signal_forwarding() {
     }
 
     let _ = install_stop_handlers(forward_signal, false);
+}
+
+/// Hand later stops over to the launch, whose exit status then decides cplt's.
+/// Returns the exit status when a stop has already cancelled it.
+pub(super) fn begin_launch() -> Option<u8> {
+    // `cplt check` installs no handlers earlier.
+    install_signal_forwarding();
+    let stopped = stop_exit_code();
+    if stopped.is_none() {
+        LAUNCHED.store(true, SeqCst);
+    }
+    stopped
+}
+
+/// End an unsupervised cplt by the signal that stopped it before the launch,
+/// as if it had no handler. Call after cleanup.
+pub fn reraise_early_stop() {
+    let sig = STOP_SIGNAL.load(SeqCst);
+    if sig != 0 && !LAUNCHED.load(SeqCst) {
+        // SAFETY: `sig` is the TERM or HUP recorded by our own handler.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
 }
 
 pub(super) fn install_supervised_signal_forwarding() -> std::io::Result<()> {

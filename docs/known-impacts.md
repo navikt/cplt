@@ -2213,6 +2213,8 @@ Be clear about what that flag buys: it restores read and write on every device n
 
 cplt ignores SIGINT while the agent runs, because Ctrl-C already reaches the agent through the terminal. To stop cplt from a script, send SIGTERM. cplt forwards the first SIGTERM or SIGHUP it handles unchanged to its direct child, even if the signal arrives during spawn before cplt knows the PID. If cplt inherits SIGTERM or SIGHUP as ignored, it leaves that signal ignored and the child inherits the same disposition. This preserves `nohup` behavior. A stop cancels bubblewrap fallback and any remaining sandbox probes in `cplt check`. cplt ignores further TERM and HUP signals while waiting and cleaning up. SIGKILL still stops cplt immediately and skips cleanup.
 
+SIGTERM or SIGHUP before the agent starts, including at the confirmation prompt, cancels the launch. cplt removes the session's scratch directory, stops its helper processes and then ends by that signal. It checks for a stop between setup steps, so a step that is already running finishes first. Ctrl-C at the prompt ends cplt at once, without cleanup.
+
 ## macOS: directory clones only from package-manager caches
 
 `clonefile(2)` on a directory checks read access on the top directory only, so
