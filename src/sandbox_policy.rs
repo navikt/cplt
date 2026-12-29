@@ -5905,9 +5905,11 @@ pub const PROTECTED_IN_GITDIR: &[Protected] = &[
         nested: true,
         why: "steers `git rev-parse --git-common-dir`, an input to cplt's own policy",
         linux: LinuxCoverage::Gap(
-            "not in the bubblewrap ro-protect set. `discover::git_common_dir` rejects \
-             a steered value at the source on every platform, so the escalation is \
-             closed there; only the plant-in-place half is macOS-only.",
+            "opt-in like `config`, not in this table: with \
+             `sandbox.allow_git_config_write = false`, `host_run_paths` binds it \
+             read-only and `create_missing_commondir` creates a missing one first. \
+             Otherwise it is writable, as `config` is. `discover::git_common_dir` \
+             rejects a steered value at the source on every platform.",
         ),
     },
     // `modules/<name>/` is a full gitdir per submodule, with the same hooks and
@@ -8202,8 +8204,8 @@ mod tests {
                 "remotes",
                 "branches"
             ],
-            "`config`, `commondir` and `modules` are macOS-only; each entry \
-             carries the reason in its LinuxCoverage::Gap"
+            "`config` and `commondir` are opt-in on Linux and `modules` is \
+             macOS-only; each entry carries the reason in its LinuxCoverage::Gap"
         );
         // Every entry says something either way — a Gap with an empty reason is
         // an undocumented gap, which is the failure this table exists to stop.

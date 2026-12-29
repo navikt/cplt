@@ -64,6 +64,9 @@ pub(crate) mod bubblewrap_probe {
         grants: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> Result<(), String> {
         let git_dirs = super::launch_git_dirs(config)?;
+        if let Some(e) = super::git_dir_link_refusal(config) {
+            return Err(e);
+        }
         let plan = super::bwrap_plan(config, &git_dirs, grants, &std::cell::OnceCell::new(), true);
         super::bubblewrap::build_wrapper(
             &plan.policy,
@@ -4744,7 +4747,7 @@ fn pin_paths(
     // in `ro_protect_paths` (`.husky` above `.husky/_`).
     pins.extend(repo_hooks_ancestors(config.repo_hooks_dirs, &write_roots));
     // The directories a git directory is reached through. A mount cannot pin a
-    // symlink, so only real directories; `prepare_impl` warns about the rest.
+    // symlink, so only real directories; see `git_dir_link_refusal`.
     pins.extend(
         git_dir_path_pins(config, extra_git_dirs)
             .into_iter()
@@ -4823,6 +4826,133 @@ const GIT_CONFIG_NEEDS_BWRAP: &str = "sandbox.allow_git_config_write = false nee
      Bubblewrap to make .git/config read-only, and Bubblewrap is not in use. Run \
      `cplt doctor` to see why, or run `cplt config set sandbox.allow_git_config_write \
      true` to let the agent write .git/config.";
+
+/// The refusal when `.git/config` must be read-only and a symlink below a
+/// writable root is on the way to the git directory: a mount cannot hold a
+/// link in place, so the binds would protect a directory git no longer uses
+/// once the link is replaced. With the key on, `.git/config` is writable
+/// anyway and the launch goes on.
+#[cfg(target_os = "linux")]
+fn git_dir_link_refusal(config: &SandboxConfig) -> Option<String> {
+    if config.allow_git_config_write || config.use_bubblewrap == Some(false) {
+        return None;
+    }
+    let mut roots: Vec<&Path> = placeholder_roots(config);
+    let entries = git_dir_entries(&roots);
+    roots.extend(config.git_common_dir);
+    let link = entries
+        .into_iter()
+        .find(|e| e.is_symlink() && roots.iter().any(|r| e.starts_with(r) && e != r))?;
+    let shown = |p: &Path| crate::audit::escape_path(&p.to_string_lossy());
+    let fix = if link.ends_with(".git") {
+        format!(
+            "Replace the link with a regular file named .git that holds the line \
+             `gitdir: {}`.",
+            shown(&crate::config::canonicalize_deepest(&link))
+        )
+    } else {
+        format!(
+            "Change the .git file (or the commondir file in the git directory) to name \
+             the real path, which goes through {}, or replace the link with that \
+             directory. To start without this protection, run `cplt config set \
+             sandbox.allow_git_config_write true`.",
+            shown(&crate::config::canonicalize_deepest(&link))
+        )
+    };
+    Some(format!(
+        "{} is a symbolic link on the way to a git directory. Bubblewrap cannot keep a \
+         link in place, so it cannot make the git config behind it read-only as \
+         sandbox.allow_git_config_write = false asks. {fix}",
+        shown(&link)
+    ))
+}
+
+/// Create the missing `commondir` of every git directory this launch protects,
+/// and return what was made, or with `inspect_only`, what a launch would make.
+///
+/// git takes `hooks` and `config` from the directory `commondir` names, so with
+/// `sandbox.allow_git_config_write = false` it is bound read-only like them,
+/// and a bind needs a file. The content is what git assumes without one: `.`,
+/// the directory itself, or `../..` for a linked worktree. An empty file or a
+/// `/dev/null` mask would make every git command fail.
+///
+/// The file stays: another session may have it mounted, and removing it on the
+/// host would drop that session's bind.
+#[cfg(target_os = "linux")]
+fn create_missing_commondir(
+    config: &SandboxConfig,
+    extra_git_dirs: &[PathBuf],
+    nested_repos: &[PathBuf],
+    inspect_only: bool,
+) -> Result<Vec<PathBuf>, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut made = Vec::new();
+    if config.allow_git_config_write {
+        return Ok(made);
+    }
+    let (mut write_roots, git_dirs) = git_roots(config, extra_git_dirs);
+    write_roots.extend(nested_repos.iter().map(PathBuf::as_path));
+    let main = all_git_dirs(&write_roots, &git_dirs);
+    let linked = main.iter().flat_map(|d| linked_worktree_dirs(d));
+    for (dir, is_linked) in main
+        .iter()
+        .map(|d| (d.clone(), crate::discover::worktree_main(d).is_some()))
+        .chain(linked.map(|d| (d, true)))
+    {
+        let file = dir.join("commondir");
+        let Ok(meta) = dir.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_dir() || made.contains(&file) || file.symlink_metadata().is_ok() {
+            continue;
+        }
+        if inspect_only {
+            made.push(file);
+            continue;
+        }
+        // Written beside it and moved into place, so git on the host never
+        // reads a partial file, and never over one that appeared meanwhile.
+        let result = tempfile::Builder::new()
+            .prefix(".cplt-commondir-")
+            .permissions(std::fs::Permissions::from_mode(0o666))
+            .tempfile_in(&dir)
+            .and_then(|mut tmp| {
+                tmp.write_all(if is_linked { b"../..\n" } else { b".\n" })?;
+                tmp.persist_noclobber(&file).map_err(|e| e.error)
+            });
+        match result {
+            Ok(_) => made.push(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => made.push(file),
+            // Nothing in the session can create it either.
+            Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && meta.uid() != unsafe { libc::getuid() } => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not create {}: {e}. git reads it to find its hooks and config, and \
+                     sandbox.allow_git_config_write = false keeps it read-only, which needs \
+                     the file to exist. Make that directory writable for you, then launch \
+                     again.",
+                    crate::audit::escape_path(&file.to_string_lossy())
+                ));
+            }
+        }
+    }
+    if !inspect_only && !made.is_empty() {
+        let list: Vec<String> = made
+            .iter()
+            .map(|p| crate::audit::escape_path(&p.to_string_lossy()))
+            .collect();
+        ui::info(&format!(
+            "Created {} so Bubblewrap can bind it read-only. It tells git to use the \
+             directories it already uses; leave it in place.",
+            list.join(", ")
+        ));
+    }
+    Ok(made)
+}
 
 /// `<gitdir>/worktrees/<name>` for each linked worktree (#386). Its
 /// `config.worktree` is bound read-only, and both it and `worktrees/` are
@@ -4904,10 +5034,13 @@ fn host_run_paths(
         for dir in all_git_dirs(&write_roots, &git_dirs) {
             ro_protect.push(dir.join("config"));
             ro_protect.push(dir.join("config.worktree"));
+            // Names the directory git takes `hooks` and `config` from. A
+            // missing one is created first (`create_missing_commondir`).
+            ro_protect.push(dir.join("commondir"));
             ro_protect.extend(
                 linked_worktree_dirs(&dir)
                     .into_iter()
-                    .map(|w| w.join("config.worktree")),
+                    .flat_map(|w| [w.join("config.worktree"), w.join("commondir")]),
             );
         }
         ro_protect.sort();
@@ -5800,19 +5933,8 @@ fn prepare_impl(
              ends, not blocked.",
         );
     }
-    // With the key on, the `.git` file and config are writable anyway.
-    if !config.allow_git_config_write {
-        for link in git_dir_path_pins(config, extra_git_dirs)
-            .iter()
-            .filter(|p| p.is_symlink())
-        {
-            crate::ui::warn(&format!(
-                "{} is a symbolic link on the way to a git directory. Bubblewrap cannot \
-                 keep a link in place, so the hooks and config behind it are only partly \
-                 write-protected. Make the .git file name the real directory.",
-                crate::audit::escape_path(&link.to_string_lossy())
-            ));
-        }
+    if let Some(e) = git_dir_link_refusal(config) {
+        return Err(e);
     }
     if config.deny_key_files_by_extension {
         crate::ui::warn(
@@ -6003,6 +6125,16 @@ fn prepare_impl(
     // only inspects the policy creates nothing and says what a launch would.
     if let Some(strict) = bwrap_wrapper.as_ref().map(|w| w.strict) {
         let made = create_missing_home_config(config, inspect_only);
+        let commondirs =
+            create_missing_commondir(config, extra_git_dirs, &nested_repos, inspect_only)?;
+        if inspect_only && !commondirs.is_empty() {
+            use std::fmt::Write as _;
+            profile_text.push_str("## Would create at launch (git commondir for its bind)\n");
+            for p in &commondirs {
+                let _ = writeln!(profile_text, "  {}", p.display());
+            }
+            profile_text.push('\n');
+        }
         if inspect_only && !made.is_empty() {
             use std::fmt::Write as _;
             let (agents, git): (Vec<_>, Vec<_>) =
@@ -6024,7 +6156,7 @@ fn prepare_impl(
                 }
             }
             profile_text.push('\n');
-        } else if !made.is_empty() {
+        } else if !inspect_only && !(made.is_empty() && commondirs.is_empty()) {
             (ro_protect, pins, host_run) =
                 overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
             let overlays = bubblewrap::Overlays {
@@ -6038,7 +6170,7 @@ fn prepare_impl(
                 bubblewrap::build_wrapper(&policy, overlays, &deny_masks, strict, config.netns)
                     .map_err(|e| {
                         format!(
-                            "Bubblewrap failed after cplt created the empty home Git config files \
+                            "Bubblewrap failed after cplt created the missing git config files \
                          it binds read-only: {e}. Not starting without that bind."
                         )
                     })?;
