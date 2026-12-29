@@ -5590,6 +5590,22 @@ finally:
             code != 0 && !stdout.contains("RAN") && stderr.contains(&line),
             "code: {code}, stdout: {stdout}, stderr: {stderr}"
         );
+
+        // `doctor` gives the launch's answer.
+        let home = home_outside_tmp(".cplt-e2e-gitconfig-doctor-");
+        let cfg = home.path().join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+        let out = cplt_cmd()
+            .args(["--agent", "shell", "--use-bubblewrap", "--project-dir"])
+            .arg(&project)
+            .arg("doctor")
+            .env("HOME", home.path())
+            .env("CPLT_CONFIG", &cfg)
+            .output()
+            .unwrap();
+        let out = [out.stdout, out.stderr].concat();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.contains("is a symbolic link on the way"), "{out}");
     }
 
     /// `commondir` names the directory git takes hooks and config from. With
@@ -5625,8 +5641,17 @@ finally:
              && git -c user.name=e -c user.email=e@example.com commit -qm m \
              && git checkout -q -b \"topic-$$\" && git worktree add -q ../in-session-$$ \
              ; git status --short && echo STATUS-OK";
+        // The shared git directory is granted only below HOME.
+        let cfg = base.join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
         for project in [&main, &base.join("wt")] {
-            let (code, stdout, stderr) = run_git_config_denied(project, script);
+            let (code, stdout, stderr) = run_sandboxed_home_with_flags_env(
+                project,
+                &base,
+                &["--use-bubblewrap"],
+                &[("CPLT_CONFIG", &cfg)],
+                script,
+            );
             assert!(
                 code == 0
                     && stdout.contains("STATUS-OK")

@@ -6156,7 +6156,7 @@ fn prepare_impl(
                 }
             }
             profile_text.push('\n');
-        } else if !inspect_only && !(made.is_empty() && commondirs.is_empty()) {
+        } else if !inspect_only && (!made.is_empty() || !commondirs.is_empty()) {
             (ro_protect, pins, host_run) =
                 overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
             let overlays = bubblewrap::Overlays {
