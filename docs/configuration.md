@@ -730,14 +730,29 @@ What you get:
 
   | Finding | Fix |
   | --- | --- |
-  | Worktree directory that no longer exists | `git worktree prune`, or `git worktree repair <new path>` if you moved it |
+  | Worktree directory that cplt cannot find | Fix every other finding first, then follow the steps below |
   | Worktree directory without its `.git` file | `git worktree repair`; pruning would drop the worktree |
   | Directory whose worktree is no longer registered | Copy out work you want to keep, then delete the directory |
   | Nested repository, clone or submodule | Move it out of the root. Do not delete it: it can hold work that exists nowhere else |
   | Symlink that leads out of its worktree | Remove the link (`rm <link>`), or point it inside the worktree |
   | `commondir` that does not read `../..` | Replace the file with one that holds that line |
   | File or link where only directories belong | Move it out |
-  | Any other link Git did not write | Put back what Git writes, or copy out your work and remove the worktree |
+  | Any other link Git did not write | Put back what Git writes. To drop the worktree, do that first too, then copy out your work and run `git worktree remove <path>` |
+
+  `git worktree prune` acts on the whole repository. It drops every worktree
+  that is not at its registered path, with its index and any commits that are
+  on no branch. cplt cannot tell a deleted worktree from one that was moved,
+  is on a drive that is not mounted, or is registered with a wrong path. So
+  the error gives these steps only when no other finding is left:
+
+  1. Run `git worktree list`. Each worktree you still have must be listed with
+     the path it has now, and its drive must be mounted.
+  2. If one is missing or has another path, run
+     `git worktree repair <path it has now>`.
+  3. If one that you deleted is marked locked, run
+     `git worktree unlock <listed path>`. Pruning skips locked worktrees.
+  4. When you have deleted every worktree whose listed path does not exist,
+     run `git worktree prune`.
 
   With the key off, a session can still rewrite a worktree's `commondir` in
   place (the deny that stops it is part of the key-on profile only, so the

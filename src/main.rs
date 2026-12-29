@@ -2335,7 +2335,7 @@ fn warn_worktrees_not_audited(
         if tampering.is_empty() {
             ui::warn(&format!(
                 "{}.",
-                cplt::worktrees::format_stale_scratch_warning(&stale)
+                cplt::worktrees::format_stale_scratch_warning(&problems)
             ));
         } else {
             let dirs = cplt::worktrees::problem_dirs_for(&tampering);
@@ -2348,11 +2348,11 @@ fn warn_worktrees_not_audited(
                  it off, the launch repeats this error.",
                 dirs.join("\n    "),
                 details.join("\n    "),
-                cplt::worktrees::format_fixes(&tampering)
+                cplt::worktrees::format_fixes(&problems)
             );
             if !stale.is_empty() {
                 msg.push_str("\n  Also found ");
-                msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&stale));
+                msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&problems));
                 msg.push('.');
             }
             ui::error(&msg);
@@ -2406,7 +2406,7 @@ fn managed_worktree_root(
             if tampering.is_empty() {
                 ui::warn(&format!(
                     "{}.",
-                    cplt::worktrees::format_stale_scratch_warning(&stale)
+                    cplt::worktrees::format_stale_scratch_warning(&problems)
                 ));
             } else {
                 let mut msg = format!(
@@ -2419,11 +2419,11 @@ fn managed_worktree_root(
                         .map(|p| p.detail.as_str())
                         .collect::<Vec<_>>()
                         .join("\n    "),
-                    cplt::worktrees::format_fixes(&tampering)
+                    cplt::worktrees::format_fixes(&problems)
                 );
                 if !stale.is_empty() {
                     msg.push_str("\n  Also found ");
-                    msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&stale));
+                    msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&problems));
                 }
                 ui::error(&msg);
             }

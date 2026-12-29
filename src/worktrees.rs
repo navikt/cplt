@@ -247,7 +247,8 @@ pub enum LinkProblemKind {
 /// [`LinkProblemKind`]: this only picks the advice, never what is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkFix {
-    /// A registered worktree whose directory is gone.
+    /// A registered worktree with no directory at its path: deleted, moved,
+    /// not mounted, or the path itself is wrong. cplt cannot tell which.
     Prune,
     /// A registered worktree whose directory has lost its `.git` file.
     Repair,
@@ -279,9 +280,17 @@ impl LinkFix {
     fn advice(self) -> Option<&'static str> {
         Some(match self {
             Self::Prune => {
-                "Worktree directory that no longer exists (and is not on an unmounted drive): \
-                 run `git worktree prune` in this repository. If you moved the directory, run `git worktree repair <new path>` \
-                 instead"
+                "Worktree directory that cplt cannot find: it can be deleted, moved or on a drive \
+                 that is not mounted. Pruning drops every such worktree in the repository, with its \
+                 index and any commits that are on no branch. Follow these steps in order, in this \
+                 repository:\n      \
+                 1. Run `git worktree list`. Each worktree you still have must be listed with the \
+                 path it has now, and its drive must be mounted\n      \
+                 2. If one is missing or has another path, run `git worktree repair <path it has now>`\n      \
+                 3. If one that you deleted is marked locked, run `git worktree unlock <listed path>`: \
+                 pruning skips locked worktrees\n      \
+                 4. When you have deleted every worktree whose listed path does not exist, run \
+                 `git worktree prune`"
             }
             Self::Repair => {
                 "Worktree directory without its .git file: if you know the worktree, run \
@@ -311,12 +320,27 @@ impl LinkFix {
             }
             Self::Relink => {
                 "Link that git did not write: read the file without git and put back what git \
-                 writes. To drop the worktree instead, first copy out any work you want to keep, \
-                 then delete its directory and run `git worktree prune` in this repository"
+                 writes. That is the absolute path of the worktree's .git file in \
+                 .git/worktrees/<id>/gitdir, and \"gitdir: \" with the absolute path of \
+                 .git/worktrees/<id> in the worktree's .git file. To drop the worktree, put the \
+                 link back first too, then copy out any work you want to keep and run \
+                 `git worktree remove <path>`"
             }
             Self::InDetail => return None,
         })
     }
+}
+
+/// `s` with control and bidi characters escaped, for the terminal. Quotes and
+/// backslashes stay, since some findings already hold `{:?}` text.
+fn printable(s: &str) -> String {
+    const KEEP: [char; 3] = ['"', '\'', '\\'];
+    s.split_inclusive(KEEP)
+        .map(|part| {
+            let body = part.trim_end_matches(KEEP);
+            crate::audit::escape_path(body) + &part[body.len()..]
+        })
+        .collect()
 }
 
 /// One finding of [`link_problems`].
@@ -338,7 +362,7 @@ impl LinkProblem {
     fn tampering(dir: &Path, fix: LinkFix, detail: String) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            detail,
+            detail: printable(&detail),
             kind: LinkProblemKind::Tampering,
             fix,
         }
@@ -374,24 +398,44 @@ pub fn partition_problems(problems: &[LinkProblem]) -> (Vec<&LinkProblem>, Vec<&
     (tampering, stale)
 }
 
-/// Format a stale-worktree warning naming `git worktree prune` without
-/// accusing tampering.
+/// Format the stale-worktree warning for the stale findings in `problems`,
+/// without accusing tampering. It ends with the fix only when there is nothing
+/// but stale findings; beside others, [`format_fixes`] covers them all.
 #[must_use]
-pub fn format_stale_scratch_warning(stale: &[&LinkProblem]) -> String {
+pub fn format_stale_scratch_warning(problems: &[LinkProblem]) -> String {
+    let (tampering, stale) = partition_problems(problems);
     let details: Vec<&str> = stale.iter().map(|p| p.detail.as_str()).collect();
     format!(
         "stale worktree from an earlier session (its directory under cplt scratch no longer \
-         exists):\n    {}\n  Run `git worktree prune` from this repository",
-        details.join("\n    ")
+         exists):\n    {}{}",
+        details.join("\n    "),
+        if tampering.is_empty() {
+            format_fixes(problems)
+        } else {
+            String::new()
+        }
     )
 }
 
 /// The advice for `problems`, once per kind of fix, as a block that starts on
 /// its own line. Empty when the findings say it themselves.
+///
+/// Pass every finding, stale ones too: `git worktree prune` acts on the whole
+/// repository, so it is advised only when no other finding is left.
 #[must_use]
-pub fn format_fixes(problems: &[&LinkProblem]) -> String {
+pub fn format_fixes(problems: &[LinkProblem]) -> String {
+    let only_prune = problems.iter().all(|p| p.fix == LinkFix::Prune);
     let mut lines: Vec<&str> = Vec::new();
-    for line in problems.iter().filter_map(|p| p.fix.advice()) {
+    for p in problems {
+        let line = if p.fix == LinkFix::Prune && !only_prune {
+            "Worktree directory that cplt cannot find: do not prune yet. Pruning acts on the whole \
+             repository and can drop a worktree you still have. Fix the other findings first, \
+             then start cplt again to get the steps for this one"
+        } else if let Some(line) = p.fix.advice() {
+            line
+        } else {
+            continue;
+        };
         if !lines.contains(&line) {
             lines.push(line);
         }
@@ -407,7 +451,7 @@ pub fn format_fixes(problems: &[&LinkProblem]) -> String {
 fn format_launch_error(problems: &[LinkProblem]) -> String {
     let (tampering, stale) = partition_problems(problems);
     if tampering.is_empty() {
-        return format_stale_scratch_warning(&stale);
+        return format_stale_scratch_warning(problems);
     }
     let mut msg = format!(
         "the worktree links of this repository do not match what git writes, so git \
@@ -419,11 +463,11 @@ fn format_launch_error(problems: &[LinkProblem]) -> String {
             .map(|p| p.detail.as_str())
             .collect::<Vec<_>>()
             .join("\n    "),
-        format_fixes(&tampering)
+        format_fixes(problems)
     );
     if !stale.is_empty() {
         msg.push_str("\n  Also found ");
-        msg.push_str(&format_stale_scratch_warning(&stale));
+        msg.push_str(&format_stale_scratch_warning(problems));
     }
     msg
 }
@@ -442,7 +486,7 @@ pub fn problem_dirs(problems: &[LinkProblem]) -> Vec<String> {
 pub fn problem_dirs_for(problems: &[&LinkProblem]) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
     for p in problems {
-        let d = p.dir.display().to_string();
+        let d = printable(&p.dir.to_string_lossy());
         if !dirs.contains(&d) {
             dirs.push(d);
         }
@@ -634,8 +678,9 @@ fn is_stale_scratch_gitdir(raw: &str, home_dir: &Path) -> bool {
 }
 
 /// The advice for an admin `gitdir` that names `target`, which failed the
-/// check. Pruning is only for a directory that is gone: with the directory
-/// there and only its `.git` missing, pruning would drop a live worktree.
+/// check. With the directory there and only its `.git` missing, pruning would
+/// drop a live worktree. A missing directory does not prove that the worktree
+/// is gone, so the [`LinkFix::Prune`] advice starts with checking that.
 fn gitdir_fix(target: &Path, in_root_ok: bool) -> LinkFix {
     let missing = |p: &Path| {
         p.symlink_metadata()
@@ -2368,7 +2413,7 @@ mod tests {
             "{err}"
         );
         assert!(
-            !err.contains('\x1b') && !err.contains('\r') && err.lines().count() == 3,
+            !err.contains('\x1b') && !err.contains('\r') && err.lines().count() == 8,
             "raw control/ANSI/newline bytes leaked into output: {err:?}"
         );
     }
@@ -2421,14 +2466,13 @@ mod tests {
         std::fs::remove_dir_all(&out).unwrap();
         let err = refused(LinkFix::Prune);
         assert!(err.contains("run `git worktree prune`"), "{err}");
-        assert!(!err.contains("delete"), "{err}");
         assert!(git_in(&main, &["worktree", "prune"]));
         clean("prune");
 
         // Same finding when the directory was moved: repair keeps it.
         add("moved", &out);
         std::fs::rename(&out, base.join("out2")).unwrap();
-        assert!(refused(LinkFix::Prune).contains("`git worktree repair <new path>`"));
+        assert!(refused(LinkFix::Prune).contains("`git worktree repair <path it has now>`"));
         let new = base.join("out2");
         assert!(git_in(
             &main,
@@ -2502,7 +2546,7 @@ mod tests {
         let good = std::fs::read(&dot_git).unwrap();
         std::fs::write(&dot_git, "gitdir: /elsewhere\n").unwrap();
         let err = refused(LinkFix::Relink);
-        assert!(err.contains("first copy out any work"), "{err}");
+        assert!(err.contains("then copy out any work"), "{err}");
         std::fs::write(&dot_git, good).unwrap();
         clean("relink");
 
@@ -2532,12 +2576,239 @@ mod tests {
             p(LinkFix::Symlink),
             p(LinkFix::Unreadable),
         );
-        let text = format_fixes(&[&a, &b, &c]);
+        let text = format_fixes(&[a, b, c]);
         assert_eq!(text.matches("`rm <link>`").count(), 1, "{text}");
         assert!(text.contains("owner or permissions"), "{text}");
-        assert_eq!(format_fixes(&[&p(LinkFix::InDetail)]), "");
+        assert_eq!(format_fixes(&[p(LinkFix::InDetail)]), "");
         for fix in [LinkFix::TooDeep, LinkFix::Repository] {
-            assert!(format_fixes(&[&p(fix)]).starts_with("\n  To fix:\n"));
+            assert!(format_fixes(&[p(fix)]).starts_with("\n  To fix:\n"));
         }
+    }
+
+    /// A repository with one live worktree outside the root: a commit on no
+    /// branch and a staged file, both lost if the worktree is pruned.
+    struct Mixed {
+        _tmp: tempfile::TempDir,
+        base: PathBuf,
+        main: PathBuf,
+        home: PathBuf,
+        common: PathBuf,
+        live: PathBuf,
+        head: String,
+    }
+
+    impl Mixed {
+        /// `None` without git. `in_root` puts the live worktree in the root.
+        fn new(in_root: bool) -> Option<Self> {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let (main, home) = (base.join("main"), base.join("home"));
+            std::fs::create_dir_all(&main).unwrap();
+            if !git_in(&main, &["init", "-q", "-b", "main"]) {
+                eprintln!("SKIPPED: git unavailable");
+                return None;
+            }
+            assert!(git_in(&main, &["commit", "-q", "--allow-empty", "-m", "i"]));
+            let common = main.join(".git");
+            let root = home.join(BASE).join(fingerprint(&common));
+            std::fs::create_dir_all(&root).unwrap();
+            let live = if in_root { &root } else { &base }.join("live");
+            let mut m = Self {
+                _tmp: tmp,
+                base,
+                main,
+                home,
+                common,
+                live,
+                head: String::new(),
+            };
+            m.add(&m.live);
+            assert!(git_in(
+                &m.live,
+                &["commit", "-q", "--allow-empty", "-m", "on no branch"]
+            ));
+            std::fs::write(m.live.join("staged"), "s").unwrap();
+            assert!(git_in(&m.live, &["add", "staged"]));
+            m.head = std::fs::read_to_string(m.admin("live").join("HEAD")).unwrap();
+            Some(m)
+        }
+
+        fn admin(&self, id: &str) -> PathBuf {
+            self.common.join("worktrees").join(id)
+        }
+
+        fn add(&self, at: &Path) {
+            assert!(git_in(
+                &self.main,
+                &["worktree", "add", "-q", "--detach", &at.to_string_lossy()]
+            ));
+        }
+
+        /// A worktree added at `at` and then deleted by hand.
+        fn add_gone(&self, at: &Path) {
+            self.add(at);
+            std::fs::remove_dir_all(at).unwrap();
+        }
+
+        /// Start cplt, which must refuse, and run every git command the
+        /// message prints, in that order. `remove` is the way out for a user
+        /// who wants the worktree gone, so it is not followed.
+        fn refused_and_followed(&self) -> String {
+            let err =
+                prepare_root(&self.home, &self.main, true, DEFAULT_WALK_MAX_DIRS).unwrap_err();
+            for cmd in err.split('`').skip(1).step_by(2) {
+                let Some(cmd) = cmd.strip_prefix("git worktree ") else {
+                    continue;
+                };
+                let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+                let live = self.live.to_string_lossy();
+                let gone = self.base.join("gone");
+                let gone = gone.to_string_lossy();
+                match (verb, arg) {
+                    ("remove", _) => {}
+                    ("list" | "repair" | "prune", "") => {
+                        assert!(git_in(&self.main, &["worktree", verb]), "{cmd}: {err}");
+                    }
+                    ("repair", "<path it has now>") => {
+                        assert!(git_in(&self.main, &["worktree", "repair", &live]), "{err}");
+                    }
+                    // Fails when nothing is locked, where the step says to skip it.
+                    ("unlock", "<listed path>") => {
+                        git_in(&self.main, &["worktree", "unlock", &gone]);
+                    }
+                    _ => panic!("advice this test cannot follow: {cmd}"),
+                }
+            }
+            err
+        }
+
+        /// cplt starts, and the live worktree lost nothing.
+        fn assert_done(&self) {
+            prepare_root(&self.home, &self.main, true, DEFAULT_WALK_MAX_DIRS).expect("starts");
+            assert_eq!(
+                std::fs::read_dir(self.common.join("worktrees"))
+                    .unwrap()
+                    .count(),
+                1,
+                "only the live worktree is still registered"
+            );
+            assert_eq!(
+                std::fs::read_to_string(self.admin("live").join("HEAD")).unwrap(),
+                self.head
+            );
+            // Collects the commit unless the worktree still holds on to it.
+            assert!(git_in(&self.main, &["gc", "-q", "--prune=now"]));
+            assert!(git_in(&self.live, &["cat-file", "-e", self.head.trim()]));
+            assert!(git_in(
+                &self.live,
+                &["ls-files", "--error-unmatch", "staged"]
+            ));
+        }
+    }
+
+    #[test]
+    fn advice_for_gone_beside_live_without_git_keeps_the_live_one() {
+        let Some(m) = Mixed::new(false) else { return };
+        m.add_gone(&m.base.join("gone"));
+        std::fs::remove_file(m.live.join(".git")).unwrap();
+        let err = m.refused_and_followed();
+        assert!(err.contains("do not prune yet"), "{err}");
+        assert!(m.live.join(".git").exists(), "repaired");
+        let err = m.refused_and_followed();
+        assert!(err.contains("`git worktree prune`"), "{err}");
+        m.assert_done();
+    }
+
+    #[test]
+    fn advice_for_a_garbled_gitdir_keeps_the_live_worktree() {
+        // Outside the root cplt sees only a path that does not exist.
+        let Some(m) = Mixed::new(false) else { return };
+        m.add_gone(&m.base.join("gone"));
+        let garbled = format!("{}/lvie/.git\n", m.base.display());
+        std::fs::write(m.admin("live").join("gitdir"), &garbled).unwrap();
+        m.refused_and_followed();
+        m.assert_done();
+
+        // In the root the worktree's own .git tells the two apart.
+        let Some(m) = Mixed::new(true) else { return };
+        let gitdir = m.admin("live").join("gitdir");
+        std::fs::write(&gitdir, &garbled).unwrap();
+        let err = m.refused_and_followed();
+        assert!(err.contains("do not prune yet"), "{err}");
+        assert!(gitdir.exists(), "still registered");
+        std::fs::write(&gitdir, format!("{}/.git\n", m.live.display())).unwrap();
+        m.assert_done();
+    }
+
+    #[test]
+    fn advice_for_stale_scratch_beside_live_without_git_keeps_the_live_one() {
+        let Some(m) = Mixed::new(false) else { return };
+        let session = crate::scratch::ScratchDir::base(&m.home).join("old");
+        std::fs::create_dir_all(&session).unwrap();
+        m.add_gone(&session.join("spike"));
+        std::fs::remove_file(m.live.join(".git")).unwrap();
+        let err = m.refused_and_followed();
+        assert!(
+            err.contains("Also found stale worktree") && err.contains("do not prune yet"),
+            "{err}"
+        );
+        let err = m.refused_and_followed();
+        assert!(err.starts_with("stale worktree"), "{err}");
+        m.assert_done();
+    }
+
+    /// Stale scratch alone gets the same check first: the path can be wrong.
+    #[test]
+    fn advice_for_a_gitdir_garbled_into_scratch_keeps_the_live_worktree() {
+        let Some(m) = Mixed::new(false) else { return };
+        let missing = crate::scratch::ScratchDir::base(&m.home).join("old/wt/.git");
+        std::fs::write(
+            m.admin("live").join("gitdir"),
+            format!("{}\n", missing.display()),
+        )
+        .unwrap();
+        let err = m.refused_and_followed();
+        assert!(err.starts_with("stale worktree"), "{err}");
+        m.assert_done();
+    }
+
+    #[test]
+    fn advice_for_a_locked_and_gone_worktree_unlocks_it_first() {
+        let Some(m) = Mixed::new(false) else { return };
+        let gone = m.base.join("gone");
+        m.add(&gone);
+        assert!(git_in(
+            &m.main,
+            &["worktree", "lock", &gone.to_string_lossy()]
+        ));
+        std::fs::remove_dir_all(&gone).unwrap();
+        // What the unlock step is for: prune alone leaves the finding.
+        assert!(git_in(&m.main, &["worktree", "prune"]));
+        assert!(m.admin("gone").exists());
+        m.refused_and_followed();
+        m.assert_done();
+    }
+
+    /// A path in a finding or in the list of directories cannot write to the
+    /// terminal, and text a finding already escaped is not escaped twice.
+    #[test]
+    fn findings_and_directories_are_printed_without_control_characters() {
+        let Some(m) = Mixed::new(true) else { return };
+        std::fs::write(
+            m.admin("live").join("gitdir"),
+            format!("{}/a\x1b[2K\r\u{202e}b/.git\n", m.base.display()),
+        )
+        .unwrap();
+        std::fs::write(m.admin("live").join("commondir"), "a\x1bb\"\n").unwrap();
+        let err = prepare_root(&m.home, &m.main, true, DEFAULT_WALK_MAX_DIRS).unwrap_err();
+        assert!(
+            !err.chars()
+                .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+            "{err:?}"
+        );
+        let shown = r"a\u{1b}[2K\r\u{202e}b";
+        assert_eq!(err.matches(&format!("{shown}\n")).count(), 1, "{err}");
+        assert!(err.contains(&format!("{shown}/.git")), "{err}");
+        assert!(err.contains(r#"reads "a\u{1b}b\"", not "../..""#), "{err}");
     }
 }
