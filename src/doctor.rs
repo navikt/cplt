@@ -435,7 +435,7 @@ pub fn unmasked_deny_paths(
 }
 
 /// A session scratch dir for one probe. Dropping it removes the dir and then
-/// every ancestor `ScratchDir::create` had to make, so doctor leaves nothing
+/// every directory `ScratchDir::create` had to make, so doctor leaves nothing
 /// behind on a host that never launched.
 #[cfg(target_os = "linux")]
 struct ProbeScratch {
@@ -448,9 +448,14 @@ struct ProbeScratch {
 impl ProbeScratch {
     fn create(home_dir: &Path) -> Self {
         let base = crate::scratch::ScratchDir::base(home_dir);
-        let created = base
-            .ancestors()
-            .take_while(|p| p.symlink_metadata().is_err())
+        // `ScratchDir::create` also makes `~/.cache` on Linux.
+        let cache = home_dir.join(".cache");
+        let created = std::iter::once(cache.as_path())
+            .filter(|p| p.symlink_metadata().is_err())
+            .chain(
+                base.ancestors()
+                    .take_while(|p| p.symlink_metadata().is_err()),
+            )
             .map(Path::to_path_buf)
             .collect();
         Self {

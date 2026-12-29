@@ -8848,10 +8848,12 @@ mod tests {
             },
             "the file mask must reach doctor's probe"
         );
-        assert!(
-            !home.join(".cache").exists(),
-            "the probe's scratch dir and the ancestors it made are removed"
-        );
+        for dir in [".cache", ".cplt-scratch"] {
+            assert!(
+                !home.join(dir).exists(),
+                "the probe removes the directories it made: {dir}"
+            );
+        }
     }
 
     /// #553: files are created only once Bubblewrap will wrap the run. With
