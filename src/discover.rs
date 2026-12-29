@@ -1956,6 +1956,26 @@ pub fn git_dirs_on_disk(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// The paths git follows from `root` to its git directory, as written: a
+/// `.git` file or link, the directory that file names, and the one a
+/// `commondir` names. Empty when `.git` is an ordinary directory. The
+/// repository may start above `root`, as git searches parent directories.
+pub fn git_dir_spellings(root: &Path) -> Vec<PathBuf> {
+    let Some(top) = root.ancestors().find(|a| {
+        std::fs::symlink_metadata(a.join(".git")).is_ok() || (*a == root && is_bare_layout(a))
+    }) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let dot_git = top.join(".git");
+    if std::fs::symlink_metadata(&dot_git).is_ok_and(|m| !m.is_dir()) {
+        paths.extend(pointer_target(top));
+        paths.push(dot_git);
+    }
+    paths.extend(own_git_dir(top).and_then(|named| commondir_target(&named)));
+    paths
+}
+
 /// `<main>` when `git_dir` is `<main>/worktrees/<name>`.
 fn worktree_main(git_dir: &Path) -> Option<PathBuf> {
     let main = git_dir.parent().filter(|p| p.ends_with("worktrees"))?;
@@ -1989,22 +2009,21 @@ fn resolve_commondir(resolved: PathBuf) -> PathBuf {
     //
     // Submodules and `--separate-git-dir` repos have no `commondir`; their
     // pointer already names the common dir, so they fall through unchanged.
-    // `commondir` is agent-writable (not write-denied): refuse a FIFO/symlink.
-    if let Ok(Some(raw)) = crate::untrusted::read_untrusted(&resolved.join("commondir"), 4096) {
-        let raw = raw.trim();
-        if !raw.is_empty() {
-            let common = if Path::new(raw).is_absolute() {
-                PathBuf::from(raw)
-            } else {
-                resolved.join(raw)
-            };
-            let common = std::fs::canonicalize(&common).unwrap_or(common);
-            if common.is_dir() {
-                return common;
-            }
+    if let Some(common) = commondir_target(&resolved) {
+        let common = std::fs::canonicalize(&common).unwrap_or(common);
+        if common.is_dir() {
+            return common;
         }
     }
     resolved
+}
+
+/// The path in `<git_dir>/commondir`, joined to `git_dir` when relative.
+fn commondir_target(git_dir: &Path) -> Option<PathBuf> {
+    // `commondir` is agent-writable (not write-denied): refuse a FIFO/symlink.
+    let raw = crate::untrusted::read_untrusted(&git_dir.join("commondir"), 4096).ok()??;
+    let raw = raw.trim();
+    (!raw.is_empty()).then(|| git_dir.join(raw))
 }
 
 /// Recognize a bare git repository (or gitdir itself) without running git.
@@ -2072,16 +2091,7 @@ fn own_git_dir(dir: &Path) -> Option<PathBuf> {
         if meta.is_dir() {
             return std::fs::canonicalize(&dot_git).ok().or(Some(dot_git));
         }
-        // Regular file only. `read_regular_following` opens with O_NONBLOCK and
-        // fstats the open fd so neither a planted FIFO nor a TOCTOU swap between
-        // stat and open can block the launch, and caps the read at 4 KiB.
-        let contents = crate::untrusted::read_regular_following(&dot_git, 4096).ok()??;
-        let pointer = gitdir_pointer(&contents)?;
-        let path = if Path::new(pointer).is_absolute() {
-            PathBuf::from(pointer)
-        } else {
-            dir.join(pointer)
-        };
+        let path = pointer_target(dir)?;
         let resolved = std::fs::canonicalize(&path).unwrap_or(path);
         if !resolved.is_dir() {
             // A worktree whose admin directory is gone still has its main one.
@@ -2092,6 +2102,15 @@ fn own_git_dir(dir: &Path) -> Option<PathBuf> {
     is_bare_layout(dir)
         .then(|| std::fs::canonicalize(dir).ok())
         .flatten()
+}
+
+/// The path the `.git` file in `dir` names, joined to `dir` when relative.
+fn pointer_target(dir: &Path) -> Option<PathBuf> {
+    // Regular file only. `read_regular_following` opens with O_NONBLOCK and
+    // fstats the open fd so neither a planted FIFO nor a TOCTOU swap between
+    // stat and open can block the launch, and caps the read at 4 KiB.
+    let contents = crate::untrusted::read_regular_following(&dir.join(".git"), 4096).ok()??;
+    gitdir_pointer(&contents).map(|p| dir.join(p))
 }
 
 /// The path in a `.git` file.

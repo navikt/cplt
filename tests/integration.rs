@@ -3211,6 +3211,44 @@ int main(int argc, char **argv) {
         assert_eq!(link.as_deref(), Some(Path::new("tools/husky")));
     }
 
+    /// The names on the way to a git directory outside `<project>/.git` stay
+    /// in place, and other files beside them stay writable.
+    #[test]
+    fn real_profile_pins_the_way_to_a_separate_git_directory() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".git-dir-path-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("d/e/.bare/hooks")).unwrap();
+        fs::create_dir_all(tmp.join("other/x")).unwrap();
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        std::os::unix::fs::symlink("d", tmp.join("l")).unwrap();
+        // `L` is the link `l` on a case-insensitive volume.
+        let link = if tmp.join("L").exists() { "L" } else { "l" };
+        fs::write(tmp.join(".git"), format!("gitdir: {link}/e/.bare\n")).unwrap();
+        let home = home_dir();
+        let opts = default_opts(&tmp, &home);
+        let profile = write_real_profile(&opts);
+        let (output, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "cd '{}'; mv d d2 2>/dev/null && echo TOP_MOVE_OK; \
+                 mv d/e d/e2 2>/dev/null && echo MID_MOVE_OK; \
+                 mv l l2 2>/dev/null && echo LINK_MOVE_OK; \
+                 ln -sfn other l 2>/dev/null && echo RELINK_OK; \
+                 echo a > d/e/new && mv d/e/new d/e/new2 && echo b >> d/e/new2 && \
+                 mkdir d/sub && rmdir d/sub && mv other/x other/y && mv other o2 && \
+                 echo OTHER_OK",
+                tmp.display()
+            ),
+        );
+        fs::remove_dir_all(&tmp).ok();
+        fs::remove_file(&profile).ok();
+        for bad in ["TOP_MOVE_OK", "MID_MOVE_OK", "LINK_MOVE_OK", "RELINK_OK"] {
+            assert!(!output.contains(bad), "{bad}: {output}");
+        }
+        assert!(output.contains("OTHER_OK"), "{output}");
+    }
+
     /// In-process `prepare` only plans the placeholder directories; the
     /// launcher creates them.
     #[test]

@@ -1080,6 +1080,72 @@ pub(crate) fn repo_hooks_ancestors(hooks_dirs: &[PathBuf], roots: &[&Path]) -> V
     out
 }
 
+/// The names a git directory is reached through, strictly inside a writable
+/// root: the directories above it, and each entry, symlinks included, on the
+/// path its `.git` file or link and `commondir` spell out. The denies on
+/// `hooks` and `config` name paths, so they hold while these names stay put.
+/// Everything else in those directories stays writable.
+pub(crate) fn git_dir_path_pins(
+    config: &SandboxConfig,
+    extra_git_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots: Vec<&Path> = std::iter::once(config.project_dir)
+        .chain(config.named_roots.iter().map(PathBuf::as_path))
+        .chain(config.extra_write.iter().map(PathBuf::as_path))
+        .collect();
+    let walked = git_dir_entries(&roots);
+    // The shared directory of a linked worktree is writable too.
+    roots.extend(config.git_common_dir);
+    let dirs: Vec<PathBuf> = config
+        .git_common_dir
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(extra_git_dirs.iter().cloned())
+        .collect();
+    let mut pins = repo_hooks_ancestors(&dirs, &roots);
+    pins.extend(
+        walked
+            .into_iter()
+            .filter(|e| roots.iter().any(|r| e.starts_with(r) && e != r)),
+    );
+    pins.retain(|p| validate_sbpl_path(p).is_ok());
+    pins.sort();
+    pins.dedup();
+    pins
+}
+
+/// Every directory entry on the way from each root to its git directory.
+fn git_dir_entries(roots: &[&Path]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .flat_map(|root| crate::discover::git_dir_spellings(root))
+        .flat_map(|path| resolution_entries(&path))
+        .flat_map(|entry| on_disk_names(&entry))
+        .collect()
+}
+
+/// `entry` as the file system stores it. On a case-insensitive volume a `.git`
+/// file can spell a name differently, and Seatbelt matches the stored one. A
+/// file or symlink is found by inode, which hard links share: all are returned.
+fn on_disk_names(entry: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    let stored = || {
+        let meta = entry.symlink_metadata().ok()?;
+        if meta.is_dir() {
+            return Some(vec![entry.canonicalize().ok()?]);
+        }
+        let parent = entry.parent()?.canonicalize().ok()?;
+        let names: Vec<PathBuf> = std::fs::read_dir(&parent)
+            .ok()?
+            .flatten()
+            .filter(|e| e.ino() == meta.ino())
+            .map(|e| parent.join(e.file_name()))
+            .collect();
+        (!names.is_empty()).then_some(names)
+    };
+    stored().unwrap_or_else(|| vec![entry.to_path_buf()])
+}
+
 /// Fail closed when a root's `core.hooksPath` could not be read: launching
 /// would leave the hooks directory git uses writable.
 fn refuse_unreadable_hooks_path(config: &SandboxConfig) -> Result<(), String> {
@@ -1208,12 +1274,16 @@ pub fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
     Ok(git_dirs)
 }
 
-/// The git directories [`launch_git_dirs`] leaves out because no sandbox rule
-/// can hold their name. The caller warns.
+/// The git directories [`launch_git_dirs`] leaves out, and the names on the way
+/// to one that [`git_dir_path_pins`] leaves out, because no sandbox rule can
+/// hold them. The caller warns.
 pub fn unnameable_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = roots
         .iter()
         .flat_map(|root| crate::discover::git_dirs_on_disk(root))
+        .chain(git_dir_entries(
+            &roots.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        ))
         .filter(|dir| roots.iter().any(|r| dir.starts_with(r)) && validate_sbpl_path(dir).is_err())
         .collect();
     dirs.sort();
@@ -4687,6 +4757,13 @@ fn pin_paths(
     // The directories between a root and a `core.hooksPath` directory bound
     // in `ro_protect_paths` (`.husky` above `.husky/_`).
     pins.extend(repo_hooks_ancestors(config.repo_hooks_dirs, &write_roots));
+    // The directories a git directory is reached through. A mount cannot pin a
+    // symlink, so only real directories; `prepare_impl` warns about the rest.
+    pins.extend(
+        git_dir_path_pins(config, extra_git_dirs)
+            .into_iter()
+            .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())),
+    );
     // #386: the ancestors of the `config.worktree` binds in `ro_protect_paths`.
     if !config.allow_git_config_write {
         pins.extend(linked_worktree_pin_paths(&write_roots, &git_dirs));
@@ -5736,6 +5813,20 @@ fn prepare_impl(
              exist at launch. A .git created during the session is reported when it \
              ends, not blocked.",
         );
+    }
+    // With the key on, the `.git` file and config are writable anyway.
+    if !config.allow_git_config_write {
+        for link in git_dir_path_pins(config, extra_git_dirs)
+            .iter()
+            .filter(|p| p.is_symlink())
+        {
+            crate::ui::warn(&format!(
+                "{} is a symbolic link on the way to a git directory. Bubblewrap cannot \
+                 keep a link in place, so the hooks and config behind it are only partly \
+                 write-protected. Make the .git file name the real directory.",
+                crate::audit::escape_path(&link.to_string_lossy())
+            ));
+        }
     }
     if config.deny_key_files_by_extension {
         crate::ui::warn(
@@ -7370,6 +7461,187 @@ mod tests {
             let config_text = "[core]\n\trepositoryformatversion = 0\n";
             std::fs::write(project.join("config"), config_text).unwrap();
             assert_eq!(launch_git_dirs(&config), Ok(vec![project.clone()]));
+        });
+    }
+
+    /// The pins of `project` alone, relative to it.
+    fn git_pins(config: &SandboxConfig) -> Vec<String> {
+        let git_dirs = launch_git_dirs(config).unwrap();
+        git_dir_path_pins(config, &git_dirs)
+            .iter()
+            .map(|p| {
+                let base = config.home_dir;
+                p.strip_prefix(base).unwrap().display().to_string()
+            })
+            .collect()
+    }
+
+    /// Every name on the way to a git directory is kept in place, as the
+    /// `.git` file spells it and as it resolves; nothing beside it is.
+    #[test]
+    fn names_on_the_way_to_a_git_directory_are_pinned() {
+        crate::with_env_lock_no_xdg(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let project = base.join("p");
+            for d in ["p/d/e/.bare", "p/r/s/gd", "p/other", "p/shared/x/refs"] {
+                std::fs::create_dir_all(base.join(d)).unwrap();
+            }
+            let config = SandboxConfig {
+                project_dir: &project,
+                ..test_config(&base, &[])
+            };
+            assert!(git_pins(&config).is_empty(), "no repository");
+
+            std::fs::write(project.join(".git"), "gitdir: d/e/.bare\n").unwrap();
+            assert_eq!(git_pins(&config), ["p/.git", "p/d", "p/d/e", "p/d/e/.bare"]);
+
+            // The resolved directory alone, when nothing on disk leads to it.
+            let bare = [project.join("d/e/.bare")];
+            std::fs::remove_file(project.join(".git")).unwrap();
+            assert_eq!(
+                git_dir_path_pins(&config, &bare),
+                [project.join("d"), project.join("d/e")]
+            );
+
+            // A link in the pointer path, itself reached through a link.
+            std::os::unix::fs::symlink("m", project.join("l")).unwrap();
+            std::os::unix::fs::symlink("r/s", project.join("m")).unwrap();
+            std::fs::write(project.join(".git"), "gitdir: l/gd\n").unwrap();
+            assert_eq!(
+                git_pins(&config),
+                ["p/.git", "p/l", "p/m", "p/r", "p/r/s", "p/r/s/gd"]
+            );
+
+            // A `commondir` through a link.
+            std::os::unix::fs::symlink("shared", project.join("c")).unwrap();
+            std::fs::write(project.join("r/s/gd/commondir"), "../../../c/x\n").unwrap();
+            let pins = git_pins(&config);
+            for want in ["p/c", "p/shared", "p/shared/x", "p/l", "p/r/s"] {
+                assert!(pins.iter().any(|p| p == want), "{want}: {pins:?}");
+            }
+            assert!(!pins.iter().any(|p| p == "p/other"), "{pins:?}");
+
+            // A name no rule can hold is left out and reported.
+            std::os::unix::fs::symlink("r/s", project.join("q\"q")).unwrap();
+            std::fs::write(project.join(".git"), "gitdir: q\"q/gd\n").unwrap();
+            assert!(!git_pins(&config).iter().any(|p| p.contains('"')));
+            assert_eq!(
+                unnameable_git_dirs(std::slice::from_ref(&project)),
+                [project.join("q\"q")]
+            );
+        });
+    }
+
+    /// An ordinary repository gets no extra pins, and a repository below or
+    /// around another writable root is covered from the outermost one.
+    #[test]
+    fn git_directory_pins_follow_every_writable_root() {
+        crate::with_env_lock_no_xdg(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let project = base.join("p");
+            for d in [
+                "p/.git/refs",
+                "p/libs/x/gits/.bare",
+                "w/a/store/.bare",
+                "w/a/tree/src",
+                "main/.git/worktrees/wt",
+            ] {
+                std::fs::create_dir_all(base.join(d)).unwrap();
+            }
+            let named = [base.join("p/libs/x")];
+            let config = SandboxConfig {
+                project_dir: &project,
+                named_roots: &named,
+                ..test_config(&base, &[])
+            };
+            assert!(git_pins(&config).is_empty(), "ordinary repositories");
+
+            std::fs::write(named[0].join(".git"), "gitdir: gits/.bare\n").unwrap();
+            assert_eq!(
+                git_pins(&config),
+                [
+                    "p/libs",
+                    "p/libs/x",
+                    "p/libs/x/.git",
+                    "p/libs/x/gits",
+                    "p/libs/x/gits/.bare"
+                ]
+            );
+
+            // The project sits inside an `allow.write` root, below the
+            // directory that holds the `.git` file.
+            let write = [base.join("w")];
+            let src = base.join("w/a/tree/src");
+            std::fs::write(base.join("w/a/tree/.git"), "gitdir: ../store/.bare\n").unwrap();
+            let config = SandboxConfig {
+                project_dir: &src,
+                extra_write: &write,
+                ..test_config(&base, &[])
+            };
+            let pins = git_pins(&config);
+            for want in ["w/a", "w/a/tree", "w/a/tree/.git", "w/a/store"] {
+                assert!(pins.iter().any(|p| p == want), "{want}: {pins:?}");
+            }
+
+            // A linked worktree: the shared directory is writable, so the
+            // worktree's own directory inside it keeps its name.
+            let wt = base.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let admin = base.join("main/.git/worktrees/wt");
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let common = base.join("main/.git");
+            let config = SandboxConfig {
+                project_dir: &wt,
+                git_common_dir: Some(&common),
+                ..test_config(&base, &[])
+            };
+            assert_eq!(
+                git_pins(&config),
+                ["main/.git/worktrees", "main/.git/worktrees/wt", "wt/.git"]
+            );
+        });
+    }
+
+    /// On a case-insensitive volume the pin uses the stored name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn git_directory_pins_use_the_stored_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(base.join("dir")).unwrap();
+        std::os::unix::fs::symlink("dir", base.join("link")).unwrap();
+        if !base.join("DIR").exists() {
+            return; // case-sensitive volume
+        }
+        assert_eq!(on_disk_names(&base.join("DIR")), [base.join("dir")]);
+        assert_eq!(on_disk_names(&base.join("LINK")), [base.join("link")]);
+        std::fs::hard_link(base.join("link"), base.join("a")).unwrap();
+        let names = on_disk_names(&base.join("LINK"));
+        assert!(names.contains(&base.join("link")), "{names:?}");
+    }
+
+    /// Bubblewrap binds the directories; a link cannot be a mountpoint.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_pins_the_directories_above_a_git_directory() {
+        crate::with_env_lock_no_xdg(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let project = base.join("p");
+            std::fs::create_dir_all(project.join("r/s/gd/refs")).unwrap();
+            std::os::unix::fs::symlink("r", project.join("l")).unwrap();
+            std::fs::write(project.join(".git"), "gitdir: l/s/gd\n").unwrap();
+            let config = SandboxConfig {
+                project_dir: &project,
+                ..test_config(&base, &[])
+            };
+            let pins = pin_paths(&config, &launch_git_dirs(&config).unwrap(), &[]);
+            assert!(pins.contains(&project.join("r")), "{pins:?}");
+            assert!(pins.contains(&project.join("r/s")), "{pins:?}");
+            assert!(!pins.contains(&project.join("l")), "{pins:?}");
         });
     }
 
