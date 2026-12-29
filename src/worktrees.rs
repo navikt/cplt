@@ -2650,12 +2650,20 @@ mod tests {
             std::fs::remove_dir_all(at).unwrap();
         }
 
-        /// Start cplt, which must refuse, and run every git command the
-        /// message prints, in that order. `remove` is the way out for a user
-        /// who wants the worktree gone, so it is not followed.
+        /// The launch refusal for what is wrong now.
+        fn refused(&self) -> String {
+            let root = self.home.join(BASE).join(fingerprint(&self.common));
+            let found =
+                link_problems_for_home(&self.common, &root, &self.home, DEFAULT_WALK_MAX_DIRS);
+            assert!(!found.is_empty(), "nothing found");
+            format_launch_error(&found)
+        }
+
+        /// Run every git command the launch refusal prints, in that order.
+        /// `remove` is the way out for a user who wants the worktree gone, so
+        /// it is not followed.
         fn refused_and_followed(&self) -> String {
-            let err =
-                prepare_root(&self.home, &self.main, true, DEFAULT_WALK_MAX_DIRS).unwrap_err();
+            let err = self.refused();
             for cmd in err.split('`').skip(1).step_by(2) {
                 let Some(cmd) = cmd.strip_prefix("git worktree ") else {
                     continue;
@@ -2800,7 +2808,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(m.admin("live").join("commondir"), "a\x1bb\"\n").unwrap();
-        let err = prepare_root(&m.home, &m.main, true, DEFAULT_WALK_MAX_DIRS).unwrap_err();
+        let err = m.refused();
         assert!(
             !err.chars()
                 .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
