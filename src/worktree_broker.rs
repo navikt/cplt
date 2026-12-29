@@ -959,7 +959,7 @@ fn remove_with_budget(
         refuse_filters(ctx, budget)?;
         let git_dir = format!("--git-dir={}", admin.display());
         let work_tree = format!("--work-tree={}", target.display());
-        let cmd = git::command_with(
+        let cmd = git::unconfined_command_with(
             &ctx.common,
             &[
                 &git_dir,
@@ -1317,16 +1317,26 @@ fn commit_id(out: &Output) -> Result<String, String> {
 /// Only data queries use common config; explicitly pin both Git directories so
 /// a replaced launch-worktree commondir cannot redirect them. No transport.
 fn common_command(ctx: &Context, args: &[&str]) -> Result<Command, String> {
-    sandbox_git(ctx, pinned_common_command(ctx, args)?, None)
+    let dir = format!("--git-dir={}", ctx.common.display());
+    let cmd = git::unconfined_command_with(&ctx.common, &pinned(&dir, args), |cmd| {
+        harden_data_query(ctx, cmd);
+    })?;
+    sandbox_git(ctx, cmd, None)
 }
 
 /// Bootstrap use is limited to launch HEAD and its tree before agent startup.
 /// Request-time callers must use common_command so session read denies apply.
 fn pinned_common_command(ctx: &Context, args: &[&str]) -> Result<Command, String> {
     let dir = format!("--git-dir={}", ctx.common.display());
-    let mut all = vec![dir.as_str()];
-    all.extend_from_slice(args);
-    git::command_with(&ctx.common, &all, |cmd| harden_data_query(ctx, cmd))
+    git::command_with(&ctx.common, &pinned(&dir, args), |cmd| {
+        harden_data_query(ctx, cmd);
+    })
+}
+
+fn pinned<'a>(git_dir: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+    std::iter::once(git_dir)
+        .chain(args.iter().copied())
+        .collect()
 }
 
 fn harden_data_query(ctx: &Context, cmd: &mut Command) {
@@ -1677,32 +1687,7 @@ fn sandbox_git(ctx: &Context, cmd: Command, staging: Option<&Path>) -> Result<Co
         write!(profile, "\n(allow file-read* file-write* (subpath \"{}\"))\n(deny process-exec (subpath \"{}\"))\n", staging.display(), staging.display())
             .map_err(|e| format!("cannot build broker checkout profile: {e}"))?;
     }
-    Ok(wrap_in_sandbox_exec(&profile, &cmd))
-}
-
-/// `cmd` under `sandbox-exec -p profile`, with only the helper env plus what
-/// `cmd` set itself: never the user's full environment.
-#[cfg(target_os = "macos")]
-#[allow(clippy::disallowed_methods)] // absolute system path
-fn wrap_in_sandbox_exec(profile: &str, cmd: &Command) -> Command {
-    let mut wrapped = Command::new("/usr/bin/sandbox-exec");
-    crate::clean_env::helper_env(&mut wrapped);
-    wrapped
-        .args(["-p", profile])
-        .arg(cmd.get_program())
-        .args(cmd.get_args());
-    for (key, value) in cmd.get_envs() {
-        if let Some(value) = value {
-            wrapped.env(key, value);
-        } else {
-            wrapped.env_remove(key);
-        }
-    }
-    if let Some(dir) = cmd.get_current_dir() {
-        wrapped.current_dir(dir);
-    }
-    wrapped.stdin(Stdio::null());
-    wrapped
+    Ok(git::wrap_in_sandbox_exec(&profile, &cmd))
 }
 
 /// Linux: the same session rules the agent runs under, plus read and write
@@ -2501,7 +2486,7 @@ mod tests {
         let mut inner = Command::new("/usr/bin/true");
         inner.env("GIT_DIR", "/x");
         let before = crate::clean_env::helper_env_calls();
-        let wrapped = wrap_in_sandbox_exec("(version 1)", &inner);
+        let wrapped = crate::git::wrap_in_sandbox_exec("(version 1)", &inner);
         assert_eq!(crate::clean_env::helper_env_calls(), before + 1);
         assert!(
             wrapped

@@ -584,7 +584,7 @@ fn lazy_fetch_is_off_even_when_a_transport_is_allowed() {
 /// Child half of `the_shared_path_keeps_the_callers_path`: runs with the
 /// `PATH` the parent gives it, as cplt inherits one from the user's shell.
 #[test]
-#[ignore = "run by the_shared_path_keeps_the_callers_path"]
+#[ignore = "run by the_shared_path_starts_no_program_from_the_callers_path"]
 fn callers_path_child() {
     let Some(dir) = std::env::var_os("CPLT_TEST_HELPER_DIR") else {
         return;
@@ -593,12 +593,10 @@ fn callers_path_child() {
     run_bounded(cmd);
 }
 
-/// Parent-side git keeps the caller's `PATH`: a user-global filter such as
-/// git-lfs installed outside the trusted bin dirs (mise, nix, ~/.local/bin)
-/// must still be found. Pinning it broke `git diff --numstat` in the audit
-/// (`git-lfs: command not found`). A dashed `git-cplt-probe` stands in.
+/// Parent-side git keeps the caller's `PATH`, so it must not start a program
+/// it finds there. A dashed `git-cplt-probe` stands in for one.
 #[test]
-fn the_shared_path_keeps_the_callers_path() {
+fn the_shared_path_starts_no_program_from_the_callers_path() {
     let Some(f) = fixture() else {
         eprintln!("skipping: git unavailable");
         return;
@@ -617,7 +615,7 @@ fn the_shared_path_keeps_the_callers_path() {
         "the child did not run: {}",
         String::from_utf8_lossy(&out.stdout)
     );
-    assert!(f.marker.exists(), "git-cplt-probe was not found on PATH");
+    assert!(!f.marker.exists(), "git-cplt-probe ran");
 }
 
 /// A `git` (or `xcrun`) planted on `PATH` never runs in the parent, now that

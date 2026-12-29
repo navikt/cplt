@@ -76,6 +76,19 @@
 //! (checkout only), `merge.<m>.driver` (merge only), `diff.<d>.command`
 //! (external diff, ignored by `--numstat` and `--quiet`).
 //!
+//! # No other program
+//!
+//! The overrides above name the keys known to start a program. [`confine`] is
+//! the rule that does not depend on such a list: git started by cplt outside
+//! the sandbox may not start another program at all. Every constructor here
+//! applies it except the ones [`MAY_START_PROGRAMS`] lists, with the reason for
+//! each. The overrides stay: with them a query gives its normal answer, where
+//! the rule alone would make some of them fail.
+//!
+//! The rule limits processes, not access: git keeps the user's file and network
+//! access, and may still replace itself with another program (`exec`), which a
+//! wrapper around git needs.
+//!
 //! # The one thing `-c` cannot fix
 //!
 //! Content filters are named by an arbitrary subsection (`filter.<anything>`),
@@ -105,11 +118,10 @@
 //!   accepted permissions keep applying.
 //! - **The audit degrades** to [`crate::audit::AuditReport::Incomplete`].
 //! - **The drift state degrades.** `repo_config::repo_config_state` answers
-//!   `Committed` vs `Drifted` with `git diff --numstat`, which is refused, so a
-//!   modified-looking `Drifted` is reported. That is only a message in most
-//!   places, but `cplt trust accept` approves nothing but `Committed`, so the
-//!   one-time interactive accept is blocked in such a repo — with an error the
-//!   user sees, naming drift rather than the real reason.
+//!   `Committed` vs `Drifted` with `git diff`, which is refused, so it reports
+//!   `Unchecked` with the reason. That is only a message in most places, but
+//!   `cplt trust accept` approves nothing but `Committed`, so the one-time
+//!   interactive accept is blocked in such a repo.
 //!
 //! # Accepted, not overlooked
 //!
@@ -446,9 +458,9 @@ pub const CONFIG_OVERRIDES: &[(&str, &str, &str)] = &[
         "/dev/null",
         "Hooks are the canonical repo-controlled exec vector, and .git/hooks is \
          agent-writable on the Landlock-only Linux path (macOS denies it, and so \
-         does the bubblewrap read-only bind). No subcommand cplt runs triggers \
-         a hook. Cost: none today; a future parent-side commit/gc would \
-         silently skip hooks.",
+         does the bubblewrap read-only bind). Covers the hooks directory \
+         only; `confine` covers whatever else starts a program. Cost: none for \
+         a read-only query; a parent-side commit/gc would silently skip hooks.",
     ),
     (
         "core.pager",
@@ -837,7 +849,7 @@ fn filter_names_for(cmd: &Command, leading: usize) -> std::io::Result<Vec<String
             r"^filter\.",
         ])
         .stdin(Stdio::null());
-    let out = output_bounded(list, GIT_TIMEOUT).map_err(|e| {
+    let out = output_bounded(confine(list)?, GIT_TIMEOUT).map_err(|e| {
         std::io::Error::new(e.kind(), format!("could not list git content filters: {e}"))
     })?;
     // `--get-regexp` exits 1 when nothing matches.
@@ -891,6 +903,9 @@ pub const NO_PROTOCOL: &str = "/";
 /// administration. Do not route this through command(): its content-filter
 /// probe would discover an ambient repository. No common config, global
 /// config, hooks or transport may enter this command.
+///
+/// Not [`confine`]d (see [`MAY_START_PROGRAMS`]): the caller must run it under
+/// the session's sandbox.
 ///
 /// `finish` sets the working directory and adds the subcommand; the filter
 /// listing runs after it, on the finished command (`read-tree -u` runs smudge
@@ -1009,17 +1024,30 @@ fn insert_hardening_flags<'a>(args: &[&'a str]) -> Vec<&'a str> {
 
 /// Build a hardened `git` command for `project_dir`.
 ///
+/// The command cannot start another program (see [`confine`]).
+///
 /// Returns `None` when the repository's own config defines a content filter and
-/// `args` names a subcommand that would run it. Every parent-side git call in
-/// cplt goes through here; callers treat `None` exactly like a failed git
-/// invocation, which is already an honest "could not verify" outcome.
+/// `args` names a subcommand that would run it. Callers treat `None` exactly
+/// like a failed git invocation, which is already an honest "could not verify"
+/// outcome.
 ///
 /// Pass `Path::new(".")` for the call sites that intentionally query the
 /// process working directory rather than a specific project.
 #[must_use]
 #[allow(clippy::disallowed_methods)] // the sanctioned path itself: trusted_git() is what every other site routes through
 pub fn command(project_dir: &Path, args: &[&str]) -> Option<Command> {
-    match build(project_dir, args, |_| {}) {
+    warn_unbuilt(build_confined(project_dir, args, |_| {}))
+}
+
+/// [`command`] without [`confine`]: only for a call that [`MAY_START_PROGRAMS`]
+/// lists.
+#[must_use]
+pub fn unconfined_command(project_dir: &Path, args: &[&str]) -> Option<Command> {
+    warn_unbuilt(build(project_dir, args, |_| {}))
+}
+
+fn warn_unbuilt(built: Result<Command, GitOutputError>) -> Option<Command> {
+    match built {
         Ok(cmd) => Some(cmd),
         Err(GitOutputError::Io(e)) => {
             crate::ui::warn(&format!("skipping a git query: {e}"));
@@ -1037,12 +1065,34 @@ pub fn command_with(
     args: &[&str],
     finish: impl FnOnce(&mut Command),
 ) -> Result<Command, String> {
-    build(project_dir, args, finish).map_err(|e| match e {
+    build_confined(project_dir, args, finish).map_err(unbuilt_reason)
+}
+
+/// [`command_with`] without [`confine`]: only for a call that
+/// [`MAY_START_PROGRAMS`] lists.
+pub(crate) fn unconfined_command_with(
+    project_dir: &Path,
+    args: &[&str],
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, String> {
+    build(project_dir, args, finish).map_err(unbuilt_reason)
+}
+
+fn unbuilt_reason(e: GitOutputError) -> String {
+    match e {
         GitOutputError::Io(e) => e.to_string(),
         GitOutputError::Refused => {
             "git query refused (see the warning above), or no trusted git binary".into()
         }
-    })
+    }
+}
+
+fn build_confined(
+    project_dir: &Path,
+    args: &[&str],
+    finish: impl FnOnce(&mut Command),
+) -> Result<Command, GitOutputError> {
+    confine(build(project_dir, args, finish)?).map_err(GitOutputError::Io)
 }
 
 /// [`command`], telling a refusal from a failed filter listing, which
@@ -1067,7 +1117,7 @@ fn build(
         return Err(GitOutputError::Refused);
     }
     if reads_worktree_content(args) {
-        match content_filter_probe(project_dir) {
+        match content_filter_probe(project_dir).map_err(GitOutputError::Io)? {
             Some(false) => {}
             Some(true) => {
                 warn_refused_once();
@@ -1091,6 +1141,175 @@ fn build(
     // one spawn per such query, none for the launch's config reads.
     if !rest.is_empty() && reads_worktree_content(&args) {
         neutralise_filters(&mut cmd, leading).map_err(GitOutputError::Io)?;
+    }
+    Ok(cmd)
+}
+
+/// Parent-side git that [`confine`] does not cover, as (file, call sites, why).
+/// `every_unconfined_git_is_listed` fails for a site that is not here.
+pub const MAY_START_PROGRAMS: &[(&str, usize, &str)] = &[
+    (
+        "gh_proxy.rs",
+        1,
+        "`ls-remote` asks a remote for its default branch, and git speaks HTTPS \
+         through a separate `git-remote-https`. Runs in `/` on a URL cplt has \
+         checked, over http(s) only, with PATH pinned to TRUSTED_BIN_DIRS.",
+    ),
+    (
+        "main.rs",
+        1,
+        "`clone` starts `git-remote-https` and `index-pack`. Runs beside the \
+         project on a github.com URL cplt built, over https only, with PATH \
+         pinned to TRUSTED_BIN_DIRS.",
+    ),
+    (
+        "worktree_broker.rs",
+        4,
+        "Request-time git of the worktree broker, all of it passed to \
+         `sandbox_git`, which applies the session's own sandbox. `status` with \
+         submodules needs a child process there.",
+    ),
+];
+
+#[cfg(test)]
+thread_local! {
+    // Test seam: make `confine` fail on this thread.
+    pub(crate) static FAIL_CONFINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Stop `cmd` from starting any other program when it runs.
+///
+/// Apply it last: on macOS as root it returns a new command that wraps `cmd`
+/// and keeps only its program, arguments, environment and directory. Set
+/// stdin, stdout and stderr on the result.
+///
+/// Fails closed. An error means the rule cannot be applied here, and `cmd`
+/// must not run without it.
+pub fn confine(cmd: Command) -> std::io::Result<Command> {
+    #[cfg(test)]
+    if FAIL_CONFINE.with(std::cell::Cell::get) {
+        return Err(cannot_confine("forced by a test"));
+    }
+    confine_here(cmd).map_err(cannot_confine)
+}
+
+fn cannot_confine(why: impl std::fmt::Display) -> std::io::Error {
+    let e = format!("cannot stop git from starting other programs, so it was not run: {why}");
+    // Many callers only see "no answer", so say why here, once.
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::ui::warn(&e));
+    std::io::Error::other(e)
+}
+
+/// `RLIMIT_NPROC` 0: `fork` and `posix_spawn` fail with `EAGAIN`, threads and
+/// `exec` work, and it can be set inside another sandbox. The kernel ignores it
+/// for root, which gets [`confine_as_root`] instead.
+#[cfg(target_os = "macos")]
+fn confine_here(cmd: Command) -> Result<Command, String> {
+    // SAFETY: neither call has preconditions.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    confine_for(cmd, uid, euid)
+}
+
+#[cfg(target_os = "macos")]
+fn confine_for(mut cmd: Command, uid: u32, euid: u32) -> Result<Command, String> {
+    use std::os::unix::process::CommandExt as _;
+    if uid == 0 || euid == 0 {
+        return confine_as_root(&cmd);
+    }
+    // SAFETY: `setrlimit` is a plain syscall on a stack value, safe after fork.
+    unsafe {
+        cmd.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(cmd)
+}
+
+#[cfg(target_os = "macos")]
+const NO_FORK_PROFILE: &str = "(version 1)(allow default)(deny process-fork)";
+
+/// The same rule as a `sandbox-exec` profile, which also holds for root.
+///
+/// `sandbox-exec` reports its own failure as exit code 71 of a child that did
+/// start, which a caller would read as git's answer. So it is tried once with
+/// `/usr/bin/true` first; it fails when cplt itself runs inside a sandbox.
+#[cfg(target_os = "macos")]
+fn confine_as_root(cmd: &Command) -> Result<Command, String> {
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| probe_profile(NO_FORK_PROFILE))
+        .clone()?;
+    Ok(wrap_in_sandbox_exec(NO_FORK_PROFILE, cmd))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)] // absolute system path
+fn probe_profile(profile: &str) -> Result<(), String> {
+    let probe = wrap_in_sandbox_exec(profile, &Command::new("/usr/bin/true"));
+    let out = output_bounded(probe, GIT_TIMEOUT).map_err(|e| format!("sandbox-exec: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "sandbox-exec ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+/// `cmd` under `sandbox-exec -p profile`, with only the helper env plus what
+/// `cmd` set itself: never the user's full environment.
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)] // absolute system path
+pub(crate) fn wrap_in_sandbox_exec(profile: &str, cmd: &Command) -> Command {
+    let mut wrapped = Command::new("/usr/bin/sandbox-exec");
+    crate::clean_env::helper_env(&mut wrapped);
+    wrapped
+        .args(["-p", profile])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            wrapped.env(key, value);
+        } else {
+            wrapped.env_remove(key);
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    wrapped.stdin(Stdio::null());
+    wrapped
+}
+
+/// A seccomp filter, built here and installed between fork and exec. It is
+/// first installed on a short-lived thread: a failure in `pre_exec` reaches the
+/// caller as a bare errno, and this way it carries the reason.
+#[cfg(target_os = "linux")]
+fn confine_here(mut cmd: Command) -> Result<Command, String> {
+    use crate::sandbox::landlock_mod::{apply_no_child_filter, build_no_child_filter};
+    use std::os::unix::process::CommandExt as _;
+    let filter = build_no_child_filter();
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, || apply_no_child_filter(&filter))
+            .and_then(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("probe thread panicked")))
+            })
+    })
+    .map_err(|e| format!("seccomp filter: {e}"))?;
+    // SAFETY: two `prctl` calls on a filter allocated above, safe after fork.
+    unsafe {
+        cmd.pre_exec(move || apply_no_child_filter(&filter));
     }
     Ok(cmd)
 }
@@ -1252,7 +1471,7 @@ pub fn try_output(
     project_dir: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, GitOutputError> {
-    let cmd = build(project_dir, args, |_| {})?;
+    let cmd = build_confined(project_dir, args, |_| {})?;
     output_bounded(cmd, GIT_TIMEOUT).map_err(GitOutputError::Io)
 }
 
@@ -1275,10 +1494,11 @@ pub fn output(project_dir: &Path, args: &[&str]) -> Option<std::process::Output>
 ///
 /// Hardened like every other call: `dir` may be inside a hostile repo.
 pub fn project_root(dir: &Path) -> Result<PathBuf, Option<String>> {
-    let cmd = build(dir, &["rev-parse", "--show-toplevel"], |_| {}).map_err(|e| match e {
-        GitOutputError::Io(e) => Some(e.to_string()),
-        GitOutputError::Refused => None,
-    })?;
+    let cmd =
+        build_confined(dir, &["rev-parse", "--show-toplevel"], |_| {}).map_err(|e| match e {
+            GitOutputError::Io(e) => Some(e.to_string()),
+            GitOutputError::Refused => None,
+        })?;
     let output = output_bounded(cmd, GIT_TIMEOUT).map_err(|e| Some(e.to_string()))?;
     if output.status.success() {
         let path = String::from_utf8(output.stdout).map_err(|_| None)?;
@@ -1306,7 +1526,10 @@ pub fn project_root(dir: &Path) -> Result<PathBuf, Option<String>> {
 /// on its own terms.
 #[must_use]
 pub fn repo_defines_content_filter(project_dir: &Path) -> bool {
-    content_filter_probe(project_dir).unwrap_or(true)
+    content_filter_probe(project_dir)
+        .ok()
+        .flatten()
+        .unwrap_or(true)
 }
 
 /// The directory can be agent-named: escape it before it reaches the terminal.
@@ -1319,11 +1542,12 @@ fn probe_timeout_message(dir: &Path) -> String {
 }
 
 /// [`repo_defines_content_filter`], with `None` when the probe did not finish, so
-/// the caller can say so instead of claiming a filter exists.
+/// the caller can say so instead of claiming a filter exists. `Err` when it
+/// could not be [`confine`]d, so was not run.
 #[allow(clippy::disallowed_methods)] // git resolved by trusted_git() immediately above
-fn content_filter_probe(project_dir: &Path) -> Option<bool> {
+fn content_filter_probe(project_dir: &Path) -> std::io::Result<Option<bool>> {
     let Some(git) = trusted_git() else {
-        return Some(false);
+        return Ok(Some(false));
     };
     let mut cmd = Command::new(git);
     harden(&mut cmd);
@@ -1331,13 +1555,13 @@ fn content_filter_probe(project_dir: &Path) -> Option<bool> {
         .current_dir(project_dir);
     // Bounded: an agent-written repo can plant a FIFO where git reads its
     // config (#963). A probe that does not finish refuses, like a found filter.
-    let out = match output_bounded(cmd, CONFIG_PROBE_TIMEOUT) {
+    let out = match output_bounded(confine(cmd)?, CONFIG_PROBE_TIMEOUT) {
         Ok(out) => out,
-        Err(e) if did_not_finish(&e) => return None,
-        Err(_) => return Some(false),
+        Err(e) if did_not_finish(&e) => return Ok(None),
+        Err(_) => return Ok(Some(false)),
     };
     if !out.status.success() {
-        return Some(false);
+        return Ok(Some(false));
     }
     // `-z` output is a flat NUL-separated stream of alternating fields:
     // scope NUL "key\nvalue" NUL scope NUL "key\nvalue" NUL ...
@@ -1350,10 +1574,10 @@ fn content_filter_probe(project_dir: &Path) -> Option<bool> {
         }
         let key = entry.split_once('\n').map_or(entry, |(k, _)| k);
         if is_content_filter_key(key) {
-            return Some(true);
+            return Ok(Some(true));
         }
     }
-    Some(false)
+    Ok(Some(false))
 }
 
 /// Whether an [`output_bounded`] error means git started but timed out or was
@@ -1394,7 +1618,7 @@ fn warn_refused_once() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn no_global_filters_adds_no_config() {
         #[allow(clippy::disallowed_methods)] // never spawned
@@ -1488,7 +1712,166 @@ mod tests {
         );
     }
 
+    /// Git that may start other programs is listed in [`MAY_START_PROGRAMS`].
+    #[test]
+    fn every_unconfined_git_is_listed() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src.clone()];
+        let mut found: Vec<(String, usize)> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") || p.ends_with("src/git.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("\nmod tests").next().unwrap_or("");
+                let n = code
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .filter(|l| {
+                        l.contains("unconfined_command") || l.contains("private_data_command")
+                    })
+                    .count();
+                if n > 0 {
+                    let rel = p.strip_prefix(&src).unwrap().to_string_lossy();
+                    found.push((rel.into_owned(), n));
+                }
+            }
+        }
+        found.sort();
+        let listed: Vec<(String, usize)> = MAY_START_PROGRAMS
+            .iter()
+            .map(|(file, n, _)| ((*file).to_owned(), *n))
+            .collect();
+        assert_eq!(found, listed);
+    }
+
     use super::*;
+
+    /// `body` with [`confine`] failing on this thread.
+    pub(crate) fn without_confinement<T>(body: impl FnOnce() -> T) -> T {
+        FAIL_CONFINE.set(true);
+        let out = body();
+        FAIL_CONFINE.set(false);
+        out
+    }
+
+    /// A git command that starts `touch marker` through an alias.
+    #[allow(clippy::disallowed_methods)] // a resolved `trusted_git()` path
+    fn git_with_a_child(marker: &Path) -> Command {
+        let mut cmd = Command::new(trusted_git().unwrap());
+        cmd.args(["-c", &format!("alias.x=!touch '{}'", marker.display()), "x"])
+            .current_dir("/");
+        cmd
+    }
+
+    #[test]
+    fn a_confined_git_starts_no_other_program() {
+        if trusted_git().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let out = output_bounded(confine(git_with_a_child(&marker)).unwrap(), GIT_TIMEOUT).unwrap();
+        assert!(!out.status.success());
+        assert!(!marker.exists(), "confined git started a program");
+
+        let out = output_bounded(git_with_a_child(&marker), GIT_TIMEOUT).unwrap();
+        assert!(out.status.success() && marker.exists(), "control");
+    }
+
+    /// Git splits work on large repositories over threads, which must not fail.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a resolved `trusted_git()` path
+    fn a_confined_git_may_use_threads() {
+        let Some(git) = trusted_git() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.path().join(format!("f{i}")), "needle\n").unwrap();
+        }
+        let mut cmd = Command::new(git);
+        cmd.args(["grep", "--no-index", "--threads=4", "-l", "needle"])
+            .current_dir(dir.path());
+        let out = output_bounded(confine(cmd).unwrap(), GIT_TIMEOUT).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 50);
+    }
+
+    /// Every way to build a parent-side git command refuses, with the reason,
+    /// when the rule cannot be applied.
+    #[test]
+    fn a_git_that_cannot_be_confined_is_not_run() {
+        if trusted_git().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(command(repo, &["init", "-q"]).unwrap().status().is_ok());
+        assert!(try_output(repo, &["config", "--list"]).is_ok(), "control");
+        without_confinement(|| {
+            let why = "forced by a test";
+            // `config` and `rev-parse` read no content, so no probe runs first.
+            assert!(command(repo, &["config", "--list"]).is_none());
+            let e = command_with(repo, &["config", "--list"], |_| {}).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            let Err(GitOutputError::Io(e)) = try_output(repo, &["config", "--list"]) else {
+                panic!("try_output ran git");
+            };
+            assert!(e.to_string().contains(why), "{e}");
+            let e = project_root(repo).unwrap_err().unwrap();
+            assert!(e.contains(why), "{e}");
+            let e = content_filter_probe(repo).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+            let e = filter_names_for(&git_with_a_child(repo), 0).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_on_macos_gets_the_sandbox_exec_rule() {
+        if trusted_git().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        for (uid, euid, wrapped) in [
+            (0, 0, true),
+            (0, 501, true),
+            (501, 0, true),
+            (501, 501, false),
+        ] {
+            let cmd = match confine_for(git_with_a_child(&marker), uid, euid) {
+                Ok(cmd) => cmd,
+                // Inside another sandbox the profile cannot be applied.
+                Err(e) => {
+                    assert!(wrapped && e.contains("sandbox-exec"), "{e}");
+                    continue;
+                }
+            };
+            assert_eq!(cmd.get_program() == "/usr/bin/sandbox-exec", wrapped);
+            let out = output_bounded(cmd, GIT_TIMEOUT).unwrap();
+            assert!(!out.status.success());
+            assert!(!marker.exists(), "uid {uid}, euid {euid}");
+        }
+    }
+
+    /// `sandbox-exec` failing is not git answering.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_profile_that_does_not_apply_is_an_error_with_its_reason() {
+        let e = probe_profile("(version 1)(no-such-operation)").unwrap_err();
+        assert!(e.contains("no-such-operation"), "{e}");
+    }
 
     /// A FIFO as the repo config times the probe out (`None`), which
     /// `command` reports as a timeout, not as a content filter.
@@ -1496,7 +1879,7 @@ mod tests {
     fn config_probe_timeout_is_not_a_content_filter() {
         let dir = tempfile::tempdir().unwrap();
         crate::untrusted::tests::plant_fifo_git_config(dir.path());
-        assert_eq!(content_filter_probe(dir.path()), None);
+        assert_eq!(content_filter_probe(dir.path()).unwrap(), None);
         assert!(repo_defines_content_filter(dir.path()));
         assert!(command(dir.path(), &["status"]).is_none());
     }

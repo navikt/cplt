@@ -439,7 +439,7 @@ fn read_from_git_head(project_dir: &Path) -> Result<Option<String>, String> {
 /// [`load_repo_config`]), so "no config" from cplt's point of view covers
 /// several very different situations on disk. Telling them apart is what turns
 /// a misleading "not found" into an actionable message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoConfigState {
     /// Committed, and the working tree copy matches what cplt reads.
     Committed,
@@ -459,6 +459,9 @@ pub enum RepoConfigState {
     NotAGitRepo { has_file: bool },
     /// No `.cplt.toml` in HEAD nor in the working tree.
     Missing,
+    /// Git gave no answer, for the reason held here. Not a difference: nothing
+    /// was compared.
+    Unchecked(String),
 }
 
 /// What an uncommitted `.cplt.toml` actually does. One sentence, both
@@ -471,7 +474,7 @@ impl RepoConfigState {
     /// the user is looking at as trustworthy. `None` when there is nothing to
     /// explain.
     #[must_use]
-    pub fn explain(self) -> Option<String> {
+    pub fn explain(&self) -> Option<String> {
         match self {
             Self::Committed => None,
             Self::Drifted => Some(format!(
@@ -507,6 +510,11 @@ impl RepoConfigState {
                 "No {REPO_CONFIG_FILE} found, and this is not a git repository."
             )),
             Self::Missing => Some(format!("No {REPO_CONFIG_FILE} found in this repository.")),
+            Self::Unchecked(why) => Some(format!(
+                "Could not check {REPO_CONFIG_FILE} against git HEAD: {why}.\n  \
+                 cplt reads it from HEAD, so any local edits are not in effect, and \
+                 `cplt trust accept` approves nothing until the check works."
+            )),
         }
     }
 }
@@ -522,7 +530,11 @@ pub fn repo_config_state(project_dir: &Path) -> RepoConfigState {
 
     // Existence in HEAD is what closes the gitignore hole: `git status` says
     // nothing at all about an ignored file, so it cannot answer this.
-    if matches!(read_from_git_head(project_dir), Ok(Some(_))) {
+    let head = match read_from_git_head(project_dir) {
+        Ok(head) => head,
+        Err(e) => return RepoConfigState::Unchecked(e),
+    };
+    if head.is_some() {
         // Whether the checkout still MATCHES HEAD is git's question to answer.
         // Byte-comparing the raw blob against the file on disk would call every
         // .gitattributes filter (eol=crlf, LFS, git-crypt, ident) permanent
@@ -535,28 +547,58 @@ pub fn repo_config_state(project_dir: &Path) -> RepoConfigState {
         if !in_working_tree {
             return RepoConfigState::CommittedButNotAFile;
         }
-        // Output, not `--quiet`: a changed timestamp alone is not drift.
-        if crate::git::output(
-            project_dir,
-            &["diff", "--numstat", "HEAD", "--", REPO_CONFIG_FILE],
-        )
-        .is_some_and(|o| o.status.success() && o.stdout.is_empty())
-        {
-            return RepoConfigState::Committed;
-        }
-        return RepoConfigState::Drifted;
+        return compare_with_head(project_dir);
     }
 
-    if git_succeeds(project_dir, &["rev-parse", "--git-dir"]) {
-        if in_working_tree {
-            RepoConfigState::Uncommitted
-        } else {
-            RepoConfigState::Missing
-        }
-    } else {
-        RepoConfigState::NotAGitRepo {
+    state_without_head(project_dir, in_working_tree)
+}
+
+/// The state when HEAD holds no `.cplt.toml`.
+fn state_without_head(project_dir: &Path, in_working_tree: bool) -> RepoConfigState {
+    match crate::git::try_output(project_dir, &["rev-parse", "--git-dir"]) {
+        Err(crate::git::GitOutputError::Io(e)) => RepoConfigState::Unchecked(e.to_string()),
+        Ok(o) if o.status.success() && in_working_tree => RepoConfigState::Uncommitted,
+        Ok(o) if o.status.success() => RepoConfigState::Missing,
+        Ok(_) | Err(crate::git::GitOutputError::Refused) => RepoConfigState::NotAGitRepo {
             has_file: in_working_tree,
+        },
+    }
+}
+
+/// `Committed` or `Drifted` only when git compared the file; any other outcome
+/// is `Unchecked`. That covers a refusal, because the repository defines a
+/// content filter git would execute in the parent (#210), and a filter that
+/// could not run.
+///
+/// None of this stops the config being applied: [`load_repo_config`] reads it
+/// from the object store with `cat-file`, which cannot reach a filter.
+fn compare_with_head(project_dir: &Path) -> RepoConfigState {
+    let out = match crate::git::try_output(
+        project_dir,
+        &["diff", "--numstat", "HEAD", "--", REPO_CONFIG_FILE],
+    ) {
+        Ok(out) => out,
+        Err(crate::git::GitOutputError::Refused) => {
+            return RepoConfigState::Unchecked(
+                "cplt does not run `git diff` in this repository (see the warning above)".into(),
+            );
         }
+        Err(crate::git::GitOutputError::Io(e)) => {
+            return RepoConfigState::Unchecked(e.to_string());
+        }
+    };
+    if !out.status.success() {
+        return RepoConfigState::Unchecked(format!(
+            "git diff failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim().escape_debug()
+        ));
+    }
+    // Output, not `--quiet`: a changed timestamp alone is not drift.
+    if out.stdout.is_empty() {
+        RepoConfigState::Committed
+    } else {
+        RepoConfigState::Drifted
     }
 }
 
@@ -596,19 +638,6 @@ pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
         t.iter().filter(|x| !h.contains(x)).cloned().collect(),
         h.iter().filter(|x| !t.contains(x)).cloned().collect(),
     )
-}
-
-/// Run a hardened `git` in `project_dir` and report whether it exited 0.
-///
-/// Returns `false` when [`crate::git::command`] refuses the invocation — the
-/// repository defines a content filter git would execute in the parent (#210).
-/// The drift check calls it directly; for that caller a refusal means `Drifted` is reported without the
-/// working tree having been compared. Note this does NOT stop the config being
-/// applied: [`load_repo_config`] reads it from the object store with
-/// `cat-file`, which cannot reach a filter and is never refused. What it does
-/// block is `cplt trust accept`, which approves only `Committed`.
-fn git_succeeds(project_dir: &Path, args: &[&str]) -> bool {
-    crate::git::output(project_dir, args).is_some_and(|o| o.status.success())
 }
 
 /// Parse and validate a `.cplt.toml` content string.
@@ -2009,7 +2038,67 @@ paths = [".env", "certs/server.pem", "~/secrets", "apps/web/.env.local"]
             std::time::Duration::from_secs(20),
             move || repo_config_state(&path),
         );
-        assert_eq!(state, RepoConfigState::NotAGitRepo { has_file: true });
+        assert!(
+            matches!(&state, RepoConfigState::Unchecked(why) if why.contains("HEAD")),
+            "{state:?}"
+        );
+    }
+
+    /// A git that could not be run answered nothing, so no state may claim the
+    /// file differs, is uncommitted, or is not in a repository.
+    #[test]
+    fn a_check_that_could_not_run_is_unchecked_with_its_reason() {
+        let dir = init_committed_deny_repo(None);
+        let path = dir.path().canonicalize().expect("canonical");
+        let states = crate::git::tests::without_confinement(|| {
+            [
+                repo_config_state(&path),
+                compare_with_head(&path),
+                state_without_head(&path, true),
+            ]
+        });
+        for state in states {
+            let RepoConfigState::Unchecked(why) = &state else {
+                panic!("{state:?}");
+            };
+            assert!(why.contains("forced by a test"), "{why}");
+            assert!(state.explain().unwrap().contains(why.as_str()));
+        }
+    }
+
+    /// cplt does not run the comparison when the repository defines a filter.
+    #[test]
+    fn a_refused_diff_is_unchecked_not_drifted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        git_in(&path, &["init", "--quiet"]);
+        std::fs::write(path.join(REPO_CONFIG_FILE), "[deny]\n").expect("write");
+        git_in(&path, &["add", REPO_CONFIG_FILE]);
+        git_in(&path, &["commit", "--quiet", "-m", "add .cplt.toml"]);
+        git_in(&path, &["config", "filter.x.clean", "cat"]);
+        let state = repo_config_state(&path);
+        assert!(
+            matches!(&state, RepoConfigState::Unchecked(why) if why.contains("does not run `git diff`")),
+            "{state:?}"
+        );
+    }
+
+    /// Git also prints nothing when it fails, so the exit code is checked first.
+    #[test]
+    fn a_failed_diff_is_unchecked_not_drifted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        git_in(&path, &["init", "--quiet"]);
+        std::fs::write(path.join(REPO_CONFIG_FILE), "[deny]\n").expect("write");
+        git_in(&path, &["add", REPO_CONFIG_FILE]);
+        git_in(&path, &["commit", "--quiet", "-m", "add .cplt.toml"]);
+        assert_eq!(repo_config_state(&path), RepoConfigState::Committed);
+        std::fs::write(path.join(".git/index"), "not an index").expect("write");
+        let state = repo_config_state(&path);
+        assert!(
+            matches!(&state, RepoConfigState::Unchecked(why) if why.contains("index")),
+            "{state:?}"
+        );
     }
 
     /// Commits a config, then moves its timestamp back without changing it.
