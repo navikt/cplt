@@ -1916,7 +1916,7 @@ pub fn state_ancestor_warning(
 fn scratch_base_refusal(what: &str, base: &Path, instead: &str) -> String {
     format!(
         "{what} is in cplt's scratch directory {}, which holds the temporary files of every \
-         session, so cplt does not make it writable. {instead}",
+         session, so cplt does not give a session access to it. {instead}",
         base.display()
     )
 }
@@ -1976,14 +1976,13 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
             p.display()
         ));
     }
-    // A socket grant writes the path too.
-    if matches!(key, "allow.write" | "allow.socket")
-        && let Some(base) = policy::scratch_base_grant(home_dir, p)
-    {
+    // Read and exec too: they show a session the others' directories, and
+    // Landlock does not cover `chmod` on what it finds there.
+    if let Some(base) = policy::scratch_base_grant(home_dir, p) {
         return Err(scratch_base_refusal(
             &format!("{key} {}", p.display()),
             &base,
-            "A session can already write its own directory there, $TMPDIR. To share files \
+            "A session can already use its own directory there, $TMPDIR. To share files \
              between sessions, grant a directory outside it.",
         ));
     }
@@ -9749,7 +9748,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_grant_in_the_scratch_base_is_refused() {
+    fn a_grant_in_the_scratch_base_is_refused() {
         let home = tempfile::tempdir().unwrap();
         let h = std::fs::canonicalize(home.path()).unwrap();
         let base = h.join(".cplt-scratch");
@@ -9763,14 +9762,16 @@ mod tests {
             h.join("link/s"),
             h.join("work/../.cplt-scratch/s"),
         ] {
-            for key in ["allow.write", "allow.socket"] {
+            for key in ["allow.read", "allow.write", "allow.exec", "allow.socket"] {
                 let err = validate_grant_path(key, &p, &h).unwrap_err();
                 assert!(err.contains("scratch directory"), "{key} {p:?}: {err}");
                 assert!(err.contains("grant a directory outside"), "{err}");
             }
         }
-        assert!(validate_grant_path("allow.write", &h.join("work"), &h).is_ok());
-        assert!(validate_grant_path("allow.write", &h.join(".cplt-scratch-x"), &h).is_ok());
+        for key in ["allow.read", "allow.write", "allow.exec"] {
+            assert!(validate_grant_path(key, &h.join("work"), &h).is_ok());
+            assert!(validate_grant_path(key, &h.join(".cplt-scratch-x"), &h).is_ok());
+        }
     }
 
     #[test]
