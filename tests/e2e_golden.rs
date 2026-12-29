@@ -544,6 +544,66 @@ fn golden_push_with_upstream_flag_succeeds_quietly() {
     );
 }
 
+/// A `git push -u` the remote rejects leaves no upstream behind (#1143).
+#[test]
+fn golden_failed_push_with_upstream_flag_records_nothing() {
+    require_launch!();
+    if !cfg!(target_os = "macos") {
+        return; // .git/config is writable on Linux; -u works there as is
+    }
+    let home_dir = make_config_home("golden-push-u-fail");
+    let home = home_dir.path().to_path_buf();
+    let (_tmp, work, origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let run = |args: &[&str]| assert!(common::git_ok(&work, args), "git {args:?}");
+    run(&["push", "--quiet", "origin", "main"]);
+    run(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    run(&["checkout", "--quiet", "-b", "feature/push-u"]);
+    run(&["commit", "--quiet", "--allow-empty", "-m", "work"]);
+    // No write grant on the origin, so git itself fails the push.
+    let (_, stderr, status) = launch(
+        &home,
+        &work,
+        &[
+            "--yes",
+            "--no-validate",
+            "--no-quiet",
+            "exec",
+            "--",
+            "git",
+            "push",
+            "-u",
+            "origin",
+            "feature/push-u",
+        ],
+    );
+    assert!(!status.success(), "the push must fail:\n{stderr}");
+    assert!(
+        stderr.contains("pushing without -u"),
+        "the gate must have run the push:\n{stderr}"
+    );
+    assert!(
+        !common::git_ok(
+            &origin,
+            &["rev-parse", "--verify", "refs/heads/feature/push-u"]
+        ),
+        "the branch must not exist on the remote:\n{stderr}"
+    );
+    assert!(!stderr.contains("Recorded upstream"), "{stderr}");
+    let config = common::git_cmd(&work)
+        .args(["config", "--local", "--get-regexp", "^branch\\.feature"])
+        .output()
+        .expect("git should run");
+    assert!(
+        config.stdout.is_empty(),
+        "no tracking may be written: {}",
+        String::from_utf8_lossy(&config.stdout)
+    );
+}
+
 /// A repository with no `refs/remotes/origin/HEAD` (`git init` + `git remote
 /// add`) and a local-path remote: the launch asks only http(s) remotes, so
 /// every push fails closed and names the recovery. After `git remote set-head

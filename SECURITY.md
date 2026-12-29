@@ -1884,9 +1884,9 @@ cplt refuses to sandbox overly broad directories that would hand the agent acces
 
 #### Session-end upstream apply (macOS)
 
-The git gate strips `-u` from `git push -u` and appends `{cwd, argv}` to a file
-in the scratch dir (#402). After the session, the unsandboxed parent reads it
-and may write `.git/config`. That makes the parent the first unsandboxed
+The git gate strips `-u` from `git push -u` and, when the push succeeds, appends
+`{cwd, argv}` to a file in the scratch dir (#402). After the session, the
+unsandboxed parent reads it and may write `.git/config`. That makes the parent the first unsandboxed
 consumer of output the gate wrote, and the gate runs inside the sandbox, so the
 file is agent-controlled. The parent treats every line as hostile:
 

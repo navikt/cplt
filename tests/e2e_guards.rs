@@ -2417,6 +2417,73 @@ fn git_gate_blocks_push_with_refspec() {
     assert_refused(&stderr, ok, "Push prevention is enabled");
 }
 
+/// The gate hands the parent an upstream to record only for a push git
+/// reported as done, and ends as git did: same exit code, or same signal, so a
+/// shell loop around it stops on Ctrl-C. A signal sent to the gate alone
+/// reaches git. Inherited `gh` targeting does not (#1143).
+#[cfg(target_os = "macos")]
+#[test]
+fn git_gate_defers_the_upstream_only_after_a_successful_push() {
+    use std::os::unix::process::ExitStatusExt;
+    let relayed = |sig: &str, code: i32| {
+        format!(
+            "trap 'exit {code}' {sig}; kill -{sig} $PPID; \
+             i=0; while [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; exit 99"
+        )
+    };
+    for (push, code, signal) in [
+        ("exit 0".to_string(), Some(0), None),
+        ("exit 1".to_string(), Some(1), None),
+        ("exit 128".to_string(), Some(128), None),
+        ("kill -TERM $$".to_string(), None, Some(libc::SIGTERM)),
+        ("kill -INT $$".to_string(), None, Some(libc::SIGINT)),
+        ("kill -KILL $$".to_string(), None, Some(libc::SIGKILL)),
+        (relayed("TERM", 3), Some(3), None),
+        (relayed("HUP", 3), Some(3), None),
+        (relayed("INT", 3), Some(3), None),
+        (relayed("QUIT", 3), Some(3), None),
+        // git finished the push all the same.
+        (relayed("TERM", 0), Some(0), None),
+    ] {
+        let repo = temp_repo_live("navikt/cplt", "main", &["feature/my-work"]);
+        let git = fake_push_git(repo.path());
+        let script = std::fs::read_to_string(&git).unwrap();
+        let push = format!("echo \"target=[$GH_HOST$GH_REPO]\" >&2; {push}");
+        std::fs::write(&git, script.replacen("exit 0", &push, 1)).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let out = cplt_cmd()
+            .arg("git-gate")
+            .arg("--real-git")
+            .arg(&git)
+            .arg(format!("--repo-facts={}", launch_facts(repo.path())))
+            .args(["--mode=block", "--prevent-push=true"])
+            .args([
+                "--prevent-force-push=true",
+                "--protect-default-branch-only=true",
+            ])
+            .args(["--", "push", "-u", "origin", "feature/my-work"])
+            .env(cplt::sandbox::SCRATCH_DIR_ENV, scratch.path())
+            .env("GH_HOST", "ghe.example")
+            .env("GH_REPO", "other/repo")
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            (out.status.code(), out.status.signal()),
+            (code, signal),
+            "{push}: {err}"
+        );
+        assert!(err.contains("target=[]"), "{push}: {err}");
+        assert!(err.contains("pushing without -u"), "{push}: {err}");
+        assert_eq!(
+            scratch.path().join(cplt::upstream::FILE).exists(),
+            code == Some(0),
+            "{push}: {err}"
+        );
+    }
+}
+
 #[test]
 fn git_gate_blocks_push_with_set_upstream() {
     let (_, stderr, ok) =
@@ -3235,6 +3302,29 @@ fn real_push_runs_the_launch_ssh_not_one_planted_on_path() {
     assert!(!planted_marker.exists(), "the planted ssh ran");
     assert!(trusted_marker.exists(), "the launch ssh did not run");
     assert!(remote_ref(&origin, "refs/heads/feat").is_some());
+
+    // `push -u` with a scratch dir runs git as a child on macOS: same ssh.
+    std::fs::remove_file(&trusted_marker).unwrap();
+    let scratch = t.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let (stderr, ok) = real_push_gate(
+        &work,
+        &facts.to_string(),
+        PROTECT,
+        &[
+            ("PATH", path.as_str()),
+            (cplt::sandbox::SCRATCH_DIR_ENV, scratch.to_str().unwrap()),
+        ],
+        &["push", "-q", "-u", "origin", "feat"],
+    );
+    assert!(ok, "{stderr}");
+    assert!(!planted_marker.exists(), "the planted ssh ran");
+    assert!(trusted_marker.exists(), "the launch ssh did not run");
+    assert_eq!(
+        scratch.join(cplt::upstream::FILE).exists(),
+        cfg!(target_os = "macos"),
+        "{stderr}"
+    );
 
     // A nested push (a pre-push hook's) inherits the pin and is not refused.
     let pin = format!("'{}'", t.path().join("trusted/ssh").display());
