@@ -17902,7 +17902,7 @@ mod tests {
         let got = queued();
         assert_eq!(got.len(), 1);
         assert_eq!(Some(&got[0].0), reason().as_ref());
-        assert!(got[0].1.contains("Keychain Access"), "{}", got[0].1);
+        assert!(got[0].1.contains("Keychain Access"));
     }
 
     /// #531 on, outside a repository: a key in local config fails the launch

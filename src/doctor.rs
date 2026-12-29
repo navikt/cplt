@@ -2638,9 +2638,9 @@ mod tests {
         let f = auth_report(&d, Path::new("/Users/u")).2.expect("finding");
         let (short, full) = multiple_copilot_accounts_notice();
         let fix = f.fix.expect("fix");
-        assert!(short.contains(&fix) && full.contains(&fix), "{short}");
-        assert!(full.starts_with(&f.message), "{full}");
-        assert!(short.contains("kept the Keychain grant"), "{short}");
+        assert!(short.contains(&fix) && full.contains(&fix));
+        assert!(full.starts_with(&f.message));
+        assert!(short.contains("kept the Keychain grant"));
 
         let show = multiple_copilot_accounts;
         assert!(show(Agent::Copilot, true, false, Some(reason)));
