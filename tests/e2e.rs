@@ -9991,15 +9991,714 @@ paths = [
         );
         assert!(err.contains("no longer has these [deny] entries"), "{err}");
 
-        let accepted = accept(&repo);
+        // Releasing a recorded deny needs confirmation (#1306): a script
+        // passes the hash `cplt trust` printed for exactly this change.
+        let refused = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .expect("accept runs");
+        assert!(!refused.status.success(), "{refused:?}");
+        let hash = trust_hash(&repo, &config_file);
+        let out = trust_cmd(&repo, &config_file)
+            .args(["trust", "accept", "--all", "--hash", &hash])
+            .output()
+            .expect("accept runs");
+        assert!(out.status.success(), "{out:?}");
+        let accepted = String::from_utf8_lossy(&out.stdout);
         assert!(
-            accepted.contains("Approving now stops enforcing them"),
+            accepted.contains("Accepting now stops enforcing them"),
             "{accepted}"
         );
         let (out, _) = profile(&repo);
         assert!(!out.contains("secrets-dir"), "accepted removal: {out}");
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The hash `cplt trust show --json` prints for the committed proposal.
+    fn trust_hash(repo: &Path, config_file: &Path) -> String {
+        let out = trust_cmd(repo, config_file)
+            .args(["trust", "show", "--json"])
+            .output()
+            .expect("show runs");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        v["content_hash"].as_str().expect("hash").to_string()
+    }
+
+    /// A real launch, which records the committed `[deny]` (#1306).
+    fn launch(repo: &Path, config_file: &Path) -> String {
+        let out = trust_cmd(repo, config_file)
+            .args(["--no-validate", "exec", "--", "/usr/bin/true"])
+            .output()
+            .expect("exec runs");
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{err}");
+        err
+    }
+
+    fn profile_of(repo: &Path, config_file: &Path) -> (String, String) {
+        let out = trust_cmd(repo, config_file)
+            .args(["--print-profile"])
+            .output()
+            .expect("profile runs");
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    fn commit_config(repo: &Path, content: &str) {
+        std::fs::write(repo.join(".cplt.toml"), content).unwrap();
+        git_cmd(repo).args(["add", ".cplt.toml"]).output().unwrap();
+        git_cmd(repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "change"])
+            .output()
+            .unwrap();
+    }
+
+    fn store_text(config_file: &Path) -> String {
+        trust_store_files(config_file)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    /// #1306: a repository with only `[deny]` keeps a removed entry enforced.
+    #[test]
+    fn e2e_deny_only_removal_stays_enforced() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-only", "[deny]\npaths = [\"secrets-dir\"]\n");
+        profile_of(&repo, &cfg);
+        trust_cmd(&repo, &cfg).arg("--doctor").output().unwrap();
+        let recorded = store_text(&cfg);
+        assert!(recorded.is_empty(), "not a real launch: {recorded}");
+        launch(&repo, &cfg);
+        commit_config(&repo, "[deny]\npaths = []\n");
+        let (out, err) = profile_of(&repo, &cfg);
+        assert!(out.contains("secrets-dir"), "removed deny must stay: {out}");
+        assert!(err.contains("no longer has these [deny] entries"), "{err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a launch after the commit that dropped the only `[deny]` names
+    /// the entry, says how to release it, and the sandbox still denies it.
+    #[test]
+    fn e2e_launch_warns_about_and_enforces_a_dropped_deny() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-drift", "[deny]\npaths = [\"secrets-dir\"]\n");
+        std::fs::create_dir(repo.join("secrets-dir")).unwrap();
+        std::fs::write(repo.join("secrets-dir/key"), "TOP-SECRET").unwrap();
+        let read = || {
+            let out = trust_cmd(&repo, &cfg)
+                .args(["--no-validate", "--no-quiet", "exec", "--"])
+                .args(["/bin/cat", "secrets-dir/key"])
+                .output()
+                .expect("exec runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let (out, err) = read();
+        assert!(!out.contains("TOP-SECRET"), "{out}");
+        assert!(!err.contains("no longer has these"), "no drift yet: {err}");
+
+        commit_config(&repo, "");
+        let (out, err) = read();
+        assert!(!out.contains("TOP-SECRET"), "a dropped deny lapsed: {out}");
+        assert!(
+            err.contains("no longer has these [deny] entries")
+                && err.contains("deny.paths \"secrets-dir\"")
+                && err.contains("cplt still enforces them. Run `cplt trust accept`"),
+            "{err}"
+        );
+
+        let hash = trust_hash(&repo, &cfg);
+        let accept = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "--hash", &hash])
+            .output()
+            .unwrap();
+        assert!(accept.status.success(), "{accept:?}");
+        let (out, err) = read();
+        assert!(out.contains("TOP-SECRET"), "released, so readable: {err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a second clone says once that its `[deny]` is not recorded, and
+    /// `cplt trust accept` there keeps what the first one recorded.
+    #[test]
+    fn e2e_second_clone_says_once_and_accept_keeps_the_record() {
+        require_sandbox!();
+        let (first, cfg) = make_trust_repo("deny-first", "[deny]\npaths = [\"first-dir\"]\n");
+        let (second, _) = make_trust_repo(
+            "deny-second",
+            "[propose]\nallow_localhost_any = true\n[deny]\npaths = [\"second-dir\"]\n",
+        );
+        for r in [&first, &second] {
+            let url = "https://github.com/example/deny-clones.git";
+            assert!(git_ok(r, &["remote", "add", "origin", url]));
+        }
+        launch(&first, &cfg);
+        let said = "the record for this origin belongs to";
+        assert!(launch(&second, &cfg).contains(said));
+        assert!(!launch(&second, &cfg).contains(said), "said once");
+        assert!(!store_text(&cfg).contains("second-dir"));
+
+        let out = trust_cmd(&second, &cfg)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let store = store_text(&cfg);
+        assert!(
+            store.contains("first-dir") && store.contains("second-dir"),
+            "{store}"
+        );
+        for r in [&first, &second] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
+    /// #1306: the agent-writable working tree is never recorded.
+    #[test]
+    fn e2e_deny_record_ignores_working_tree() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-wt", "[deny]\npaths = [\"committed\"]\n");
+        git_cmd(&repo)
+            .args(["rm", "-q", "--cached", ".cplt.toml"])
+            .output()
+            .unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "untrack"])
+            .output()
+            .unwrap();
+        std::fs::write(repo.join(".cplt.toml"), "[deny]\npaths = [\"wt-only\"]\n").unwrap();
+        launch(&repo, &cfg);
+        assert!(
+            !store_text(&cfg).contains("wt-only"),
+            "{}",
+            store_text(&cfg)
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a later launch with fewer entries never shrinks the record.
+    #[test]
+    fn e2e_deny_record_never_shrinks_without_accept() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-shrink", "[deny]\npaths = [\"a-dir\"]\n");
+        launch(&repo, &cfg);
+        commit_config(&repo, "[deny]\npaths = [\"b-dir\"]\n");
+        launch(&repo, &cfg);
+        let store = store_text(&cfg);
+        assert!(
+            store.contains("a-dir") && store.contains("b-dir"),
+            "{store}"
+        );
+        let (out, _) = profile_of(&repo, &cfg);
+        assert!(out.contains("a-dir") && out.contains("b-dir"), "{out}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a record approves nothing and is never shown as an approval.
+    #[test]
+    fn e2e_deny_record_grants_nothing() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-grant", "[deny]\npaths = [\"secrets-dir\"]\n");
+        launch(&repo, &cfg);
+        assert!(store_text(&cfg).contains("deny-record"));
+        commit_config(
+            &repo,
+            "[propose]\nallow_localhost_any = true\n[deny]\npaths = [\"secrets-dir\"]\n",
+        );
+        let out = trust_cmd(&repo, &cfg)
+            .args(["trust", "show", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["state"], "pending", "{v}");
+        assert_eq!(v["proposed"][0]["approved"], false, "{v}");
+        assert!(
+            v["recorded"]["deny"].to_string().contains("secrets-dir"),
+            "{v}"
+        );
+        let text = trust_cmd(&repo, &cfg).args(["trust"]).output().unwrap();
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(!text.contains("Last approved"), "{text}");
+        assert!(text.contains("nothing approved"), "{text}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: `cplt trust accept` on a deny-only repository names what it
+    /// stops enforcing and needs confirmation for it.
+    #[test]
+    fn e2e_accept_shrinks_deny_record_and_names_it() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-accept", "[deny]\npaths = [\"secrets-dir\"]\n");
+        launch(&repo, &cfg);
+        commit_config(&repo, "[deny]\nenv = [\"MY_SECRET\"]\n");
+        let refused = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("secrets-dir"));
+        let hash = trust_hash(&repo, &cfg);
+        let out = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "--hash", &hash])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (profile, _) = profile_of(&repo, &cfg);
+        assert!(!profile.contains("secrets-dir"), "{profile}");
+        assert!(store_text(&cfg).contains("MY_SECRET"));
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a record that cannot be written is said, even in `exec`'s
+    /// default quiet mode.
+    #[test]
+    fn e2e_unwritable_deny_record_warns() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-unwritable", "[deny]\npaths = [\"secrets-dir\"]\n");
+        std::fs::write(cfg.parent().unwrap().join("trust"), "not a dir").unwrap();
+        let err = launch(&repo, &cfg);
+        assert!(err.contains("could not be recorded"), "{err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a record bound to a checkout that moved is named, not applied,
+    /// even when quiet; `cplt trust accept` binds it here, keeping it.
+    #[test]
+    fn e2e_moved_checkout_names_recorded_deny() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-moved", "[deny]\npaths = [\"secrets-dir\"]\n");
+        git_cmd(&repo)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/deny-moved.git",
+            ])
+            .output()
+            .unwrap();
+        launch(&repo, &cfg);
+        let moved = repo.parent().unwrap().join("moved");
+        std::fs::rename(&repo, &moved).unwrap();
+        commit_config(&moved, "[deny]\npaths = []\n");
+        let err = launch(&moved, &cfg);
+        assert!(
+            err.contains("secrets-dir") && err.contains("cplt trust accept"),
+            "{err}"
+        );
+        let (out, _) = profile_of(&moved, &cfg);
+        assert!(
+            !out.contains("secrets-dir"),
+            "foreign record applied: {out}"
+        );
+        let bind = trust_cmd(&moved, &cfg)
+            .args(["trust", "accept"])
+            .output()
+            .unwrap();
+        assert!(bind.status.success(), "{bind:?}");
+        let (out, _) = profile_of(&moved, &cfg);
+        assert!(out.contains("secrets-dir"), "rebound record kept: {out}");
+        let _ = std::fs::remove_dir_all(moved.parent().unwrap());
+    }
+
+    /// #1306: a `deny.env` entry that would clear cplt's own hardening is not
+    /// recorded, and the launch says so.
+    #[test]
+    fn e2e_deny_record_refuses_hardening_env() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo(
+            "deny-hardening",
+            "[deny]\nenv = [\"npm_config_ignore_scripts\", \"MY_SECRET\"]\n",
+        );
+        let err = launch(&repo, &cfg);
+        assert!(
+            err.contains("hardening variable npm_config_ignore_scripts"),
+            "{err}"
+        );
+        let store = store_text(&cfg);
+        assert!(store.contains("MY_SECRET"), "{store}");
+        assert!(!store.contains("npm_config_ignore_scripts"), "{store}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a recorded deny path keeps protecting what it resolved to when
+    /// recorded, after a commit retargets the symlink it names.
+    #[test]
+    fn e2e_recorded_deny_target_is_pinned() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-pin", "[deny]\npaths = [\"link\"]\n");
+        std::fs::create_dir_all(repo.join("first-target")).unwrap();
+        std::fs::create_dir_all(repo.join("second-target")).unwrap();
+        std::os::unix::fs::symlink("first-target", repo.join("link")).unwrap();
+        launch(&repo, &cfg);
+        std::fs::remove_file(repo.join("link")).unwrap();
+        std::os::unix::fs::symlink("second-target", repo.join("link")).unwrap();
+        let (out, err) = profile_of(&repo, &cfg);
+        assert!(out.contains("first-target"), "pinned target dropped: {out}");
+        assert!(out.contains("second-target"), "{out}");
+        assert!(err.contains("now resolve somewhere else"), "{err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    fn relink(link: &Path, target: &str) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Run `cmd` with a terminal as stdin, call `meanwhile` while it waits at
+    /// its `[y/N]` prompt, then answer yes. Returns success and stderr.
+    fn answer_yes_after(mut cmd: Command, meanwhile: impl FnOnce()) -> (bool, String) {
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        let (mut m, mut sl) = (-1, -1);
+        // SAFETY: valid out-params; the optional arguments may be null.
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut m,
+                &raw mut sl,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty");
+        // SAFETY: fresh fds owned from here on.
+        let (mut master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(m),
+                std::fs::File::from_raw_fd(sl),
+            )
+        };
+        let mut child = cmd
+            .stdin(slave)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(cmd);
+        let mut stderr = child.stderr.take().unwrap();
+        let mut err = Vec::new();
+        let mut byte = [0];
+        while !err.ends_with(b"[y/N]: ") {
+            assert_eq!(
+                stderr.read(&mut byte).unwrap(),
+                1,
+                "no prompt: {}",
+                String::from_utf8_lossy(&err)
+            );
+            err.push(byte[0]);
+        }
+        meanwhile();
+        master.write_all(b"y\n").unwrap();
+        stderr.read_to_end(&mut err).unwrap();
+        let ok = child.wait().unwrap().success();
+        (ok, String::from_utf8_lossy(&err).into_owned())
+    }
+
+    /// #1306: what `cplt trust accept` stores is what was shown, also when a
+    /// deny path resolves somewhere else by the time the user answers.
+    #[test]
+    fn e2e_accept_stores_the_deny_targets_that_were_shown() {
+        require_sandbox!();
+        const PROPOSE: &str = "[propose]\nallow_localhost_any = true\n";
+        // Name, first commit, approved before the change, second commit.
+        for (case, before, approve, after) in [
+            ("proposal", "[deny]\npaths = [\"d\"]\n", false, PROPOSE),
+            ("record", "[deny]\npaths = [\"d\", \"old\"]\n", false, ""),
+            ("retired", "[deny]\npaths = [\"d\", \"old\"]\n", true, ""),
+        ] {
+            let first = if approve {
+                format!("{PROPOSE}{before}")
+            } else {
+                before.to_string()
+            };
+            let (repo, cfg) = make_trust_repo(&format!("deny-shown-{case}"), &first);
+            relink(&repo.join("d"), "secrets-dir");
+            let mut args = vec!["trust", "accept"];
+            if approve {
+                let out = trust_cmd(&repo, &cfg)
+                    .args(["trust", "accept", "--all"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{case}: {out:?}");
+                args.push("--all");
+            }
+            launch(&repo, &cfg);
+            commit_config(&repo, &format!("{after}[deny]\npaths = [\"d\"]\n"));
+
+            let mut cmd = trust_cmd(&repo, &cfg);
+            cmd.args(&args);
+            let (ok, err) = answer_yes_after(cmd, || relink(&repo.join("d"), "decoy"));
+            assert!(ok, "{case}: {err}");
+            let store = store_text(&cfg);
+            assert!(
+                store.contains("rel:secrets-dir") && !store.contains("\"old\""),
+                "{case}: {store}"
+            );
+            let (out, _) = profile_of(&repo, &cfg);
+            assert!(out.contains("secrets-dir"), "{case}: {out}");
+            let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+        }
+    }
+
+    /// #1306: binding a moved checkout's record keeps the targets it recorded.
+    #[test]
+    fn e2e_accept_in_a_moved_checkout_keeps_the_recorded_targets() {
+        require_sandbox!();
+        const DENY: &str = "[deny]\npaths = [\"d\"]\n";
+        for (case, propose) in [
+            ("record", ""),
+            ("proposal", "[propose]\nallow_localhost_any = true\n"),
+        ] {
+            let (repo, cfg) = make_trust_repo(&format!("deny-rebind-{case}"), DENY);
+            let url = format!("https://github.com/example/deny-rebind-{case}.git");
+            assert!(git_ok(&repo, &["remote", "add", "origin", &url]));
+            relink(&repo.join("d"), "secrets-dir");
+            launch(&repo, &cfg);
+            let moved = repo.parent().unwrap().join("moved");
+            std::fs::rename(&repo, &moved).unwrap();
+            commit_config(&moved, &format!("{propose}{DENY}"));
+            relink(&moved.join("d"), "decoy");
+            let out = trust_cmd(&moved, &cfg)
+                .args(["trust", "accept", "--all"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{case}: {out:?}");
+            let (out, _) = profile_of(&moved, &cfg);
+            assert!(out.contains("secrets-dir"), "{case}: {out}");
+            let _ = std::fs::remove_dir_all(moved.parent().unwrap());
+        }
+    }
+
+    /// #1306: the recorded deny of an approval stays enforced when `.git` is
+    /// another one, and `accept` there names the release that works.
+    #[test]
+    fn e2e_deny_of_an_approval_is_enforced_and_released_at_its_path() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo(
+            "deny-regit",
+            "[propose]\nallow_localhost_any = true\n[deny]\npaths = [\"secrets-dir\"]\n",
+        );
+        let run = |args: &[&str]| trust_cmd(&repo, &cfg).args(args).output().unwrap();
+        assert!(run(&["trust", "accept", "--all"]).status.success());
+        launch(&repo, &cfg);
+        commit_config(&repo, "");
+        std::fs::rename(repo.join(".git"), repo.join(".git2")).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: .git2\n").unwrap();
+        let (out, err) = profile_of(&repo, &cfg);
+        assert!(out.contains("secrets-dir"), "removed deny must stay: {out}");
+        assert!(err.contains("no longer has these [deny] entries"), "{err}");
+
+        let accept = run(&["trust", "accept", "--all"]);
+        let said = String::from_utf8_lossy(&accept.stderr).to_string();
+        let hash = said
+            .split("--hash ")
+            .nth(1)
+            .and_then(|r| r.split('`').next())
+            .unwrap_or_else(|| panic!("{accept:?}"));
+        assert!(store_text(&cfg).contains("secrets-dir"));
+        assert!(!run(&["trust", "revoke", "--all"]).status.success());
+        let out = run(&["trust", "revoke", "--all", "--hash", hash]);
+        assert!(out.status.success(), "{out:?}");
+        let (out, _) = profile_of(&repo, &cfg);
+        assert!(!out.contains("secrets-dir"), "{out}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A repository beside `repo` that `navikt/e2e-model` resolves to.
+    fn model_beside(repo: &Path) {
+        let model = repo.parent().unwrap().join("e2e-model");
+        std::fs::create_dir_all(&model).unwrap();
+        assert!(git_ok(&model, &["init", "--quiet"]));
+        let url = "git@github.com:navikt/e2e-model.git";
+        assert!(git_ok(&model, &["remote", "add", "origin", url]));
+    }
+
+    fn linked_roots(repo: &Path, cfg: &Path) -> String {
+        let out = trust_cmd(repo, cfg)
+            .args(["config", "get", "sandbox.repo_dirs"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// #1306: an accept that links a repository and then cannot save its entry
+    /// removes the link, since no entry would let `trust revoke` find it.
+    #[test]
+    fn e2e_accept_that_cannot_save_undoes_its_links() {
+        require_sandbox!();
+        let repos = "[propose]\nrepos = [\"navikt/e2e-model\"]\n";
+        let (repo, cfg) =
+            make_trust_repo("deny-undo", &format!("{repos}[deny]\npaths = [\"mine\"]\n"));
+        let (other, _) = make_trust_repo("deny-undo-other", "[deny]\npaths = [\"theirs\"]\n");
+        model_beside(&repo);
+        let url = "https://github.com/example/deny-undo.git";
+        assert!(git_ok(&other, &["remote", "add", "origin", url]));
+        launch(&repo, &cfg);
+        launch(&other, &cfg);
+        assert!(git_ok(&repo, &["remote", "add", "origin", url]));
+
+        let out = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "repos"])
+            .output()
+            .unwrap();
+        let said = format!("{out:?}");
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains("belongs to the checkout at"), "{said}");
+        assert!(said.contains("unlinking navikt/e2e-model"), "{said}");
+        let roots = linked_roots(&repo, &cfg);
+        assert!(!roots.contains("e2e-model"), "{roots}");
+        for r in [&repo, &other] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
+    /// #1306: the same when `repos` was approved before the repository was on
+    /// disk, and a later accept links it.
+    #[test]
+    fn e2e_linking_again_that_cannot_save_undoes_its_links() {
+        use std::os::unix::fs::PermissionsExt;
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo(
+            "deny-undo-again",
+            "[propose]\nrepos = [\"navikt/e2e-model\"]\n",
+        );
+        let accept_all = || {
+            trust_cmd(&repo, &cfg)
+                .args(["trust", "accept", "--all"])
+                .output()
+                .unwrap()
+        };
+        accept_all();
+        assert!(store_text(&cfg).contains("repos"), "{}", store_text(&cfg));
+        model_beside(&repo);
+        let trust = cfg.parent().unwrap().join("trust");
+        let mode = |m| std::fs::set_permissions(&trust, std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let bare = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept"])
+            .output()
+            .unwrap();
+        mode(0o700).unwrap();
+        let said = format!("{bare:?}");
+        assert!(!bare.status.success(), "{said}");
+        assert!(said.contains("unlinking navikt/e2e-model"), "{said}");
+        let roots = linked_roots(&repo, &cfg);
+        assert!(!roots.contains("e2e-model"), "{roots}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: the record is bounded, and a full record evicts nothing.
+    #[test]
+    fn e2e_deny_record_growth_is_bounded() {
+        require_sandbox!();
+        let names: Vec<String> = (0..520).map(|i| format!("\"V{i}\"")).collect();
+        let (repo, cfg) = make_trust_repo(
+            "deny-bound",
+            &format!(
+                "[deny]\npaths = [\"first\"]\nenv = [{}]\n",
+                names.join(", ")
+            ),
+        );
+        let err = launch(&repo, &cfg);
+        assert!(err.contains("9 [deny] entries were not recorded"), "{err}");
+        assert!(store_text(&cfg).contains("\"first\""));
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: revoking the last key keeps the recorded deny; `revoke --all`
+    /// releases it only with confirmation, and works with the file gone.
+    #[test]
+    fn e2e_revoke_keeps_deny_record_and_all_needs_confirmation() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo(
+            "deny-revoke",
+            "[propose]\nallow_localhost_any = true\n[deny]\npaths = [\"secrets-dir\"]\n",
+        );
+        let out = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "--all"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let out = trust_cmd(&repo, &cfg)
+            .args(["trust", "revoke", "allow_localhost_any"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            store_text(&cfg).contains("deny-record"),
+            "{}",
+            store_text(&cfg)
+        );
+        git_cmd(&repo)
+            .args(["rm", "-q", ".cplt.toml"])
+            .output()
+            .unwrap();
+        git_cmd(&repo)
+            .args(["-c", "commit.gpgSign=false", "commit", "-qm", "drop"])
+            .output()
+            .unwrap();
+        let (out, _) = profile_of(&repo, &cfg);
+        assert!(out.contains("secrets-dir"), "{out}");
+        let refused = trust_cmd(&repo, &cfg)
+            .args(["trust", "revoke", "--all"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        let wrong = trust_cmd(&repo, &cfg)
+            .args(["trust", "revoke", "--all", "--hash", "0000"])
+            .output()
+            .unwrap();
+        assert!(!wrong.status.success(), "{wrong:?}");
+        assert!(store_text(&cfg).contains("secrets-dir"));
+        let show = trust_cmd(&repo, &cfg).args(["trust"]).output().unwrap();
+        let show = String::from_utf8_lossy(&show.stderr).to_string();
+        let hash = show
+            .split("--hash ")
+            .nth(1)
+            .and_then(|r| r.split('`').next())
+            .unwrap_or_else(|| panic!("{show}"))
+            .to_string();
+        let out = trust_cmd(&repo, &cfg)
+            .args(["trust", "revoke", "--all", "--hash", &hash])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (out, _) = profile_of(&repo, &cfg);
+        assert!(!out.contains("secrets-dir"), "{out}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// #1306: a trust entry that is a symlink or a FIFO is refused, not
+    /// followed or waited on.
+    #[test]
+    fn e2e_trust_entry_symlink_and_fifo_are_refused() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo("deny-link", "[deny]\npaths = [\"secrets-dir\"]\n");
+        launch(&repo, &cfg);
+        let (path, content) = trust_store_files(&cfg).pop().expect("record");
+        let elsewhere = cfg.parent().unwrap().join("elsewhere.toml");
+        std::fs::write(&elsewhere, content).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let (_, err) = profile_of(&repo, &cfg);
+        assert!(err.contains("cannot be read"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (_, err) = profile_of(&repo, &cfg);
+        assert!(err.contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     /// Recorded `[deny]` entries survive the file itself going away, and an
@@ -10377,7 +11076,7 @@ paths = [
             String::from_utf8_lossy(&out.stderr),
         );
         assert!(
-            stderr.contains("recorded [deny] entries this checkout does not have")
+            stderr.contains("has [deny] entries this checkout does not have")
                 && stderr.contains("deny.paths \"secrets-dir\""),
             "{stderr}"
         );
@@ -10439,7 +11138,7 @@ paths = [
             not_enforced.contains("deny.paths \"fresh\"") && !not_enforced.contains("\"gone\""),
             "{not_enforced}"
         );
-        let kept = line("the approval on file still enforces it");
+        let kept = line("cplt recorded it and still enforces it");
         assert!(
             kept.contains("deny.paths \"gone\"") && !kept.contains("\"fresh\""),
             "{kept}"

@@ -1925,7 +1925,7 @@ Repository maintainers can commit a `.cplt.toml` to configure sandbox settings f
 
 1. **Deny-default for permissions.** The `[propose]` section requests sandbox relaxations, but they have **no effect** until the local user explicitly approves them with `cplt trust accept`. Unapproved permissions are silently ignored and the agent runs with the tighter default sandbox.
 
-2. **Deny section is tighten-only.** The `[deny]` section can only add restrictions, blocking paths and env vars. It is applied automatically without approval, because it cannot weaken the sandbox. Removing an entry does relax it, so an approval records the `[deny]` section as it stood: an entry a later commit drops, or the whole file being deleted or failing to parse, stays enforced, with a warning that names it, until `cplt trust accept` records the smaller set and says what stops being enforced. A repository with no approval on file has nothing recorded, so a removal there takes effect at the next launch. When the working-tree `.cplt.toml` differs from HEAD, the drift warning names the `[deny]` entries only one copy has and which copy is enforced.
+2. **Deny section is tighten-only.** The `[deny]` section can only add restrictions, blocking paths and env vars. It is applied automatically without approval, because it cannot weaken the sandbox. Removing an entry does relax it, so cplt records the committed section and keeps enforcing an entry that a later commit drops, also when the whole file is deleted or fails to parse. The launch names the entry until the user confirms the removal; see [Recorded deny entries](#recorded-deny-entries). When the working-tree `.cplt.toml` differs from HEAD, the drift warning names the `[deny]` entries only one copy has and which copy is enforced.
 
 3. **No interactive approval during launch.** cplt deliberately does *not* prompt "approve these? [y/N]" when unapproved permissions exist. That prevents approval fatigue, where users reflexively hit `y` to proceed. Approval requires a separate deliberate command (`cplt trust accept`), matching the security model of Deno workspace trust and VS Code Restricted Mode.
 
@@ -1936,6 +1936,26 @@ Repository maintainers can commit a `.cplt.toml` to configure sandbox settings f
 6. **Additive-only semantics.** Repo config can enable features (`allow_docker = true`) but cannot disable anything set by the user's CLI flags, per-repo user config or global config. An approved boolean proposal applies only when no explicit layer set that key, so the order is: CLI > per-repo user config (`~/.config/cplt/local/<hash>.toml`) > global config > approved repo permissions > preset baseline and defaults. Approved list proposals (paths, ports, domains, `pass_env`) are appended to what the other layers produced. A proposal that turns a guard on is the exception: it is tighten-only, needs no approval, and applies even over an explicit `false`.
 
 7. **Path traversal rejection.** Paths in `.cplt.toml` containing `..` components are rejected at parse time, which prevents escape attempts like `../../.ssh`.
+
+#### Recorded deny entries
+
+Every real launch records the committed (HEAD) `[deny]` section in the trust store, added to what is already recorded ([#1306](https://github.com/navikt/cplt/issues/1306)). `cplt doctor`, `cplt trust` and `--print-profile` record nothing, and the working-tree copy is never recorded.
+
+- **A record approves nothing.** A repository with only `[deny]` gets an entry marked `origin = "deny-record"`, which no reader of approvals sees. In a repository with an approval, the launch adds to the recorded `[deny]` of that approval and changes nothing else in it.
+- **Targets are pinned.** Each path keeps the target it had when first recorded. If a symlink is retargeted, both targets are denied and the launch says so.
+- **Hardening stays.** A `deny.env` entry that names one of the hardening variables cplt sets is not recorded, and is skipped if a record holds one.
+- **Growth is bounded.** A record holds at most 512 entries and an entry file at most 1 MiB. New entries past that are not recorded and the launch says so. Nothing already recorded is dropped to make room.
+- **Release needs confirmation.** `cplt trust accept` lists what stops being enforced and asks. `cplt trust revoke --all` does the same, and also works when `.cplt.toml` is gone or does not parse. Without a prompt, both need the `--hash` printed for exactly that change. The targets it stores are the ones resolved before it asks, so a path that resolves somewhere else by the time you answer releases nothing. If a launch records more entries in the meantime, the release is refused. Revoking a single key keeps the record.
+- **Failure to record does not stop a launch.** If git does not answer, or the store cannot be read, locked or written, the launch warns and continues with the live `[deny]`.
+
+Limits:
+
+- A record applies in the repository it was made in, including its linked worktrees, and stays with it when `origin` changes. In a moved checkout or another clone of the same origin it does not apply; the launch names its entries, even in quiet mode. `cplt trust accept` there moves the record to that checkout with every entry kept. The clone it came from then only names the entries.
+- There is one record per origin, so a second clone does not record its own `[deny]` while the first holds the record. The launch says this once.
+- A different repository placed at the same path inherits the record until it is released.
+- Repositories added with `--repo-dir`, and linked repositories, apply only their live `[deny]`.
+- An entry removed before the first launch with a version that records was never recorded.
+- An older cplt shows a record as an entry with nothing approved. It grants nothing from it and does not enforce it.
 
 #### Trust store integrity
 

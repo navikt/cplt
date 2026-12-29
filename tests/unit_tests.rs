@@ -87,7 +87,8 @@ fn config_get_json_includes_recorded_deny() {
         let report = json(&["config", "get", "--json", "deny.paths"]);
         assert_eq!(
             report["value"],
-            serde_json::json!([dir.join("kept"), dir.join("private")])
+            // Both what "removed" resolves to now and its pinned target (#1306).
+            serde_json::json!([dir.join("kept"), dir.join("private"), dir.join("removed")])
         );
         assert_eq!(report["source"], "repo");
         assert_eq!(
@@ -104,15 +105,16 @@ fn trust_show_json_lists_lapsed_deny_targets() {
         let recorded = &report["recorded"];
         assert_eq!(recorded["deny_enforced"], true);
         let removed = serde_json::json!({"spelling": "removed", "target": dir.join("private")});
+        let pinned = serde_json::json!({"spelling": "removed", "target": dir.join("removed")});
         assert_eq!(
             recorded["deny"]["targets"],
             serde_json::json!([
-                {"spelling": "kept", "target": dir.join("kept")}, removed,
+                {"spelling": "kept", "target": dir.join("kept")}, removed, pinned,
             ])
         );
         assert_eq!(
             recorded["lapsed_deny"]["targets"],
-            serde_json::json!([removed])
+            serde_json::json!([removed, pinned])
         );
         assert_eq!(
             recorded["lapsed_deny"]["env"],

@@ -1673,7 +1673,7 @@ Settings map to sections automatically. Permission requests go under `[propose]`
 
 ### Security model
 
-- `[deny]` applies automatically and needs no approval, because it can only tighten the sandbox.
+- `[deny]` applies automatically and needs no approval, because it can only tighten the sandbox. An entry that a later commit removes stays enforced until you confirm it; see [Removing a deny entry](#removing-a-deny-entry).
 - `[propose]` holds requested permissions and requires explicit approval via `cplt trust accept`. Approvals are additive: they can enable a feature such as `allow_docker = true`, never disable something CLI or global config set.
 - cplt reads the file from `git HEAD`, the committed state, so the agent cannot tamper with its own config mid-session.
 - An **uncommitted** `.cplt.toml` — untracked, gitignored, or edited but not committed — grants nothing, on both platforms, and the launch says so. Its `[deny]` keys still apply, and so does a `[propose]` key that only tightens (`gh_guard = true`, `git_push_prevention = true`), because those are `[deny]`-shaped and need no approval anywhere. A restriction needs no audit trail, and dropping it would remove something its author believed was in force; a relaxation needs one, and the commit is it. `--accept-repo-config` does not change this: it skips the prompt, not the commit.
@@ -1747,6 +1747,31 @@ The line prints once per change, shared by every checkout and worktree of the
 repository; `--verbose` prints it on every launch, and `--print-profile` every
 time. The key stays unapplied until you
 re-approve it.
+
+#### Removing a deny entry
+
+Each launch records the committed `[deny]` section in `~/.config/cplt/trust/`.
+If a later commit removes an entry, or the whole file, cplt keeps enforcing it
+and the launch names it. To release it:
+
+```bash
+cplt trust                                # Show what is still enforced
+cplt trust accept                         # List what stops being enforced, and confirm
+cplt trust revoke --all                   # The same when .cplt.toml is gone or does not parse
+```
+
+In a script there is no prompt, so add `--hash <hash>` with the hash
+`cplt trust` prints for that change.
+
+**After upgrading:** the first launch in an existing repository records its
+`[deny]` and prints nothing new. Nothing changes until a commit removes an
+entry. Entries removed before that launch were never recorded. A script that
+runs `cplt trust accept --all` or `cplt trust revoke --all` fails when that would
+release a recorded entry, until it passes the hash.
+
+A moved checkout or a second clone does not apply the record, but the launch
+names its entries. `cplt trust accept` moves the record there and keeps every
+entry. See [SECURITY.md](../SECURITY.md#recorded-deny-entries) for the limits.
 
 #### Reading trust state from a script
 
