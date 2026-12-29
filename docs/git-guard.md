@@ -153,10 +153,9 @@ or `http://` URL with `git ls-remote --symref <url> HEAD`. Any other push URL
 (a local path, `file://`, `git://`, non-GitHub ssh) is not asked, so pushes
 there are refused until `git remote set-head <remote> --auto` runs outside the
 sandbox (see [known impacts](known-impacts.md)). If a remote has several push URLs, they
-must all give the same answer. The answer is recorded in
-`refs/remotes/<remote>/HEAD`, as `git remote set-head <remote> <branch>` would
-have, so later launches, `cplt check exec` and `cplt doctor` read it locally
-and ask nothing. The remote is only asked when `protect_default_branch_only` is
+must all give the same answer. cplt does not write the
+answer to the repository, so it asks again at the next launch. To avoid that,
+run `git remote set-head <remote> --auto` once outside the sandbox. The remote is only asked when `protect_default_branch_only` is
 on. A default branch with a slash in it (`release/2026`) is
 compared whole, because that is how both sides arrive: the symref gives up only
 its `<remote>/` prefix, and the push argument is the branch name entire. `main`
