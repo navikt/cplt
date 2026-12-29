@@ -225,7 +225,7 @@ pub fn cplt_state_ancestor_grant(home: &Path, path: &Path) -> Option<PathBuf> {
 
 /// The scratch base, when `path` is that directory or inside it. Links and
 /// `..` are resolved first. Every session's scratch directory is in there, so
-/// no session may be given write access to it.
+/// no session may be granted access to it.
 #[must_use]
 pub fn scratch_base_grant(home: &Path, path: &Path) -> Option<PathBuf> {
     let base = crate::scratch::ScratchDir::base(home);
