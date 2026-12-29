@@ -312,11 +312,16 @@ fn profile_locked(
         &mut sb,
         &crate::sandbox::git_dir_path_pins(config, extra_git_dirs),
     );
-    emit_repo_hooks_denies(
-        &mut sb,
-        config.repo_hooks_dirs,
-        &writable_roots(&project_roots, config.extra_write),
+    // The git directories outside the roots are writable too.
+    let mut hooks_roots = writable_roots(&project_roots, config.extra_write);
+    hooks_roots.extend(
+        config
+            .git_common_dir
+            .into_iter()
+            .chain(extra_git_dirs.iter().map(PathBuf::as_path))
+            .map(|d| d.to_string_lossy().into_owned()),
     );
+    emit_repo_hooks_denies(&mut sb, config.repo_hooks_dirs, &hooks_roots);
     // Same reason, and the fix for the same bug one tree over: keeps the
     // agent's own auto-executing config unwritable even when a user
     // `allow.write` covers the whole config dir.

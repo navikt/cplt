@@ -5592,20 +5592,115 @@ finally:
         );
 
         // `doctor` gives the launch's answer.
+        for flags in [&["--use-bubblewrap"][..], &[]] {
+            let out = doctor_git_config_denied(&project, flags);
+            assert!(
+                out.contains("is a symbolic link on the way")
+                    && out.contains("the launch refuses to start")
+                    && !out.contains("falls back to Landlock")
+                    && !out.contains(".:"),
+                "{out}"
+            );
+        }
+    }
+
+    /// What `cplt doctor` prints for `project` with the git config read-only.
+    fn doctor_git_config_denied(project: &Path, flags: &[&str]) -> String {
         let home = home_outside_tmp(".cplt-e2e-gitconfig-doctor-");
         let cfg = home.path().join("cplt.toml");
         fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
         let out = cplt_cmd()
-            .args(["--agent", "shell", "--use-bubblewrap", "--project-dir"])
-            .arg(&project)
+            .args(["--agent", "shell"])
+            .args(flags)
+            .arg("--project-dir")
+            .arg(project)
             .arg("doctor")
             .env("HOME", home.path())
             .env("CPLT_CONFIG", &cfg)
             .output()
             .unwrap();
-        let out = [out.stdout, out.stderr].concat();
-        let out = String::from_utf8_lossy(&out);
-        assert!(out.contains("is a symbolic link on the way"), "{out}");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    }
+
+    /// A `.git/worktrees` cplt cannot list refuses the launch while the git
+    /// config is read-only, in a nested repository too, and `--print-profile`
+    /// and `doctor` say the same. With the key on it starts.
+    #[test]
+    fn bwrap_refuses_a_worktrees_directory_it_cannot_list() {
+        require_bwrap!();
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |dir: &Path, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "--quiet"]);
+        let nested = project.join("nested");
+        fs::create_dir(&nested).unwrap();
+        git_ok(&nested, &["init", "--quiet"]);
+        for repo in [&project, &nested] {
+            let list = repo.join(".git/worktrees");
+            fs::create_dir(&list).unwrap();
+            mode(&list, 0o000);
+            let want = format!("could not list {}", list.display());
+            let launch = run_git_config_denied(&project, "echo RAN");
+            let home = home_outside_tmp(".cplt-e2e-gitconfig-home-");
+            let cfg = home.path().join("cplt.toml");
+            fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+            let print = run_sandboxed_home_with_flags_env(
+                &project,
+                home.path(),
+                &["--use-bubblewrap", "--print-profile"],
+                &[("CPLT_CONFIG", &cfg)],
+                "true",
+            );
+            for (code, stdout, stderr) in [launch, print] {
+                assert!(
+                    code != 0 && !stdout.contains("RAN") && stderr.contains(&want),
+                    "code: {code}, stdout: {stdout}, stderr: {stderr}"
+                );
+            }
+            let out = doctor_git_config_denied(&project, &[]);
+            assert!(
+                out.contains("could not list") && out.contains("the launch refuses to start"),
+                "{out}"
+            );
+            let (code, stdout, stderr) =
+                run_sandboxed_with_flags(&project, &["--use-bubblewrap"], "echo RAN");
+            assert!(
+                code == 0 && stdout.contains("RAN"),
+                "code: {code}, stdout: {stdout}, stderr: {stderr}"
+            );
+            // As the message says.
+            mode(&list, 0o700);
+            let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+            assert!(
+                code == 0 && stdout.contains("RAN"),
+                "code: {code}, stdout: {stdout}, stderr: {stderr}"
+            );
+        }
+    }
+
+    /// A git directory the user owns but cannot write gets no `commondir`, so
+    /// the launch refuses and says what to do.
+    #[test]
+    fn bwrap_refuses_a_git_dir_it_cannot_create_commondir_in() {
+        require_bwrap!();
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "--quiet"]);
+        let git_dir = project.join(".git");
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            code != 0
+                && !stdout.contains("RAN")
+                && stderr.contains("could not create")
+                && stderr.contains("Make that directory writable for you"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
     }
 
     /// `commondir` names the directory git takes hooks and config from. With

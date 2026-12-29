@@ -1751,28 +1751,24 @@ const GIT_HOOK_NAMES: &[&str] = &[
     "update",
 ];
 
-/// Each `<gitdir>/hooks` that is a symlink, with its git directory, for the
-/// repository every root is in (git searches parent directories too).
+/// Each `<gitdir>/hooks` that is a symlink, with its git directory, for every
+/// root and every directory above one. Not only the nearest: git skips a `.git`
+/// it does not accept as a repository and searches on.
 fn linked_git_hooks(roots: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
-    for root in roots {
-        let git_dirs = root
-            .ancestors()
-            .map(git_dirs_on_disk)
-            .find(|dirs| !dirs.is_empty())
-            .unwrap_or_default();
-        for git_dir in git_dirs {
-            let hooks = git_dir.join("hooks");
-            if hooks.is_symlink() && !found.iter().any(|(h, _)| *h == hooks) {
-                found.push((hooks, git_dir));
-            }
+    let mut seen = std::collections::HashSet::new();
+    let above = roots.iter().flat_map(|r| r.ancestors());
+    for git_dir in above.filter(|d| seen.insert(*d)).flat_map(git_dirs_on_disk) {
+        let hooks = git_dir.join("hooks");
+        if hooks.is_symlink() && !found.iter().any(|(h, _)| *h == hooks) {
+            found.push((hooks, git_dir));
         }
     }
     found
 }
 
-/// Add what the hooks directory `hooks` leads to: each symlink on the way that
-/// is inside `within`, so none can be re-pointed, and the directory at the end,
+/// Add what the hooks directory `hooks` leads to: each symlink on the way,
+/// wherever it is, so none can be re-pointed, and the directory at the end,
 /// which may not exist yet. A directory that holds one of `within` cannot be
 /// denied as a whole without stopping all work there, so its hook files are.
 /// A path no rule can name is left out with a warning: the launch works
@@ -1786,7 +1782,6 @@ fn push_linked_hooks(dirs: &mut Vec<PathBuf>, hooks: &Path, within: &[&Path]) {
             let parent = crate::config::canonicalize_deepest(link.parent()?);
             Some(parent.join(link.file_name()?))
         })
-        .filter(|link| inside(link))
         .collect();
     let target = crate::config::canonicalize_deepest(hooks);
     if within.iter().any(|r| r.starts_with(&target)) {

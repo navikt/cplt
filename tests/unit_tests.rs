@@ -7589,6 +7589,12 @@ fn repo_hooks_dirs_follows_linked_hooks_of_every_repository() {
         assert!(dirs.contains(&sub.join(name)), "{name}: {dirs:?}");
     }
 
+    // git does not take an empty `.git` for a repository.
+    std::fs::create_dir(sub.join(".git")).unwrap();
+    let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&sub));
+    assert!(dirs.contains(&sub.join("outer-hooks")), "{dirs:?}");
+    std::fs::remove_dir(sub.join(".git")).unwrap();
+
     let id = ["-c", "user.name=e", "-c", "user.email=e@example.com"];
     run(
         &root,
@@ -7598,6 +7604,15 @@ fn repo_hooks_dirs_follows_linked_hooks_of_every_repository() {
     let wt = root.join("wt");
     let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&wt));
     assert!(dirs.contains(&sub.join("outer-hooks")), "{dirs:?}");
+
+    // `core.hooksPath` through links in the shared git directory.
+    symlink(wt.join("h"), root.join(".git/m1")).unwrap();
+    symlink("m1", root.join(".git/m2")).unwrap();
+    set_hooks_path(&wt, root.join(".git/m2").to_str().unwrap());
+    let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&wt));
+    for path in [".git/m1", ".git/m2", "wt/h"] {
+        assert!(dirs.contains(&root.join(path)), "{path}: {dirs:?}");
+    }
 }
 
 /// Every link in a `core.hooksPath` chain is listed, not only the first.
