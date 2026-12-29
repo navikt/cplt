@@ -1114,36 +1114,22 @@ pub(crate) fn git_dir_path_pins(
     pins
 }
 
-/// Every directory entry on the way from each root to its git directory.
+/// Every directory entry on the way from each root to its git directory. The
+/// parent is resolved: a `.git` file can spell the root in another letter case,
+/// and callers compare with the root.
 fn git_dir_entries(roots: &[&Path]) -> Vec<PathBuf> {
     roots
         .iter()
         .flat_map(|root| crate::discover::git_dir_spellings(root))
         .flat_map(|path| resolution_entries(&path))
-        .flat_map(|entry| on_disk_names(&entry))
+        .map(|entry| {
+            let parent = entry.parent().and_then(|p| p.canonicalize().ok());
+            match (parent, entry.file_name()) {
+                (Some(parent), Some(name)) => parent.join(name),
+                _ => entry,
+            }
+        })
         .collect()
-}
-
-/// `entry` as the file system stores it. On a case-insensitive volume a `.git`
-/// file can spell a name differently, and Seatbelt matches the stored one. A
-/// file or symlink is found by inode, which hard links share: all are returned.
-fn on_disk_names(entry: &Path) -> Vec<PathBuf> {
-    use std::os::unix::fs::{DirEntryExt, MetadataExt};
-    let stored = || {
-        let meta = entry.symlink_metadata().ok()?;
-        if meta.is_dir() {
-            return Some(vec![entry.canonicalize().ok()?]);
-        }
-        let parent = entry.parent()?.canonicalize().ok()?;
-        let names: Vec<PathBuf> = std::fs::read_dir(&parent)
-            .ok()?
-            .flatten()
-            .filter(|e| e.ino() == meta.ino())
-            .map(|e| parent.join(e.file_name()))
-            .collect();
-        (!names.is_empty()).then_some(names)
-    };
-    stored().unwrap_or_else(|| vec![entry.to_path_buf()])
 }
 
 /// Fail closed when a root's `core.hooksPath` could not be read: launching
@@ -7605,22 +7591,28 @@ mod tests {
         });
     }
 
-    /// On a case-insensitive volume the pin uses the stored name.
+    /// On a case-insensitive volume a `.git` file can spell the root itself in
+    /// another letter case.
     #[cfg(target_os = "macos")]
     #[test]
-    fn git_directory_pins_use_the_stored_name() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::create_dir(base.join("dir")).unwrap();
-        std::os::unix::fs::symlink("dir", base.join("link")).unwrap();
-        if !base.join("DIR").exists() {
-            return; // case-sensitive volume
-        }
-        assert_eq!(on_disk_names(&base.join("DIR")), [base.join("dir")]);
-        assert_eq!(on_disk_names(&base.join("LINK")), [base.join("link")]);
-        std::fs::hard_link(base.join("link"), base.join("a")).unwrap();
-        let names = on_disk_names(&base.join("LINK"));
-        assert!(names.contains(&base.join("link")), "{names:?}");
+    fn git_directory_pins_follow_a_root_in_another_letter_case() {
+        crate::with_env_lock_no_xdg(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let project = base.join("p");
+            std::fs::create_dir_all(project.join("r/gd")).unwrap();
+            if !base.join("P").exists() {
+                return; // case-sensitive volume
+            }
+            std::os::unix::fs::symlink("r", project.join("l")).unwrap();
+            let pointer = format!("gitdir: {}/P/l/gd\n", base.display());
+            std::fs::write(project.join(".git"), pointer).unwrap();
+            let config = SandboxConfig {
+                project_dir: &project,
+                ..test_config(&base, &[])
+            };
+            assert_eq!(git_pins(&config), ["p/.git", "p/l", "p/r", "p/r/gd"]);
+        });
     }
 
     /// Bubblewrap binds the directories; a link cannot be a mountpoint.
