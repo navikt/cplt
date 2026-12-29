@@ -982,9 +982,11 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
     // The scratch dir is the controlled alternative to /tmp for compile-then-exec
     // workflows (e.g. node-gyp, cargo). Execute is always allowed here regardless
     // of allow_tmp_exec, which controls only system temp dirs like /tmp.
+    // cplt just created the dir under a canonical path, so a link in it is
+    // never intended and must not decide what the grant covers.
     if let Some(dir) = config.scratch_dir {
         fs_rules.push(FsRule {
-            nofollow: false,
+            nofollow: true,
             path: dir.to_path_buf(),
             access: FsAccess {
                 read: true,
@@ -4768,7 +4770,7 @@ mod tests {
     fn scratch_dir_always_has_exec() {
         let project = PathBuf::from("/fake/user/project");
         let home = PathBuf::from("/fake/user");
-        let scratch = PathBuf::from("/fake/user/.cache/cplt/tmp/session-1");
+        let scratch = PathBuf::from("/fake/user/.cplt-scratch/session-1");
 
         // Scratch dir should always have exec, regardless of allow_tmp_exec.
         // The scratch dir is the controlled alternative to /tmp for
@@ -4789,6 +4791,11 @@ mod tests {
             rule.access.execute,
             "scratch dir should always have exec (independent of allow_tmp_exec)"
         );
+        assert!(rule.nofollow, "a link at the scratch dir must be refused");
+        let base = scratch.parent().unwrap();
+        for r in policy.fs_rules.iter().filter(|r| r.access.write) {
+            assert!(!base.starts_with(&r.path), "{} covers it", r.path.display());
+        }
     }
 
     #[test]

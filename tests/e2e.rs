@@ -4414,6 +4414,12 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             String::from_utf8_lossy(&out.stderr)
         );
 
+        // The scratch trees, the one older versions used included.
+        for base in [".cplt-scratch", "Library/Caches/cplt/tmp"] {
+            let out = set(&format!("~/{base}/list.txt"));
+            assert!(!out.status.success(), "~/{base} accepted");
+        }
+
         let out = set("./~/allowed-domains.txt");
         assert!(
             !out.status.success(),
@@ -15094,7 +15100,7 @@ paths = [
         }
 
         fn scratch_dirs(home: &Home) -> Vec<PathBuf> {
-            std::fs::read_dir(home.h.join("Library/Caches/cplt/tmp"))
+            std::fs::read_dir(cplt::scratch::ScratchDir::base(&home.h))
                 .map(|d| d.flatten().map(|e| e.path()).collect())
                 .unwrap_or_default()
         }

@@ -7356,7 +7356,7 @@ PY"#;
 
     /// Inspect-only paths create nothing on the host: `--print-profile` with a
     /// file deny mask names the placeholder in the would-be scratch dir, but
-    /// leaves that dir, which lives in the agent-writable cache, untouched,
+    /// leaves that dir untouched,
     /// including a link already sitting at the placeholder name.
     #[test]
     fn print_profile_leaves_would_be_scratch_untouched() {

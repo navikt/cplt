@@ -539,7 +539,7 @@ No effect on Linux."
     allow_browser: bool,
 
     /// Enable a per-session scratch directory for TMPDIR redirect (default).
-    /// Creates ~/.cache/cplt/tmp/{session}/ with write+exec permissions
+    /// Creates ~/.cplt-scratch/{session}/ with write+exec permissions
     /// and redirects TMPDIR/GOTMPDIR there. This lets tools like `go test`,
     /// `mise` inline tasks, and `node-gyp` work. cplt removes it on exit.
     #[arg(long)]
@@ -2621,6 +2621,8 @@ fn tilde(home: &Path, path: &Path) -> String {
 
 /// The short tool-dir line (#1314); `grant` names the key that would allow it.
 fn tool_dir_short(home: &Path, var: &str, path: &Path, grant: Option<&str>) -> String {
+    // A grant there would be refused, so the hint must not suggest one.
+    let grant = grant.filter(|_| sandbox::scratch_base_grant(home, path).is_none());
     let allow = grant.map_or(String::new(), |g| format!(" To allow it: add it to {g}."));
     format!(
         "Ignoring {var} ({}): no access added.{allow} Details: cplt --verbose",
@@ -5261,14 +5263,14 @@ fn start_proxy_if_enabled(
     // a named repository, the scratch dir and the system temp dirs are writable
     // too, and a list file in any of them is one the agent can rewrite between
     // reloads (#499 review).
-    let scratch_base = std::env::var("HOME")
-        .ok()
-        .map(|h| scratch::ScratchDir::base(Path::new(&h)));
+    let scratch_bases = std::env::var("HOME")
+        .map(|h| scratch::ScratchDir::all_bases(Path::new(&h)).to_vec())
+        .unwrap_or_default();
     let writable = sandbox::session_writable_roots(
         project_dir,
         named_roots,
         &resolved.allow_write,
-        scratch_base.as_deref(),
+        &scratch_bases,
     );
     for (key, file) in [
         ("proxy.allowed_domains", allowed_domains_file.as_ref()),
@@ -5992,7 +5994,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         &project_dir,
         &policy_roots,
         &resolved.allow_write,
-        Some(&scratch::ScratchDir::base(&home_dir)),
+        &scratch::ScratchDir::all_bases(&home_dir),
     );
     let mut mcp_found = match (mcp_status, resolved.mcp_broker) {
         (Some(_), _) => cplt::mcp_broker::load(
@@ -8151,8 +8153,8 @@ fn managed_layer_writable(
     repos: &[PathBuf],
     allow_write: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let scratch = scratch::ScratchDir::base(home);
-    let mut roots = sandbox::session_writable_roots(project, repos, allow_write, Some(&scratch));
+    let scratch = scratch::ScratchDir::all_bases(home);
+    let mut roots = sandbox::session_writable_roots(project, repos, allow_write, &scratch);
     // Named roots' separate git dirs are granted write too; on error the
     // launch refuses the roots anyway.
     roots.extend(sandbox::named_root_git_dirs(repos).unwrap_or_default());
@@ -8226,9 +8228,9 @@ fn session_writable_everywhere(
     allow_write: &[PathBuf],
     agent_dirs: &[agent::AgentDir],
 ) -> Vec<PathBuf> {
-    let scratch = scratch::ScratchDir::base(&probe.home_dir);
+    let scratch = scratch::ScratchDir::all_bases(&probe.home_dir);
     let mut roots =
-        sandbox::session_writable_roots(&probe.project_dir, repos, allow_write, Some(&scratch));
+        sandbox::session_writable_roots(&probe.project_dir, repos, allow_write, &scratch);
     roots.extend(cplt::sandbox::home_and_temp_writable_roots(
         &probe.home_dir,
         &probe.existing_home_tool_dirs,
@@ -8385,6 +8387,9 @@ impl HostProbe {
 /// The next step for a refused env tool dir: a copy-pasteable grant when the
 /// path passes the hint safety checks, otherwise "point it elsewhere".
 fn tool_dir_grant_fix(home: &Path, path: &Path, kind: &str, var: &str, roots: &[&Path]) -> String {
+    if let Some(base) = sandbox::scratch_base_grant(home, path) {
+        return format!("Point {var} at a directory outside {}.", base.display());
+    }
     // A read grant is offered only for a dir that looks like the SDK it names.
     let sdk_ok = kind != "read"
         || match var {
@@ -8728,7 +8733,7 @@ fn assemble_sandbox(
     // Inspect-only runs create nothing (#1198): they plan with the path a
     // session dir would get, so the printed policy matches a launch's.
     // The deny-mask placeholder goes only into a real session dir: the
-    // would-be path sits in the agent-writable cache.
+    // would-be path may not exist.
     let create_mask_placeholder = !opts.inspect_only || opts.live_probes;
     let would_be_scratch = (resolved.scratch_dir && opts.inspect_only)
         .then(|| scratch::ScratchDir::would_be(home_dir));
@@ -13452,7 +13457,7 @@ fn run_config_set_via(
                     Path::new("/nonexistent-project"),
                     &[],
                     &[],
-                    None,
+                    &[],
                 );
                 let tool_dirs: Vec<PathBuf> = sandbox::HOME_TOOL_DIRS
                     .iter()
@@ -13495,11 +13500,10 @@ fn run_config_set_via(
                     .collect()
             })
             .unwrap_or_default();
-        let scratch_base = std::env::var("HOME")
-            .ok()
-            .map(|h| scratch::ScratchDir::base(Path::new(&h)));
-        let writable =
-            sandbox::session_writable_roots(&project, &[], &grants, scratch_base.as_deref());
+        let scratch_bases = std::env::var("HOME")
+            .map(|h| scratch::ScratchDir::all_bases(Path::new(&h)).to_vec())
+            .unwrap_or_default();
+        let writable = sandbox::session_writable_roots(&project, &[], &grants, &scratch_bases);
         // Judge the path the launch will open: the loader expands a leading
         // `~/`, so a quoted `"~/.config/cplt/…"` must not read as `./~/…`.
         for val in values {
@@ -17959,13 +17963,13 @@ mod tests {
             Path::new("/src/project"),
             &[PathBuf::from("/src/model")],
             &[PathBuf::from("/src/granted")],
-            Some(Path::new("/home/u/.cache/cplt/tmp")),
+            &[PathBuf::from("/home/u/.cplt-scratch")],
         );
         for expected in [
             "/src/project",
             "/src/model",
             "/src/granted",
-            "/home/u/.cache/cplt/tmp",
+            "/home/u/.cplt-scratch",
         ] {
             assert!(
                 roots.contains(&PathBuf::from(expected)),
@@ -20101,6 +20105,23 @@ mod tests {
         assert!(
             !tool_dir_grant_fix(&h, &work, "write", "GOCACHE", &[&proj]).contains("config set")
         );
+    }
+
+    /// A grant there is refused, so neither line may suggest one.
+    #[test]
+    fn tool_dir_in_the_scratch_base_gets_no_grant_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let cache = h.join(".cplt-scratch/s/go-build");
+        std::fs::create_dir_all(&cache).unwrap();
+        let other = h.join("go-build");
+        std::fs::create_dir_all(&other).unwrap();
+        let fix = |p: &Path| tool_dir_grant_fix(&h, p, "write", "GOCACHE", &[]);
+        let short = |p: &Path| tool_dir_short(&h, "GOCACHE", p, Some("allow.write"));
+        assert!(fix(&other).contains("config set") && short(&other).contains("allow.write"));
+        assert!(!fix(&cache).contains("config set"), "{}", fix(&cache));
+        assert!(fix(&cache).contains("outside"), "{}", fix(&cache));
+        assert!(!short(&cache).contains("allow.write"), "{}", short(&cache));
     }
 
     #[test]

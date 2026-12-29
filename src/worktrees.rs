@@ -498,8 +498,10 @@ fn is_stale_scratch_gitdir(raw: &str, home_dir: &Path) -> bool {
     let Ok(canonical_home) = std::fs::canonicalize(home_dir) else {
         return false;
     };
-    let scratch_base = crate::scratch::ScratchDir::base(&canonical_home);
-    let Ok(rel_to_scratch) = target.strip_prefix(&scratch_base) else {
+    let Some(rel_to_scratch) = crate::scratch::ScratchDir::all_bases(&canonical_home)
+        .iter()
+        .find_map(|base| target.strip_prefix(base).ok())
+    else {
         return false;
     };
     // Must sit inside a session/worktree subdir of scratch, not `<scratch_base>/.git`.
@@ -1931,6 +1933,12 @@ mod tests {
 
     #[test]
     fn a_dangling_worktree_under_cplt_scratch_is_reported_as_stale() {
+        for rel in crate::scratch::ScratchDir::all_bases(Path::new("")) {
+            dangling_worktree_is_stale(&rel);
+        }
+    }
+
+    fn dangling_worktree_is_stale(rel: &Path) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let main = base.join("main");
@@ -1944,7 +1952,7 @@ mod tests {
 
         let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let scratch = crate::scratch::ScratchDir::base(&home);
+        let scratch = home.join(rel);
         let session = scratch.join("5c2be000-0000-4000-8000-000000000001");
         std::fs::create_dir_all(&session).unwrap();
         let wt = session.join("opencode/native-plugin-spike");

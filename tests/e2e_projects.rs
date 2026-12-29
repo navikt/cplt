@@ -4275,7 +4275,7 @@ case "$CACHE" in
     unset|*/Library/Caches/go-build*|*/.cache/go-build)
         echo "RESULT:gocache_redirected:FAIL:GOCACHE=$CACHE"
         ;;
-    */cplt/tmp/*)
+    */.cplt-scratch/*)
         echo "RESULT:gocache_redirected:OK"
         ;;
     *)

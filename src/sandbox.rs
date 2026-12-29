@@ -37,7 +37,7 @@ mod bubblewrap;
 /// The bounded nested-repository walk, shared with the session-end `.git`
 /// check in `audit` (#576) so both look at the same set.
 pub(crate) use policy::{NESTED_SCAN_LIMIT, WalkExtras, has_dot_git_or_is_bare, repo_walk};
-pub use policy::{gh_config_dir, gh_data_dir};
+pub use policy::{gh_config_dir, gh_data_dir, scratch_base_grant};
 #[path = "sandbox_env.rs"]
 mod env;
 
@@ -905,7 +905,7 @@ pub fn prepare(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
 ///
 /// `create_mask_placeholder` says whether `config.scratch_dir` is a real
 /// session dir the deny-mask placeholder may be created in. Inspect-only runs
-/// pass a would-be path under the agent-writable cache, so only a launch or
+/// pass a would-be path that may not exist, so only a launch or
 /// `cplt check`'s live probes set it.
 pub fn prepare_with_pnpm_shadow(
     config: &SandboxConfig,
@@ -956,6 +956,7 @@ fn prepare_locked(
 ) -> Result<PreparedSandbox, String> {
     validate_playwright_socket_capability(config.playwright_socket_dir)?;
     validate_hard_denied_grants(config)?;
+    refuse_trees_in_scratch_base(config)?;
     validate_pnpm_tool_dirs(config)?;
     // No silent grants: an explicit grant on a login or autostart path wins
     // over the built-in protection, so say so.
@@ -1272,9 +1273,7 @@ fn validate_pnpm_tool_dirs(config: &SandboxConfig) -> Result<(), String> {
 ///   A linked entry's target is never created (see `prepare_impl`).
 /// - `~/.cache` itself sits in `$HOME`, which the sandbox cannot write, so
 ///   only the user can have linked it. It is refused under the same key, and
-///   otherwise its target must pass the same checks. The scratch directory,
-///   on by default, refuses a linked `~/.cache` on its own (`scratch::create`),
-///   so this only matters with `--no-scratch-dir`.
+///   otherwise its target must pass the same checks.
 ///
 /// Returns `(path as generated, canonical path)` for each grant, empty on
 /// macOS. Seatbelt matches the resolved path against rules on the literal
@@ -1739,7 +1738,7 @@ fn state_ancestor_refusal(what: &str, p: &Path, dir: &Path, home: &Path) -> Stri
             dir.display()
         )
     };
-    exposure_line(&format!("{what} {}", p.display()), dir, &remedy)
+    exposure_line(what, p, home, dir, &remedy)
 }
 
 /// The one warning line for a write grant at or above cplt's state dir. Warn,
@@ -1748,18 +1747,31 @@ fn state_ancestor_refusal(what: &str, p: &Path, dir: &Path, home: &Path) -> Stri
 /// pinned against rename); Landlock cannot deny below a granted tree, so on
 /// Linux the session ignores the managed layer and the parent quarantines what
 /// it adds to `managed.d` (see [`ManagedSnapshot`]).
-fn exposure_line(grant: &str, dir: &Path, remedy: &str) -> String {
+///
+/// The scratch base is named too when the grant covers it. It is not carved
+/// out: Landlock cannot, so the two platforms would differ.
+fn exposure_line(what: &str, p: &Path, home: &Path, dir: &Path, remedy: &str) -> String {
+    let grant = format!("{what} {}", p.display());
+    let scratch = if policy::covers_scratch_base(home, p) {
+        format!(
+            "It also makes {} writable, where every cplt session keeps its temporary \
+             files and guard wrappers. ",
+            crate::scratch::ScratchDir::base(home).display()
+        )
+    } else {
+        String::new()
+    };
     if cfg!(target_os = "macos") {
         format!(
             "{grant} covers cplt's state directory {}. The sandbox still denies writes \
-             there, but narrow the grant. {remedy}",
+             there, but narrow the grant. {scratch}{remedy}",
             dir.display()
         )
     } else {
         format!(
             "{grant} makes cplt's state directory {} writable in the sandbox, so this \
              session ignores the managed config and cplt quarantines anything it adds to \
-             managed.d. {remedy}",
+             managed.d. {scratch}{remedy}",
             dir.display()
         )
     }
@@ -1850,7 +1862,9 @@ pub fn state_ancestor_layers_warning(
                 .map(|(_, l)| layer_remedy(p, home, Some(*l)))
                 .collect();
             return Some(exposure_line(
-                &format!("allow.write {}", p.display()),
+                "allow.write",
+                p,
+                home,
                 &dir,
                 &remedies.join(" "),
             ));
@@ -1875,13 +1889,38 @@ pub fn state_ancestor_warning(
         .flatten()?;
     Some(if dir.starts_with(p) {
         exposure_line(
-            &format!("{key} {}", p.display()),
+            key,
+            p,
+            home_dir,
             &dir,
             &layer_remedy(p, home_dir, Some(layer)),
         )
     } else {
         state_ancestor_refusal(key, p, &dir, home_dir)
     })
+}
+
+fn scratch_base_refusal(what: &str, base: &Path, instead: &str) -> String {
+    format!(
+        "{what} is in cplt's scratch directory {}, which holds the temporary files of every \
+         session, so cplt does not make it writable. {instead}",
+        base.display()
+    )
+}
+
+/// Refuse a session whose project, or another tree it may write, is at or
+/// inside the scratch base. Grants are refused in [`validate_grant_path`].
+fn refuse_trees_in_scratch_base(config: &SandboxConfig) -> Result<(), String> {
+    for (tree, why) in writable_trees(config) {
+        if let Some(base) = policy::scratch_base_grant(config.home_dir, &tree) {
+            return Err(scratch_base_refusal(
+                &format!("{why} {}", tree.display()),
+                &base,
+                "Move it to a directory outside, or point cplt at another one.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse one grant that no launch can honour, with the reason.
@@ -1922,6 +1961,17 @@ pub fn validate_grant_path(key: &str, p: &Path, home_dir: &Path) -> Result<(), S
             "allow.write names {}: cplt does not allow explicit write grants for zsh caches. \
              Grant the rc file or ~/.cache instead.",
             p.display()
+        ));
+    }
+    // A socket grant writes the path too.
+    if matches!(key, "allow.write" | "allow.socket")
+        && let Some(base) = policy::scratch_base_grant(home_dir, p)
+    {
+        return Err(scratch_base_refusal(
+            &format!("{key} {}", p.display()),
+            &base,
+            "A session can already write its own directory there, $TMPDIR. To share files \
+             between sessions, grant a directory outside it.",
         ));
     }
     if let Some(dir) = policy::cplt_state_dir_grant(home_dir, p) {
@@ -2095,7 +2145,9 @@ pub(crate) fn refuse_policy_write_into_state(
         let found = writes().find(|r| overlaps_state(&r.path, state) && !temp(&r.path));
         return Ok(found.map(|r| {
             exposure_line(
-                &format!("The write grant on {}", r.path.display()),
+                "The write grant on",
+                &r.path,
+                config.home_dir,
                 state,
                 "Narrow the grant that covers it.",
             )
@@ -3029,12 +3081,12 @@ pub fn session_writable_roots(
     project_dir: &Path,
     named_roots: &[PathBuf],
     allow_write: &[PathBuf],
-    scratch_dir: Option<&Path>,
+    scratch_bases: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = vec![project_dir.to_path_buf()];
     roots.extend(named_roots.iter().cloned());
     roots.extend(allow_write.iter().cloned());
-    roots.extend(scratch_dir.map(Path::to_path_buf));
+    roots.extend(scratch_bases.iter().cloned());
     roots.extend(always_writable_roots());
     #[cfg(not(target_os = "macos"))]
     roots.push(PathBuf::from("/tmp"));
@@ -8862,10 +8914,12 @@ mod tests {
             },
             "the file mask must reach doctor's probe"
         );
-        assert!(
-            !home.join(".cache").exists(),
-            "the probe's scratch dir and the ancestors it made are removed"
-        );
+        for dir in [".cache", ".cplt-scratch"] {
+            assert!(
+                !home.join(dir).exists(),
+                "the probe removes the directories it made: {dir}"
+            );
+        }
     }
 
     /// #553: files are created only once Bubblewrap will wrap the run. With
@@ -9676,6 +9730,58 @@ mod tests {
         config.agent_dirs = &agent;
         let warn = keep_cplt_state_out_of_grants(&config).unwrap().unwrap();
         assert!(warn.contains("cplt's state directory"), "{warn}");
+    }
+
+    #[test]
+    fn a_write_grant_in_the_scratch_base_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let base = h.join(".cplt-scratch");
+        std::fs::create_dir_all(base.join("s")).unwrap();
+        std::fs::create_dir_all(h.join("work")).unwrap();
+        std::os::unix::fs::symlink(&base, h.join("link")).unwrap();
+        for p in [
+            base.clone(),
+            base.join("s"),
+            base.join("not-there-yet"),
+            h.join("link/s"),
+            h.join("work/../.cplt-scratch/s"),
+        ] {
+            for key in ["allow.write", "allow.socket"] {
+                let err = validate_grant_path(key, &p, &h).unwrap_err();
+                assert!(err.contains("scratch directory"), "{key} {p:?}: {err}");
+                assert!(err.contains("grant a directory outside"), "{err}");
+            }
+        }
+        assert!(validate_grant_path("allow.write", &h.join("work"), &h).is_ok());
+        assert!(validate_grant_path("allow.write", &h.join(".cplt-scratch-x"), &h).is_ok());
+    }
+
+    #[test]
+    fn a_project_in_the_scratch_base_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let project = h.join(".cplt-scratch/s/proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let link = h.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        for dir in [&project, &link] {
+            let mut config = test_config(&h, &[]);
+            config.project_dir = dir;
+            let err = prepare(&config).err().expect("must be refused");
+            assert!(err.contains("the project directory"), "{err}");
+            assert!(err.contains("scratch directory"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_grant_that_covers_the_scratch_base_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let warn = |p: &Path| state_ancestor_warning("allow.write", p, &h, GrantLayer::Global);
+        assert!(validate_grant_path("allow.write", &h, &h).is_ok());
+        assert!(warn(&h).unwrap().contains(".cplt-scratch writable"));
+        assert!(!warn(&h.join(".config")).unwrap().contains(".cplt-scratch"));
     }
 
     /// #1095 review: each source of a state-dir ancestor gets its own remedy,

@@ -697,7 +697,7 @@ Tools that compile then execute from `$TMPDIR` are **blocked by default**, becau
 | `cargo test`              | ✅ Works     | Rust builds in `target/`, not `$TMPDIR`                               |
 | `npm test` / `vitest`     | ✅ Works     | JavaScript runs via interpreter, not compiled to temp                 |
 
-**Fix:** the scratch dir is **on by default**. cplt creates `~/Library/Caches/cplt/tmp/{session-id}/` with `rwx` permissions, redirects `TMPDIR`, `TMP`, `TEMP`, and `GOTMPDIR` there, and cleans up on exit. Stale directories older than 24 hours are garbage-collected on startup.
+**Fix:** the scratch dir is **on by default**. cplt creates `~/.cplt-scratch/{session-id}/` with `rwx` permissions, redirects `TMPDIR`, `TMP`, `TEMP`, and `GOTMPDIR` there, and cleans up on exit. Stale directories older than 24 hours are garbage-collected on startup.
 
 **JVM note:** on macOS the JVM ignores `TMPDIR`. It reads `java.io.tmpdir` from `confstr(_CS_DARWIN_USER_TEMP_DIR)`, which always returns `/var/folders/...`. So cplt injects `-Djava.io.tmpdir=<scratch> -Djansi.tmpdir=<scratch> -Djava.rmi.server.hostname=localhost -Djava.net.preferIPv4Stack=true` via `JAVA_TOOL_OPTIONS`, which puts Maven Surefire forks, the Kotlin compiler daemon, and Jansi native lib extraction on the scratch dir. The RMI hostname flag keeps the Kotlin daemon's Java RMI traffic on `localhost`. The `preferIPv4Stack` flag forces pure IPv4 sockets, because Java's dual-stack IPv6 sockets produce IPv4-mapped addresses that SBPL cannot match, which breaks the sandbox's localhost filtering. Override with `--pass-env JAVA_TOOL_OPTIONS` if you need custom JVM flags. For inline mocking (MockK, Mockito, ByteBuddy), also add `--allow-jvm-attach`. See [JVM Attach API](#jvm-attach-api).
 
@@ -2267,13 +2267,45 @@ restore the git directory. If the directory is not a repository, remove the
 | A stale worktree, or a copied submodule, whose git directory outside the project is gone | Launches |
 | A folder below a parent with an empty or broken `.git` | Launches |
 
+## Scratch directories live in `~/.cplt-scratch`
+
+Session scratch directories are created in `~/.cplt-scratch` on macOS and
+Linux. Earlier versions used `~/Library/Caches/cplt/tmp` (macOS) and
+`~/.cache/cplt/tmp` (Linux). Nothing needs to be moved, and an older cplt can
+run at the same time. These setups may notice the change:
+
+- A script or ignore rule that names the old path needs the new one. Inside a
+  session, use `$TMPDIR`.
+- If `~/.cache` is on its own filesystem, scratch files now use space on the
+  filesystem that holds your home directory.
+- That filesystem must allow execution. If it is mounted `noexec`, the gh and
+  git guards **do not work**: cplt puts their wrappers in the scratch directory,
+  the shell skips a file it cannot execute, and `gh` and `git` run unguarded.
+  Build tools that run binaries from `$TMPDIR` fail too. cplt warns at launch
+  and starts anyway. To get the guards back, remove `noexec`, or mount a
+  filesystem that allows execution at `~/.cplt-scratch`, owned by you with mode
+  `0700`. `--no-scratch-dir` is not a workaround for this, since it turns the
+  guards off as well.
+- `--allow-write`, `allow.write`, `allow.socket` and `--project-dir` are refused
+  when they name `~/.cplt-scratch` or something in it, because it holds the
+  files of every session. A session can already write its own `$TMPDIR`; to
+  share files between sessions, grant a directory elsewhere. A grant that covers
+  the whole home directory still works, with a warning that it includes
+  `~/.cplt-scratch`.
+- If a gh or git guard is on and its wrapper cannot be written, for example
+  because the disk is full, cplt does not start.
+- cplt must be able to create `~/.cplt-scratch`. Where the top level of the home
+  directory is read-only, create it once with mode `0700`, or use
+  `--no-scratch-dir`.
+
 ## Scratch cleanup skipped when the cache path is a link
 
 At launch cplt deletes scratch directories older than 24 hours from
-`~/Library/Caches/cplt/tmp` (macOS) or `~/.cache/cplt/tmp` (Linux). If any
-part of that path below your home resolves somewhere else, for example a
-symlinked `~/Library/Caches`, cplt skips the cleanup and says so, rather than
-delete anything in the link's target. No action is needed; remove old
+`~/.cplt-scratch` and from the location earlier versions used
+(`~/Library/Caches/cplt/tmp` on macOS, `~/.cache/cplt/tmp` on Linux). If any
+part of such a path below your home resolves somewhere else, for example a
+symlinked `~/Library/Caches`, cplt skips the cleanup there and says so, rather
+than delete anything in the link's target. No action is needed; remove old
 directories there by hand if they take up space.
 
 ## Linux: symlinks at protected paths (behaviour change)
