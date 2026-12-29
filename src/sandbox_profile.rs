@@ -308,6 +308,10 @@ fn profile_locked(
         config.managed_worktree_root,
         config.deny_nested_git,
     );
+    emit_git_dir_path_pins(
+        &mut sb,
+        &crate::sandbox::git_dir_path_pins(config, extra_git_dirs),
+    );
     emit_repo_hooks_denies(
         &mut sb,
         config.repo_hooks_dirs,
@@ -1651,6 +1655,23 @@ const HOME_DENY_ROOTS: &[&str] = &[
     ".nuget",
     ".konan",
 ];
+
+/// Keep the names a git directory is reached through in place, as
+/// `emit_repo_hooks_denies` does above a hooks directory.
+fn emit_git_dir_path_pins(sb: &mut String, pins: &[PathBuf]) {
+    if pins.is_empty() {
+        return;
+    }
+    sbpl!(sb, ";; Names on the way to a git directory");
+    for pin in pins {
+        sbpl!(
+            sb,
+            "(deny file-write-unlink (literal \"{}\"))",
+            pin.display()
+        );
+    }
+    sbpl!(sb);
+}
 
 /// Write-deny every hooks directory a repository configures with
 /// `core.hooksPath`, as `<gitdir>/hooks` is: git runs hooks from there, outside
