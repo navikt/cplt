@@ -459,23 +459,18 @@ fn run_extraction_attempt(
 
     // Read the version copilot reported (printed during the same startup that
     // performs extraction).
-    let version = child_stdout.and_then(|mut out| {
+    let version = child_stdout.and_then(|out| {
         use std::io::Read;
-        if supervisor::active() {
-            use std::os::fd::AsRawFd;
-            // A descendant can outlive the reaped child with stdout still open.
-            supervisor::nonblocking(out.as_raw_fd()).ok()?;
-            let mut bytes = Vec::new();
-            if let Err(e) = out.take(64 * 1024).read_to_end(&mut bytes)
-                && e.kind() != std::io::ErrorKind::WouldBlock
-            {
-                return None;
-            }
-            return parse_copilot_version(std::str::from_utf8(&bytes).ok()?);
+        use std::os::fd::AsRawFd;
+        // A descendant can outlive the reaped child with stdout still open.
+        supervisor::nonblocking(out.as_raw_fd()).ok()?;
+        let mut bytes = Vec::new();
+        if let Err(e) = out.take(64 * 1024).read_to_end(&mut bytes)
+            && e.kind() != std::io::ErrorKind::WouldBlock
+        {
+            return None;
         }
-        let mut s = String::new();
-        out.read_to_string(&mut s).ok()?;
-        parse_copilot_version(&s)
+        parse_copilot_version(std::str::from_utf8(&bytes).ok()?)
     });
 
     // Final check after process exit
@@ -889,15 +884,21 @@ mod copilot_extraction_tests {
     fn supervised_extraction_does_not_wait_for_descendant_stdout() {
         supervised_test(
             "supervised_extraction_does_not_wait_for_descendant_stdout",
-            |_writer| {
-                let f = fixture("held-stdout", "/bin/sleep 5 &\nprintf '0.0.123\\n'");
-                let start = std::time::Instant::now();
-                let attempt =
-                    run_extraction_attempt(&f.bin, &f.pkg, &f.project, &HashSet::new()).unwrap();
-                assert_eq!(attempt.version.as_deref(), Some("0.0.123"));
-                assert!(start.elapsed() < std::time::Duration::from_secs(4));
-            },
+            |_writer| descendant_stdout("supervised-held-stdout"),
         );
+    }
+
+    fn descendant_stdout(name: &str) {
+        let f = fixture(name, "/bin/sleep 5 &\nprintf '0.0.123\\n'");
+        let start = std::time::Instant::now();
+        let attempt = run_extraction_attempt(&f.bin, &f.pkg, &f.project, &HashSet::new()).unwrap();
+        assert_eq!(attempt.version.as_deref(), Some("0.0.123"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn extraction_does_not_wait_for_descendant_stdout() {
+        descendant_stdout("held-stdout");
     }
 
     #[test]

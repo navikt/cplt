@@ -115,6 +115,7 @@ set.
 - `tests/e2e_projects.rs` e2e tests with realistic project scaffolding
 - `tests/e2e_guards.rs` gh and git guard e2e tests
 - `tests/e2e_git_hardening.rs` parent-side git invocation hardening
+- `tests/early_stop.rs` TERM and HUP before the agent starts: cleanup and exit status
 - `SECURITY.md` threat model, defense layers, honest gaps
 
 ## Test strategy
