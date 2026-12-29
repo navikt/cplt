@@ -1910,12 +1910,25 @@ fn prompt_confirm(auto_yes: bool, quiet: bool, agent: cplt::agent::Agent) -> Res
         );
     }
 
-    use std::io::BufRead;
-    let mut reader = std::io::BufReader::new(tty);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return Err("Failed to read confirmation input".to_string());
-    }
+    // TERM and HUP are caught here, and the read restarts after a caught signal
+    // (SA_RESTART), so it runs in a thread while this one watches for a stop.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let read = std::io::BufReader::new(tty).read_line(&mut line);
+        let _ = tx.send(read.map(|_| line));
+    });
+    let line = loop {
+        cplt::supervisor::checkpoint().map_err(|e| e.to_string())?;
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(Ok(line)) => break line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Failed to read confirmation input".to_string());
+            }
+        }
+    };
 
     let answer = line.trim().to_lowercase();
     if answer == "y" || answer == "yes" {
@@ -5902,6 +5915,10 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         cli.project_dir = Some(n.path.clone());
     }
 
+    if !cli.print_profile && mcp_status.is_none() {
+        sandbox::install_signal_forwarding();
+    }
+
     // Resolve config, paths, and agent
     let ResolvedContext {
         mut resolved,
@@ -6479,6 +6496,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         copilot_extract::ensure_copilot_extracted(&agent_bin, &home_dir, &project_dir)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
+    cplt::supervisor::checkpoint()?;
 
     // Persistent layer of the sandbox brief (issue #148). Deliberately the
     // last setup step before launch: every early return above (--print-profile,
@@ -6772,6 +6790,9 @@ fn main() -> ExitCode {
         }
         None => (false, false, run(Cli::parse_from(args))),
     };
+    if !supervised {
+        sandbox::reraise_early_stop();
+    }
     // A path that never reached a validated state dir (doctor, an early
     // error) still prints its queued notices, without touching state.
     flush_notices(Path::new(""), Path::new(""), false);
@@ -9812,6 +9833,10 @@ fn run_exec_command(
              Usage: cplt exec -- <cmd> [args...]\n\
              Or:    cplt exec -c \"cmd && cmd\""
         );
+    }
+
+    if !cli.print_profile {
+        sandbox::install_signal_forwarding();
     }
 
     let requested_path = if shell_cmd.is_none() {

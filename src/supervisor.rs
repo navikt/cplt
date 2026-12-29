@@ -270,7 +270,11 @@ pub fn spawn_setup_child(cmd: &mut std::process::Command) -> io::Result<Child> {
 }
 
 fn cancelled() -> io::Error {
-    io::Error::other("supervised launch cancelled")
+    io::Error::other(if active() {
+        "supervised launch cancelled"
+    } else {
+        "launch cancelled"
+    })
 }
 
 pub fn stop_exit_code() -> Option<u8> {
@@ -282,8 +286,9 @@ pub fn stop_exit_code() -> Option<u8> {
     }
 }
 
+/// Err once a stop has cancelled the launch, supervised or not.
 pub fn checkpoint() -> io::Result<()> {
-    if cause() == 0 {
+    if crate::sandbox::stop_exit_code().is_none() {
         Ok(())
     } else {
         Err(cancelled())
