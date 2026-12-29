@@ -4414,9 +4414,10 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             String::from_utf8_lossy(&out.stderr)
         );
 
-        for base in cplt::scratch::ScratchDir::all_bases(&fake_home) {
-            let out = set(base.join("list.txt").to_str().unwrap());
-            assert!(!out.status.success(), "{} accepted", base.display());
+        // The scratch trees, the one older versions used included.
+        for base in [".cplt-scratch", "Library/Caches/cplt/tmp"] {
+            let out = set(&format!("~/{base}/list.txt"));
+            assert!(!out.status.success(), "~/{base} accepted");
         }
 
         let out = set("./~/allowed-domains.txt");
