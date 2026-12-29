@@ -535,10 +535,13 @@ pub fn repo_config_state(project_dir: &Path) -> RepoConfigState {
         if !in_working_tree {
             return RepoConfigState::CommittedButNotAFile;
         }
-        if git_succeeds(
+        // Output, not `--quiet`: a changed timestamp alone is not drift.
+        if crate::git::output(
             project_dir,
-            &["diff", "--quiet", "HEAD", "--", REPO_CONFIG_FILE],
-        ) {
+            &["diff", "--numstat", "HEAD", "--", REPO_CONFIG_FILE],
+        )
+        .is_some_and(|o| o.status.success() && o.stdout.is_empty())
+        {
             return RepoConfigState::Committed;
         }
         return RepoConfigState::Drifted;
@@ -599,7 +602,7 @@ pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
 ///
 /// Returns `false` when [`crate::git::command`] refuses the invocation — the
 /// repository defines a content filter git would execute in the parent (#210).
-/// For the `diff --quiet` caller that means `Drifted` is reported without the
+/// The drift check calls it directly; for that caller a refusal means `Drifted` is reported without the
 /// working tree having been compared. Note this does NOT stop the config being
 /// applied: [`load_repo_config`] reads it from the object store with
 /// `cat-file`, which cannot reach a filter and is never refused. What it does
@@ -2007,6 +2010,54 @@ paths = [".env", "certs/server.pem", "~/secrets", "apps/web/.env.local"]
             move || repo_config_state(&path),
         );
         assert_eq!(state, RepoConfigState::NotAGitRepo { has_file: true });
+    }
+
+    /// Commits a config, then moves its timestamp back without changing it.
+    fn commit_config_with_an_old_timestamp(path: &Path) {
+        git_in(path, &["init", "-q"]);
+        let file = path.join(REPO_CONFIG_FILE);
+        std::fs::write(&file, "[deny]\npaths = [\"secrets\"]\n").expect("write config");
+        git_in(path, &["add", REPO_CONFIG_FILE]);
+        git_in(path, &["commit", "-qm", "cfg"]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(old))
+            .expect("set timestamp");
+    }
+
+    /// A changed timestamp alone must not make a parent-side diff write to the
+    /// user's repository.
+    #[test]
+    fn diff_leaves_the_index_alone_when_only_a_timestamp_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        commit_config_with_an_old_timestamp(&path);
+        let index = path.join(".git/index");
+        let before = std::fs::read(&index).expect("index");
+        for args in [
+            &["diff", "--numstat", "-z", "--no-renames", "HEAD"][..],
+            &["diff", "--numstat", "HEAD", "--", REPO_CONFIG_FILE][..],
+        ] {
+            let out = crate::git::output(&path, args).expect("git runs");
+            assert!(out.status.success(), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert!(
+                std::fs::read(&index).expect("index") == before,
+                "{args:?} rewrote the index"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_timestamp_alone_is_not_drift() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        commit_config_with_an_old_timestamp(&path);
+        assert_eq!(repo_config_state(&path), RepoConfigState::Committed);
+        std::fs::write(path.join(REPO_CONFIG_FILE), "[deny]\npaths = []\n").expect("write");
+        assert_eq!(repo_config_state(&path), RepoConfigState::Drifted);
     }
 
     fn init_committed_deny_repo(working_tree_replacement: Option<&str>) -> tempfile::TempDir {

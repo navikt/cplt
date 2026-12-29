@@ -39,7 +39,7 @@
 //!
 //! Measured against git 2.55 for exactly the subcommands cplt runs
 //! (`rev-parse`, `cat-file`, `config`, `remote`, `status --porcelain`,
-//! `diff --numstat`, `diff --quiet`):
+//! `diff --numstat`, and `diff --quiet`, which it no longer runs):
 //!
 //! | key | executed by | handled by |
 //! |---|---|---|
@@ -105,7 +105,7 @@
 //!   accepted permissions keep applying.
 //! - **The audit degrades** to [`crate::audit::AuditReport::Incomplete`].
 //! - **The drift state degrades.** `repo_config::repo_config_state` answers
-//!   `Committed` vs `Drifted` with `git diff --quiet`, which is refused, so a
+//!   `Committed` vs `Drifted` with `git diff --numstat`, which is refused, so a
 //!   modified-looking `Drifted` is reported. That is only a message in most
 //!   places, but `cplt trust accept` approves nothing but `Committed`, so the
 //!   one-time interactive accept is blocked in such a repo — with an error the
@@ -526,6 +526,14 @@ pub const CONFIG_OVERRIDES: &[(&str, &str, &str)] = &[
          ignore setting beats this key, so insert_hardening_flags passes it \
          as a flag too. Cost: submodule \
          dirtiness is omitted from parent-side status/diff.",
+    ),
+    (
+        "diff.autoRefreshIndex",
+        "false",
+        "Keeps git diff from rewriting the index of the user's repository when \
+         only a file's timestamp changed. Cost: such a file is compared again \
+         on the next diff, and diff --quiet may report it as changed, so \
+         callers read the --numstat output instead.",
     ),
     (
         "status.submodulesummary",
@@ -1655,6 +1663,7 @@ mod tests {
             ("gpg.program", "false"),
             ("submodule.recurse", "false"),
             ("diff.ignoreSubmodules", "all"),
+            ("diff.autoRefreshIndex", "false"),
             ("status.submodulesummary", "0"),
         ];
         let actual: Vec<(&str, &str)> = CONFIG_OVERRIDES.iter().map(|(k, v, _)| (*k, *v)).collect();

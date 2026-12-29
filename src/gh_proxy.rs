@@ -8219,9 +8219,8 @@ fn capture_repo_facts_for(real_git: &Path, project_dir: &Path, remotes: &[String
 /// does not answer in time the remote stays absent and the guard fails closed
 /// exactly as before.
 ///
-/// The answer is recorded as `refs/remotes/<remote>/HEAD`, as set-head would
-/// have, so later launches, `check exec` and `doctor` read it locally and ask
-/// nothing.
+/// The answer lasts for this process only: a launch reads the repository and
+/// does not write to it. `git remote set-head` records it for good.
 ///
 /// Separate from [`capture_repo_facts`] so the unit tests that build it for a
 /// fake `github.com/o/o` remote never go to the network. `ask_remote` is
@@ -8293,7 +8292,6 @@ fn capture_launch_facts(
         if !answers.all(|a| a.as_deref() == Some(branch.as_str())) {
             continue;
         }
-        record_remote_head(project_dir, &remote, &branch);
         facts.default_branches.insert(remote, branch);
     }
     (facts, has_remotes)
@@ -8363,17 +8361,6 @@ pub fn session_repo_facts(
         .map(|dir| launch_repo_facts(git, dir, ask_remote).0)
         .collect();
     (facts, has_remotes)
-}
-
-/// Write `refs/remotes/<remote>/HEAD` -> `refs/remotes/<remote>/<branch>`, what
-/// `git remote set-head <remote> <branch>` records. `symbolic-ref` accepts the
-/// target before a fetch has created it, which set-head does not, and
-/// [`resolve_default_branch`] reads it back either way. Through
-/// [`crate::git::command`], so no repository hook runs in the parent.
-fn record_remote_head(project_dir: &Path, remote: &str, branch: &str) {
-    let head = format!("refs/remotes/{remote}/HEAD");
-    let target = format!("refs/remotes/{remote}/{branch}");
-    let _ = crate::git::output(project_dir, &["symbolic-ref", &head, &target]);
 }
 
 /// `default_branch` of `owner/name` from the GitHub API, via the trusted `gh`.
@@ -16222,17 +16209,24 @@ mod tests {
             "the remote's default branch must stay refused"
         );
 
-        // The answer is recorded as set-head would have, so the next launch
-        // reads it locally and contacts nothing: a listener standing in for
-        // the remote sees no connection.
-        assert_eq!(
-            capture_repo_facts(&git, &repo)
-                .default_branches
-                .get("origin")
-                .map(String::as_str),
-            Some("trunk"),
-            "the answer must be recorded in refs/remotes/origin/HEAD"
+        // A launch does not write to the repository.
+        assert!(
+            capture_repo_facts(&git, &repo).default_branches.is_empty(),
+            "the answer must not be recorded in refs/remotes/origin/HEAD"
         );
+
+        // Once the user has recorded it, a launch reads it locally and
+        // contacts nothing: a listener standing in for the remote sees no
+        // connection.
+        assert!(run_in(
+            &git,
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk"
+            ],
+        ));
         let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         quiet.set_nonblocking(true).unwrap();
         let quiet_url = format!("http://{}/o.git", quiet.local_addr().unwrap());
@@ -16248,18 +16242,15 @@ mod tests {
         );
         assert!(
             quiet.accept().is_err(),
-            "the second launch must ask nothing"
+            "a launch with a recorded default branch must ask nothing"
         );
-        let unset = |repo: &Path| {
-            assert!(run_in(
-                &git,
-                repo,
-                &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
-            ));
-        };
 
         // A policy that does not need the default branch asks nothing either.
-        unset(&repo);
+        assert!(run_in(
+            &git,
+            &repo,
+            &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+        ));
         let facts = capture_repo_facts_at_launch(&git, &repo, false);
         assert!(facts.default_branches.is_empty());
         assert!(
@@ -16289,7 +16280,6 @@ mod tests {
             Some("develop"),
             "the push URL's default branch must be the one baked"
         );
-        unset(&repo);
         assert!(run_in(
             &git,
             &repo,
