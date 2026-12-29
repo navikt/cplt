@@ -297,8 +297,10 @@ impl LinkFix {
                  `git worktree repair` in this repository. Do not prune: that drops the worktree"
             }
             Self::Unregistered => {
-                "Directory whose worktree is no longer registered: copy out any work you want \
-                 to keep, then delete the directory"
+                "Directory whose worktree is no longer registered: in this repository, run \
+                 `git worktree list` first. If the directory is listed, keep it and run \
+                 `git worktree repair`. If it is not, copy out any work you want to keep, \
+                 then delete the directory"
             }
             Self::NestedRepository => {
                 "Repository, clone or submodule inside the root: move its directory out of the \
@@ -2777,6 +2779,16 @@ mod tests {
         .unwrap();
         let err = m.refused_and_followed();
         assert!(err.starts_with("stale worktree"), "{err}");
+        m.assert_done();
+    }
+
+    #[test]
+    fn advice_for_a_live_worktree_with_a_wrong_pointer_keeps_it() {
+        let Some(m) = Mixed::new(true) else { return };
+        let wrong = format!("gitdir: {}\n", m.admin("nosuch").display());
+        std::fs::write(m.live.join(".git"), wrong).unwrap();
+        let err = m.refused_and_followed();
+        assert!(err.contains("If the directory is listed, keep it"), "{err}");
         m.assert_done();
     }
 

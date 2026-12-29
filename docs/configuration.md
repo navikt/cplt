@@ -732,7 +732,7 @@ What you get:
   | --- | --- |
   | Worktree directory that cplt cannot find | Fix every other finding first, then follow the steps below |
   | Worktree directory without its `.git` file | `git worktree repair`; pruning would drop the worktree |
-  | Directory whose worktree is no longer registered | Copy out work you want to keep, then delete the directory |
+  | Directory whose worktree is no longer registered | In the repository, run `git worktree list` first. If the directory is listed, keep it and run `git worktree repair`. If not, copy out work you want to keep, then delete the directory |
   | Nested repository, clone or submodule | Move it out of the root. Do not delete it: it can hold work that exists nowhere else |
   | Symlink that leads out of its worktree | Remove the link (`rm <link>`), or point it inside the worktree |
   | `commondir` that does not read `../..` | Replace the file with one that holds that line |
