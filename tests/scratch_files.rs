@@ -7,6 +7,15 @@ use common::{cplt_cmd_at, git_ok, sandbox_usable, temp_repo};
 use std::path::Path;
 use std::process::Output;
 
+/// Without Bubblewrap a launch uses Landlock alone, which is enough here.
+fn can_launch() -> bool {
+    #[cfg(target_os = "linux")]
+    if cplt::sandbox::available_abi_version().is_some() {
+        return true;
+    }
+    sandbox_usable()
+}
+
 /// Launch a shell session that prints RAN, with new directories read-only:
 /// `{scratch}/bin` can then be created but not written.
 fn launch_with_read_only_dirs(flags: &[&str]) -> Output {
@@ -21,7 +30,7 @@ fn launch_with_read_only_dirs(flags: &[&str]) -> Output {
             "https://github.com/navikt/cplt"
         ]
     ));
-    let out = launch(home.path(), repo.path(), "umask 0300; exec \"$@\"", flags);
+    let out = launch(home.path(), repo.path(), "umask 0200; exec \"$@\"", flags);
     // So the temp home can be deleted.
     let _ = cplt_cmd_at(Path::new("/bin/chmod"))
         .args(["-R", "u+rwx"])
@@ -62,7 +71,7 @@ fn text(out: &Output) -> (String, String) {
 
 #[test]
 fn a_guard_that_cannot_be_written_stops_the_launch() {
-    if !sandbox_usable() {
+    if !can_launch() {
         return;
     }
     for (flag, guard) in [("--no-git-guard", "gh"), ("--no-gh-guard", "git")] {
@@ -79,7 +88,7 @@ fn a_guard_that_cannot_be_written_stops_the_launch() {
 
 #[test]
 fn helpers_that_cannot_be_written_only_warn() {
-    if !sandbox_usable() {
+    if !can_launch() {
         return;
     }
     let out = launch_with_read_only_dirs(&["--no-gh-guard", "--no-git-guard"]);
@@ -89,6 +98,8 @@ fn helpers_that_cannot_be_written_only_warn() {
         stderr.contains("hint for a failed git push will not be shown"),
         "{stderr}"
     );
+    // The broker, and so its shims, are off by default on Linux.
+    #[cfg(target_os = "macos")]
     assert!(
         stderr.contains("MCP login links will not open in the browser in this session"),
         "{stderr}"
@@ -102,7 +113,7 @@ fn helpers_that_cannot_be_written_only_warn() {
 fn a_noexec_home_warns_that_the_guards_do_not_work() {
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c"/dev/shm".as_ptr(), &raw mut fs) };
-    if !sandbox_usable() || rc != 0 || fs.f_flag & libc::ST_NOEXEC == 0 {
+    if !can_launch() || rc != 0 || fs.f_flag & libc::ST_NOEXEC == 0 {
         eprintln!("skipped: /dev/shm is not mounted noexec");
         return;
     }
