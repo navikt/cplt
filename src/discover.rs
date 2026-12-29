@@ -1850,8 +1850,14 @@ fn try_git_dir_of_with(
     cmd: Option<std::process::Command>,
     dir: &Path,
 ) -> Result<Option<(PathBuf, bool)>, String> {
+    // git exits the same way for "no repository here" and for a repository it
+    // cannot read, so the files on disk decide which it is.
+    let unanswered = || match gitdir_without_git_ancestors(dir) {
+        Some(found) => Ok(Some((found, false))),
+        None => unresolved_dot_git(dir).map_or(Ok(None), Err),
+    };
     let Some(cmd) = cmd else {
-        // No trusted git on this machine. Before this fallback existed, that
+        // No trusted git on this machine, or one that could not be confined. Before this fallback existed, that
         // returned `None` and every gitdir-derived deny for a worktree, bare,
         // or separate-gitdir repo silently vanished — the fail-open the doc
         // comment above warns about, now reachable on an ordinary machine
@@ -1860,7 +1866,7 @@ fn try_git_dir_of_with(
         // Reading `<dir>/.git` and bare-repo metadata via `lstat` / `O_NONBLOCK`
         // recovers all layouts without running anything and is not a
         // PATH-hijack surface.
-        return Ok(gitdir_without_git_ancestors(dir).map(|found| (found, false)));
+        return unanswered();
     };
     let output = match crate::git::output_bounded(cmd, crate::git::GIT_TIMEOUT) {
         Ok(output) => output,
@@ -1878,12 +1884,6 @@ fn try_git_dir_of_with(
                     format!("failed to resolve git directory for {}: {e}", dir.display())
                 });
         }
-    };
-    // git exits the same way for "no repository here" and for a repository it
-    // cannot read, so the files on disk decide which it is.
-    let unanswered = || match gitdir_without_git_ancestors(dir) {
-        Some(found) => Ok(Some((found, false))),
-        None => unresolved_dot_git(dir).map_or(Ok(None), Err),
     };
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || raw.is_empty() {
@@ -4189,6 +4189,8 @@ mod wsl_tool_report_tests {
                 let err = try_git_dir_of(&d).expect_err(name);
                 assert!(err.contains("does not lead to a git directory"), "{err}");
                 assert!(err.contains("Outside the sandbox"), "{err}");
+                let unconfined = crate::git::tests::without_confinement(|| try_git_dir_of(&d));
+                assert!(unconfined.is_err(), "{name}: {unconfined:?}");
                 assert_eq!(try_git_dir_of(&d.join("sub")), Ok(None), "below {name}");
             }
             let fifo = dir("fifo");

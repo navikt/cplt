@@ -54,7 +54,7 @@ pub fn refuse_unsupported_os(os: &str) -> Result<(), String> {
 pub fn repository_common_dir(project_dir: &Path) -> Result<Option<PathBuf>, String> {
     let run = |arg: &str| -> Result<Option<PathBuf>, String> {
         let cmd = crate::git::command(project_dir, &["rev-parse", arg])
-            .ok_or("no trusted git binary to identify the repository")?;
+            .ok_or("found no git that cplt can run to identify the repository")?;
         let out = crate::git::output_bounded(cmd, crate::git::GIT_TIMEOUT)
             .map_err(|e| format!("cannot run git: {e}"))?;
         if !out.status.success() {
