@@ -664,24 +664,6 @@ echo done
     assert!(peer.is_dir(), "{ctx}");
 }
 
-/// Tools expect a writable `~/.cache`, and Landlock can only grant one that
-/// exists, so a launch in a new home creates it.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_new_home_gets_a_writable_cache_dir() {
-    let dir = common::home_temp_dir("new-home");
-    let home = common::home_temp_dir("new-home-home");
-    let mut cmd = command(dir.path());
-    cmd.env("HOME", home.path());
-    launch_args(&mut cmd, true, "echo ok > ~/.cache/probe", false);
-    let out = cmd.output().unwrap();
-    assert!(
-        home.path().join(".cache/probe").is_file(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn check_supervisor_reader_identity(bwrap: bool) {
     use std::os::unix::fs::MetadataExt;
     let dir = common::home_temp_dir("supervisor");

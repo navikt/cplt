@@ -8685,11 +8685,6 @@ fn assemble_sandbox(
         // GC stale scratch dirs from previous sessions (best-effort)
         scratch::ScratchDir::gc_stale(home_dir);
 
-        // Its Landlock grant needs an existing directory, so a new home gets
-        // one here. Best effort: tools fail on their own without it.
-        #[cfg(not(target_os = "macos"))]
-        let _ = std::fs::create_dir_all(home_dir.join(".cache"));
-
         match scratch::ScratchDir::create(home_dir) {
             Ok(s) => Some(s),
             Err(e) => bail!("Cannot create scratch dir: {e}"),

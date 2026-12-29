@@ -1311,6 +1311,12 @@ impl ScratchDir {
     pub fn create(home_dir: &Path) -> Result<Self, String> {
         let base = home_dir.join(SCRATCH_BASE);
 
+        // Bubblewrap binds only directories that exist when its arguments are
+        // built, so a new home needs its writable `~/.cache` by now. Best
+        // effort: tools fail on their own without it.
+        #[cfg(target_os = "linux")]
+        let _ = std::fs::create_dir_all(home_dir.join(".cache"));
+
         // Create base directory tree
         std::fs::create_dir_all(&base)
             .map_err(|e| format!("Cannot create scratch base {}: {e}", base.display()))?;
@@ -2974,6 +2980,14 @@ mod tests {
         assert!(!covered(&ScratchDir::base(home)));
         let [_, legacy] = ScratchDir::all_bases(home);
         assert!(covered(&legacy), "control: the older base is in one");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_home_gets_a_cache_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let _scratch = ScratchDir::create(home.path()).unwrap();
+        assert!(home.path().join(".cache").is_dir());
     }
 
     /// The 24h sweep spares a dir whose session still holds the lock.
