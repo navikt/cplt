@@ -5515,6 +5515,56 @@ finally:
         assert!(!project.join(".bare/hooks/post-commit").exists());
     }
 
+    /// The directories above a separate git directory keep their names, and
+    /// other files in them stay writable.
+    #[test]
+    fn bwrap_pins_the_directories_above_a_separate_git_dir() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(project.join("d/e")).unwrap();
+        fs::create_dir_all(project.join("other")).unwrap();
+        git_ok(&project, &["init", "-q", "--separate-git-dir=d/e/.bare"]);
+        let (code, stdout, stderr) = run_sandboxed_with_flags(
+            &project,
+            &["--use-bubblewrap"],
+            "sh -c '(mv d d2) 2>/dev/null && echo TOP-MOVED || echo TOP-PINNED; \
+             (mv d/e d/e2) 2>/dev/null && echo MID-MOVED || echo MID-PINNED; \
+             echo a > d/e/new && mv d/e/new d/e/new2 && rm d/e/new2 && mkdir d/sub \
+             && rmdir d/sub && mv other o2 && rm -r o2 && git status >/dev/null \
+             && echo OTHER-OK'",
+        );
+        assert!(
+            code == 0
+                && stdout.contains("TOP-PINNED")
+                && stdout.contains("MID-PINNED")
+                && stdout.contains("OTHER-OK"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+        assert!(project.join("d/e/.bare/HEAD").exists());
+    }
+
+    /// A link on the way to the git directory cannot be a mountpoint: the
+    /// launch goes on and names it.
+    #[test]
+    fn bwrap_warns_about_a_link_on_the_way_to_a_git_dir() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(project.join("r")).unwrap();
+        git_ok(&project, &["init", "-q", "--separate-git-dir=r/gd"]);
+        std::os::unix::fs::symlink("r", project.join("l")).unwrap();
+        fs::write(project.join(".git"), "gitdir: l/gd\n").unwrap();
+        let (code, stdout, stderr) = run_git_config_denied(
+            &project,
+            "(mv r r2) 2>/dev/null && echo MOVED || echo PINNED",
+        );
+        assert!(
+            code == 0 && stdout.contains("PINNED") && stderr.contains("on the way to a git"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+    }
+
     /// Linux cannot pin a symlink, so a `core.hooksPath` through one inside a
     /// writable root refuses the launch.
     #[test]
