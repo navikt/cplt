@@ -1079,9 +1079,61 @@ fn build(
 /// or configuration. Matches `audit::GIT_TIMEOUT`.
 pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long stdout/stderr reader threads get to deliver remaining bytes once
-/// the child has exited. A descendant that kept a pipe open must not hang us.
+/// How long a pipe may keep delivering bytes once the child has exited. A
+/// descendant that goes on writing to it must not hang us.
 const READ_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Read `pipe` until it closes or, once `exited` is set, until it is empty.
+///
+/// What a child wrote is in the pipe by the time it has exited, so an empty
+/// pipe is then the end of its output. End of file may come much later: a
+/// process that inherited the write end keeps it open.
+fn drain(
+    mut pipe: impl std::io::Read + std::os::fd::AsRawFd,
+    exited: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `pipe` owns for the whole call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    let mut deadline = None;
+    loop {
+        // Before the read: an empty pipe is the end only if git had already
+        // exited when it was found empty.
+        let done = exited.load(std::sync::atomic::Ordering::Acquire);
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if done {
+                    return Ok(out);
+                }
+                let mut wait = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd. Wakes on data and on close; the
+                // limit is how soon `exited` is noticed on a held pipe.
+                unsafe { libc::poll(&raw mut wait, 1, 10) };
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+        if done {
+            let now = std::time::Instant::now();
+            if now > *deadline.get_or_insert(now + READ_GRACE) {
+                return Err(Error::new(ErrorKind::TimedOut, "timed out draining git"));
+            }
+        }
+    }
+}
 
 /// Run `cmd` to completion, killing and reaping it if it outlives `timeout`.
 ///
@@ -1089,8 +1141,9 @@ const READ_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// command cannot fill a pipe buffer and deadlock while waiting, and stdin is
 /// `/dev/null` so a prompt can never block on the terminal.
 ///
-/// On timeout the child is SIGKILLed and reaped (no zombie) and an
-/// `ErrorKind::TimedOut` error is returned.
+/// `Ok` means the child exited by itself and its output is complete. On timeout
+/// it is SIGKILLed and reaped (no zombie) and an `ErrorKind::TimedOut` error is
+/// returned; a child that a signal ended is an error too, never a status.
 pub fn output_bounded(
     mut cmd: Command,
     timeout: std::time::Duration,
@@ -1100,57 +1153,42 @@ pub fn output_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let Some(mut stdout) = child.stdout.take() else {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
-            "missing child stdout pipe",
+            "missing child output pipe",
         ));
     };
-    let Some(mut stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "missing child stderr pipe",
-        ));
-    };
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = std::io::Read::read_to_end(&mut stdout, &mut buf).map(|_| buf);
-        let _ = out_tx.send(res);
-    });
-    let (err_tx, err_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = std::io::Read::read_to_end(&mut stderr, &mut buf).map(|_| buf);
-        let _ = err_tx.send(res);
-    });
+    let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = exited.clone();
+    let stdout = std::thread::spawn(move || drain(stdout, &flag));
+    let flag = exited.clone();
+    let stderr = std::thread::spawn(move || drain(stderr, &flag));
 
-    let Some(status) = crate::audit::wait_timeout(&mut child, timeout) else {
+    let status = crate::audit::wait_timeout(&mut child, timeout);
+    // Set on a timeout too, so the readers end.
+    exited.store(true, std::sync::atomic::Ordering::Release);
+    let read = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        reader
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("git output reader panicked")))
+    };
+    let (stdout, stderr) = (read(stdout), read(stderr));
+    let Some(status) = status else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("git timed out after {timeout:?}"),
         ));
     };
-    let stdout = out_rx.recv_timeout(READ_GRACE).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out draining git stdout",
-        )
-    })??;
-    let stderr = err_rx.recv_timeout(READ_GRACE).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out draining git stderr",
-        )
-    })??;
+    if status.code().is_none() {
+        return Err(std::io::Error::other(format!("git was killed ({status})")));
+    }
     Ok(std::process::Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 
@@ -1254,13 +1292,13 @@ pub fn repo_defines_content_filter(project_dir: &Path) -> bool {
 /// The directory can be agent-named: escape it before it reaches the terminal.
 fn probe_timeout_message(dir: &Path) -> String {
     format!(
-        "git config probe timed out after {}s; refusing to run git in {}",
+        "git config probe did not finish (limit {}s); refusing to run git in {}",
         CONFIG_PROBE_TIMEOUT.as_secs(),
         crate::audit::escape_path(&dir.to_string_lossy())
     )
 }
 
-/// [`repo_defines_content_filter`], with `None` when the probe timed out, so
+/// [`repo_defines_content_filter`], with `None` when the probe did not finish, so
 /// the caller can say so instead of claiming a filter exists.
 #[allow(clippy::disallowed_methods)] // git resolved by trusted_git() immediately above
 fn content_filter_probe(project_dir: &Path) -> Option<bool> {
@@ -1275,7 +1313,7 @@ fn content_filter_probe(project_dir: &Path) -> Option<bool> {
     // config (#963). A probe that does not finish refuses, like a found filter.
     let out = match output_bounded(cmd, CONFIG_PROBE_TIMEOUT) {
         Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return None,
+        Err(e) if did_not_finish(&e) => return None,
         Err(_) => return Some(false),
     };
     if !out.status.success() {
@@ -1296,6 +1334,13 @@ fn content_filter_probe(project_dir: &Path) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// Whether an [`output_bounded`] error means git started but timed out or was
+/// killed. Any other error means it did not start.
+fn did_not_finish(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Other)
 }
 
 const CONFIG_PROBE_TIMEOUT: std::time::Duration = GIT_TIMEOUT;
@@ -1466,6 +1511,68 @@ mod tests {
             let alive = unsafe { libc::kill(pid, 0) } == 0;
             assert!(!alive, "timed-out child must be killed and reaped");
         }
+    }
+
+    #[allow(clippy::disallowed_methods)] // absolute system shell
+    fn shell(script: &str, timeout_ms: u64) -> std::io::Result<std::process::Output> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        output_bounded(cmd, std::time::Duration::from_millis(timeout_ms))
+    }
+
+    /// The output is complete once the child has exited, also while another
+    /// process still holds the pipes.
+    #[test]
+    fn output_bounded_does_not_wait_for_a_pipe_another_process_holds() {
+        let started = std::time::Instant::now();
+        let out = shell(
+            "sleep 8 & head -c 300000 /dev/zero; echo err >&2; exit 3",
+            30_000,
+        )
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout.len(), 300_000);
+        assert_eq!(out.stderr, b"err\n");
+    }
+
+    /// Output of a child that did not exit by itself is never returned.
+    #[test]
+    fn output_bounded_fails_when_the_child_was_killed() {
+        let killed = shell("echo partial; kill -9 $$", 30_000).unwrap_err();
+        assert!(killed.to_string().contains("killed"), "{killed}");
+        assert!(did_not_finish(&killed));
+        let late = shell("echo partial; exec sleep 8", 300).unwrap_err();
+        assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
+        assert!(did_not_finish(&late));
+        #[allow(clippy::disallowed_methods)] // never starts
+        let missing = output_bounded(Command::new("/nonexistent/git"), GIT_TIMEOUT).unwrap_err();
+        assert!(!did_not_finish(&missing));
+    }
+
+    /// A process that goes on writing after the child exited does not hold the
+    /// caller up.
+    #[test]
+    fn drain_gives_up_on_a_pipe_that_never_runs_empty() {
+        struct Endless(std::io::PipeReader);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        impl std::os::fd::AsRawFd for Endless {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.0.as_raw_fd()
+            }
+        }
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let err = crate::untrusted::tests::bounded(move || {
+            drain(Endless(reader), &std::sync::atomic::AtomicBool::new(true))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

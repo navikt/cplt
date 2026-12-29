@@ -6293,10 +6293,19 @@ pub fn gate_git(
 
     // Recursive submodule pushes run through git's own child git, not this
     // wrapper, so no remote or branch rule applies to them. Refuse them.
-    if prevent_push && sub == "push" && push_recurses_submodules(sub_args, real_git, &repo_args) {
+    let recurses = if prevent_push && sub == "push" {
+        push_recurses_submodules(sub_args, real_git, &repo_args)
+    } else {
+        Some(false)
+    };
+    if recurses != Some(false) {
+        let headline = if recurses.is_some() {
+            "'git push' with submodule recursion is not allowed while push prevention is active."
+        } else {
+            "git could not read push.recurseSubmodules and submodule.recurse, so this push may include submodules."
+        };
         return Err(Refusal {
-            headline: "'git push' with submodule recursion is not allowed while push prevention is active."
-                .to_string(),
+            headline: headline.to_string(),
             guidance: "Submodule pushes would not get the push rules applied.\n\
                        Push each submodule separately from its own directory, then push this repository\n\
                        with `--recurse-submodules=no` (or `=check`)."
@@ -6361,7 +6370,7 @@ pub fn gate_git(
         return Err(Refusal {
             headline: UNANSWERED_HEADLINE.to_string(),
             guidance: "Commit your changes locally, then start a new session and push again.\n\
-                       If this keeps happening, run `git status` in the repository outside the sandbox: it should answer right away."
+                       If this keeps happening, run `git status` in the repository outside the sandbox: it should finish right away, without an error."
                 .to_string(),
             agent_note: &[NOTE],
         });
@@ -6617,7 +6626,7 @@ pub fn gate_git(
             //
             // The requirement needs the session to KNOW its repositories. When
             // no facts were captured at launch — git unavailable in the parent,
-            // which is not the same as git not answering, refused above —
+            // which is not the same as git failing on a repository, refused above —
             // there is nothing to compare against, and the rule falls back to
             // the URL identity that shipped rather than refusing every push
             // with a reason the operator cannot act on. That condition is
@@ -6945,12 +6954,13 @@ fn is_unconstrainable_push_flag(arg: &str) -> bool {
 /// or `submodule.recurse` being on counts (git lets the later one win, so the
 /// guard does not try to order them). Only `no`/`off`/`false`/`0` and `check`
 /// push nothing; any other value, including the bare flag (whose value git takes
-/// from the next token), counts as recursion.
+/// from the next token), counts as recursion. `None` when git could not read the
+/// settings.
 fn push_recurses_submodules(
     push_args: &[&str],
     real_git: Option<&Path>,
     repo_args: &[&str],
-) -> bool {
+) -> Option<bool> {
     let off = |v: &str| {
         matches!(
             v.to_ascii_lowercase().as_str(),
@@ -6979,24 +6989,28 @@ fn push_recurses_submodules(
         }
         i += 1;
     }
-    if let Some(f) = flag {
-        return f;
+    if flag.is_some() {
+        return flag;
     }
+    // Without git to ask, the checks below refuse the push.
     let Some(git) = real_git else {
-        return false;
+        return Some(false);
     };
     // Empty output means unset. A valueless `push.recurseSubmodules` also reads
     // empty, and git itself refuses to push with it ("bad ... argument").
-    let set = |args: &[&str]| {
-        run_git(git, repo_args, args)
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|v| !v.is_empty())
+    let value = |args: &[&str]| {
+        let output = run_git_any_status(git, repo_args, args)?;
+        match output.status.code() {
+            Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Some(1) if output.stdout.is_empty() => Some(String::new()),
+            _ => None,
+        }
     };
+    let push = value(&["config", "--get", "push.recurseSubmodules"])?;
+    // `--bool` lets git normalize the valueless form and yes/on/1.
+    let all = value(&["config", "--bool", "--get", "submodule.recurse"])?;
     // git lets whichever key appears later win; refuse if either is on.
-    set(&["config", "--get", "push.recurseSubmodules"]).is_some_and(|v| !off(&v))
-        // `--bool` lets git normalize the valueless form and yes/on/1.
-        || set(&["config", "--bool", "--get", "submodule.recurse"]).is_some_and(|v| v == "true")
+    Some((!push.is_empty() && !off(&push)) || all == "true")
 }
 
 /// What a `git push` writes to, as far as a branch filter can be enforced.
@@ -7774,15 +7788,16 @@ pub struct RepoFacts {
     /// the agent can set the env var to anything.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub worktree_root: String,
-    /// git gave no answer about this repository at launch, twice. Kept apart
-    /// from an empty `git_common_dir`, which means git answered and there is no
-    /// repository. An unanswered repository matches no push.
+    /// git could not read this repository at launch: it gave no answer, twice,
+    /// or it failed although a repository is there. Kept apart from an empty
+    /// `git_common_dir`, which means there is no repository. An unanswered
+    /// repository matches no push.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unanswered: bool,
 }
 
 const UNANSWERED_HEADLINE: &str =
-    "git did not answer when this session started, so cplt cannot check this push.";
+    "git could not read this repository when this session started, so cplt cannot check this push.";
 
 impl RepoFacts {
     /// Whether git left any repository of this session unanswered at launch.
@@ -7805,8 +7820,8 @@ impl RepoFacts {
             .map(|m| m.project_dir.as_str())
             .collect();
         Some(format!(
-            "git guard: git did not answer for {}, so pushes from there are refused in this \
-             session. Run `git status` there to check git, then start a new session.",
+            "git guard: git could not read {}, so pushes from there are refused in this session. \
+             Run `git status` there, fix what it reports, then start a new session.",
             dirs.join(", ")
         ))
     }
@@ -7862,8 +7877,8 @@ impl RepoFacts {
     /// Whether a `git` command (`args` starting after the binary name) runs in
     /// a repository this session has in scope. Returns `true` when no scope
     /// facts were captured at launch so callers degrade gracefully when parent
-    /// git is unavailable. A git that was there and did not answer is not that
-    /// case: see [`Self::unanswered`].
+    /// git is unavailable. A git that was there and could not read a repository
+    /// is not that case: see [`Self::unanswered`].
     pub fn is_in_scope(&self, args: &[&str], real_git: Option<&Path>) -> bool {
         let scope_known = self.any_unanswered()
             || !self.git_common_dir.is_empty()
@@ -8037,11 +8052,55 @@ fn parse_common_dir(output: &std::process::Output) -> Option<String> {
 
 /// A launch query, asked a second time when git gave no answer: it did not
 /// start, timed out or was killed. `None` when the second try got none either.
-/// An error exit ("not a git repository") is an answer.
+/// An error exit is not asked again: git would say the same.
 fn ask_twice(real_git: &Path, repo_args: &[&str], args: &[&str]) -> Option<std::process::Output> {
-    let ask =
-        || run_git_any_status(real_git, repo_args, args).filter(|o| o.status.code().is_some());
+    let ask = || run_git_any_status(real_git, repo_args, args);
     ask().or_else(ask)
+}
+
+/// Whether a repository is where git looks for one from `dir`, readable or not.
+/// Asked only after git failed there, to tell a repository it could not read
+/// from a directory that has none. `env` is the launch environment.
+///
+/// Broader than git's own test: any `.git` entry counts, and so do two of the
+/// entries a bare repository has. An entry that cannot be examined counts too.
+/// The search ends where git's does, at `GIT_CEILING_DIRECTORIES` and at the
+/// edge of the file system.
+fn repository_present(dir: &Path, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if env("GIT_DIR").is_some() {
+        return true;
+    }
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // As git reads the list: entries after an empty one are not resolved.
+    let mut resolve = true;
+    let mut ceilings = Vec::new();
+    for entry in std::env::split_paths(&env("GIT_CEILING_DIRECTORIES").unwrap_or_default()) {
+        if entry.as_os_str().is_empty() {
+            resolve = false;
+        } else if resolve {
+            ceilings.push(std::fs::canonicalize(&entry).unwrap_or(entry));
+        } else {
+            ceilings.push(entry);
+        }
+    }
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
+    let start = device(&dir);
+    dir.ancestors()
+        .take_while(|a| *a == dir || !ceilings.iter().any(|c| c == a))
+        .take_while(|a| device(a).is_none_or(|d| start.is_none_or(|s| s == d)))
+        .any(|a| {
+            let has = |name: &&str| match std::fs::symlink_metadata(a.join(name)) {
+                Ok(_) => true,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            has(&".git")
+                || ["HEAD", "objects", "refs", "commondir"]
+                    .iter()
+                    .filter(|name| has(name))
+                    .count()
+                    >= 2
+        })
 }
 
 /// Every configured remote of the repository `repo_args` targets.
@@ -8082,20 +8141,23 @@ fn capture_repo_facts_for(real_git: &Path, project_dir: &Path, remotes: &[String
     let transport = common_dir
         .as_ref()
         .and_then(|_| ask_twice(real_git, &repo_args, TRANSPORT_CONFIG_QUERY));
+    let git_common_dir = common_dir.as_ref().and_then(parse_common_dir);
+    let transport_config = transport.as_ref().and_then(parse_transport_config);
+    // A git without `--path-format` (before 2.31) prints the flag back. It read
+    // the repository, but cannot say which one this is.
+    let too_old = common_dir
+        .as_ref()
+        .is_some_and(|o| o.status.success() && o.stdout.starts_with(b"--path-format"));
+    let failed = (git_common_dir.is_none() && !too_old) || transport_config.is_none();
     let mut facts = RepoFacts {
         project_dir: std::fs::canonicalize(project_dir)
             .unwrap_or_else(|_| project_dir.to_path_buf())
             .to_string_lossy()
             .into_owned(),
-        unanswered: transport.is_none(),
-        git_common_dir: common_dir
-            .as_ref()
-            .and_then(parse_common_dir)
-            .unwrap_or_default(),
-        transport_config: transport
-            .as_ref()
-            .and_then(parse_transport_config)
-            .unwrap_or_default(),
+        unanswered: transport.is_none()
+            || (failed && repository_present(project_dir, |key| std::env::var_os(key))),
+        git_common_dir: git_common_dir.unwrap_or_default(),
+        transport_config: transport_config.unwrap_or_default(),
         ..RepoFacts::default()
     };
     for remote in remotes {
@@ -14281,6 +14343,35 @@ mod tests {
         }
     }
 
+    /// A setting git could not read is not an unset one. An explicit flag
+    /// needs no setting.
+    #[test]
+    fn push_is_refused_when_the_recursion_settings_cannot_be_read() {
+        if git_or_skip().is_none()
+            || !runs_alone("push_is_refused_when_the_recursion_settings_cannot_be_read")
+        {
+            return;
+        }
+        let rules = vec![origin_agent_rule()];
+        let (_t, repo) = scratch_repo("agent/x", "git@github.com:navikt/cplt.git")
+            .expect("git present: scratch repo must build");
+        let dir = repo.to_string_lossy().into_owned();
+        for key in ["push.recurseSubmodules", "submodule.recurse"] {
+            for how in ["exit 128", KILLED] {
+                let git = SilentGit::new(key, 9, how);
+                let push = |flag: &[&str]| {
+                    let mut args = vec!["-C", &dir, "push"];
+                    args.extend_from_slice(flag);
+                    args.extend_from_slice(&["origin", "agent/x"]);
+                    gate_git_t(&args, true, true, false, &rules, Some(&git.path()))
+                };
+                let err = push(&[]).unwrap_err().to_string();
+                assert!(err.contains("could not read push."), "{key}, {how}: {err}");
+                push(&["--recurse-submodules=no"]).expect("the flag decides");
+            }
+        }
+    }
+
     #[test]
     fn push_with_valueless_submodule_recurse_is_refused() {
         let Some(git) = git_or_skip() else { return };
@@ -16952,9 +17043,9 @@ mod tests {
     }
 
     /// Runs the calling test by itself in a child process, `true` in that child
-    /// and `false` in the parent once it passed. For tests whose assertions need
-    /// every git query answered: on macOS a process another test spawns at the
-    /// wrong moment inherits git's output pipe, and the query then times out.
+    /// and `false` in the parent once it passed. For tests that write a script
+    /// and run it as git: a process another test spawns at the wrong moment
+    /// holds the script open for writing, and Linux then refuses to run it.
     fn runs_alone(test: &str) -> bool {
         const MARKER: &str = "CPLT_TEST_ALONE";
         if let Some(marker) = std::env::var_os(MARKER) {
@@ -16963,7 +17054,8 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
-        // `status`, not `output`: reading a pipe here would have the same problem.
+        // `status`, not `output`: a process that inherits the pipe would hold up
+        // the read.
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("gh_proxy::tests::{test}")])
             .env(MARKER, &marker)
@@ -16981,8 +17073,8 @@ mod tests {
         dir: tempfile::TempDir,
     }
 
-    /// git exits, but a process it left behind keeps the output pipe open.
-    const PIPE_HELD: &str = "sleep 3 & exit 0";
+    /// git answers, but a process it left behind keeps the output pipe open.
+    const PIPE_HELD: &str = "{ sleep 3 & }";
     const KILLED: &str = "kill -9 $$";
 
     impl SilentGit {
@@ -17030,22 +17122,18 @@ mod tests {
         let expected = capture_repo_facts(&which_git().unwrap(), &repo);
         assert!(!expected.unanswered && !expected.git_common_dir.is_empty());
         for query in [COMMON_DIR, TRANSPORT] {
-            for how in [PIPE_HELD, KILLED] {
+            for (how, asked) in [(PIPE_HELD, 1), (KILLED, 2)] {
                 let git = SilentGit::new(query, 1, how);
                 assert_eq!(
                     capture_repo_facts(&git.path(), &repo),
                     expected,
                     "{query}: {how}"
                 );
-                assert_eq!(git.asked(), 2, "{query}: {how}");
-
-                let git = SilentGit::new(query, 9, how);
-                assert!(
-                    capture_repo_facts(&git.path(), &repo).unanswered,
-                    "{query}: {how}"
-                );
-                assert_eq!(git.asked(), 2, "{query}: {how}");
+                assert_eq!(git.asked(), asked, "{query}: {how}");
             }
+            let git = SilentGit::new(query, 9, KILLED);
+            assert!(capture_repo_facts(&git.path(), &repo).unanswered, "{query}");
+            assert_eq!(git.asked(), 2, "{query}");
         }
     }
 
@@ -17066,7 +17154,7 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_warning_names_the_repositories_git_did_not_answer_for() {
+    fn the_launch_warning_names_the_repositories_git_could_not_read() {
         let policy = |protect, allow_push| crate::config::GitGuardPolicy {
             prevent_push: true,
             protect_default_branch_only: protect,
@@ -17090,18 +17178,19 @@ mod tests {
         };
         for policy in [policy(true, vec![]), policy(false, vec![rule])] {
             let warning = facts.unanswered_warning(&policy).unwrap();
-            assert!(warning.contains("did not answer for /silent,"), "{warning}");
+            assert!(warning.contains("could not read /silent,"), "{warning}");
             assert_eq!(member("/launch", false).unanswered_warning(&policy), None);
         }
         // Every push is refused anyway.
         assert_eq!(facts.unanswered_warning(&policy(false, vec![])), None);
     }
 
-    /// "Not a git repository" is an answer, and so is a git too old for
-    /// `--path-format`: neither may start refusing pushes.
+    /// A directory without a repository is known to have none, and a git too old
+    /// for `--path-format` did read the repository: neither may start refusing
+    /// pushes.
     #[test]
-    fn an_error_from_git_is_an_answer() {
-        if git_or_skip().is_none() || !runs_alone("an_error_from_git_is_an_answer") {
+    fn no_repository_and_an_old_git_are_answers() {
+        if git_or_skip().is_none() || !runs_alone("no_repository_and_an_old_git_are_answers") {
             return;
         }
         let real = which_git().unwrap();
@@ -17153,13 +17242,96 @@ mod tests {
         }
     }
 
+    /// git fails, but a repository is there: not the same as no repository.
+    #[test]
+    fn a_repository_git_fails_on_is_unanswered() {
+        if git_or_skip().is_none() || !runs_alone("a_repository_git_fails_on_is_unanswered") {
+            return;
+        }
+        let real = which_git().unwrap();
+        let unanswered = |dir: &Path| capture_repo_facts(&real, dir).unanswered;
+        let (_tmp, repo) =
+            scratch_repo_with_default("main", "https://github.com/o/o.git", "main").unwrap();
+
+        // git reads the repository, but one of its two answers is no use.
+        for (query, how) in [
+            (COMMON_DIR, "exit 128"),
+            (COMMON_DIR, "echo /nonexistent/dir; exit 0"),
+            (TRANSPORT, "exit 128"),
+        ] {
+            let git = SilentGit::new(query, 9, how);
+            let facts = capture_repo_facts(&git.path(), &repo);
+            assert!(facts.unanswered, "{query}: {how}");
+            assert_eq!(git.asked(), 1, "{query}: {how}");
+        }
+
+        let run = |dir: &Path, args: &[&str]| assert!(run_in(&real, dir, args), "git {args:?}");
+        let parent = repo.parent().unwrap();
+        run(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+        run(
+            parent,
+            &["clone", "-q", "--bare", repo.to_str().unwrap(), "bare"],
+        );
+        run(parent, &["init", "-q", "unborn"]);
+        std::fs::create_dir(repo.join("below")).unwrap();
+        let fine = [
+            repo.clone(),
+            repo.join("below"),
+            parent.join("wt"),
+            parent.join("bare"),
+            parent.join("unborn"),
+        ];
+        for dir in &fine {
+            assert!(!unanswered(dir), "{}", dir.display());
+        }
+        std::fs::write(repo.join(".git/HEAD"), "").unwrap();
+        std::fs::write(repo.join(".git/worktrees/wt/HEAD"), "").unwrap();
+        std::fs::remove_file(parent.join("bare/HEAD")).unwrap();
+        std::fs::write(parent.join("unborn/.git/config"), "[core\n").unwrap();
+        for dir in &fine {
+            assert!(unanswered(dir), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_repository_is_looked_for_where_git_looks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let below = root.join("a/b");
+        std::fs::create_dir_all(&below).unwrap();
+        let present = |dir: &Path, var: &str, value: &str| {
+            repository_present(dir, |key| (key == var).then(|| value.into()))
+        };
+        assert!(!present(&below, "", ""));
+        assert!(present(&below, "GIT_DIR", "elsewhere"));
+
+        // A pointer to nowhere is still an entry.
+        std::os::unix::fs::symlink("/nonexistent/git", root.join(".git")).unwrap();
+        assert!(present(&below, "", ""));
+
+        const CEILING: &str = "GIT_CEILING_DIRECTORIES";
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        assert!(!present(&below, CEILING, &at("a")));
+        assert!(!present(
+            &below,
+            CEILING,
+            &format!("/nonexistent:{}", at(""))
+        ));
+        // The directory itself is always searched, and so is what is above it.
+        assert!(present(&below, CEILING, &at("a/b")));
+        // An entry is resolved unless it follows an empty one.
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        assert!(!present(&below, CEILING, &at("link")));
+        assert!(present(&below, CEILING, &format!(":{}", at("link"))));
+    }
+
     /// A repository git left unanswered at launch takes no push, whatever an
     /// `allow_push` rule or a feature branch would say, and the refusal tells
     /// what to do. The session's other repositories are not affected.
     #[test]
-    fn a_push_is_refused_when_git_did_not_answer_at_launch() {
+    fn a_push_is_refused_when_git_could_not_read_the_repository_at_launch() {
         if git_or_skip().is_none()
-            || !runs_alone("a_push_is_refused_when_git_did_not_answer_at_launch")
+            || !runs_alone("a_push_is_refused_when_git_could_not_read_the_repository_at_launch")
         {
             return;
         }
@@ -17195,8 +17367,12 @@ mod tests {
         };
 
         let healthy = capture_repo_facts(&real, &other);
-        for query in [COMMON_DIR, TRANSPORT] {
-            let silent = SilentGit::new(query, 9, KILLED);
+        for (query, how) in [
+            (COMMON_DIR, KILLED),
+            (TRANSPORT, KILLED),
+            (COMMON_DIR, "exit 128"),
+        ] {
+            let silent = SilentGit::new(query, 9, how);
             let facts = capture_repo_facts(&silent.path(), &repo);
             assert!(!facts.is_in_scope(&["-C", repo.to_str().unwrap(), "push"], Some(&real)));
             for (protect, rules) in [(false, &rules[..]), (true, &[]), (true, &rules)] {
@@ -17827,7 +18003,8 @@ mod tests {
         assert!(pinned.iter().all(|r| r.url.is_none()));
 
         let p = dir.path().to_path_buf();
-        // `capture_repo_facts` runs `remote` + `rev-parse` (2 * GIT_TIMEOUT).
+        // `capture_repo_facts` runs `remote` + `rev-parse` (3 * GIT_TIMEOUT: a silent
+        // query is asked twice).
         let facts = crate::untrusted::tests::bounded_within(
             std::time::Duration::from_secs(20),
             move || capture_repo_facts(real_git, &p),
