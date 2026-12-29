@@ -5494,7 +5494,7 @@ finally:
     }
 
     /// The git directory a `.git` file names gets the same binds when git
-    /// reports an error for the repository, here because `HEAD` is missing.
+    /// cannot read the repository.
     #[test]
     fn bwrap_protects_a_separate_git_dir_git_cannot_read() {
         require_bwrap!();

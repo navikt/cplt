@@ -1665,7 +1665,12 @@ pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
             .any(|kv| matches!(kv[0], "local" | "worktree"))
         {
             match hooks_paths_on_disk(root) {
-                Ok(found) => values.extend(found),
+                Ok((found, warnings)) => {
+                    values.extend(found);
+                    for w in &warnings {
+                        crate::ui::warn(w);
+                    }
+                }
                 Err(e) => problems.push(format!("{shown}: {e}")),
             }
         }
@@ -1702,49 +1707,62 @@ pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
 }
 
 /// `core.hooksPath` as the config files of `root`'s own git directories set
-/// it, whether or not git accepts the repository. git is only started for a
-/// file that can hold the key, so an ordinary launch pays two small reads.
-fn hooks_paths_on_disk(root: &Path) -> Result<Vec<String>, String> {
-    let mut values = Vec::new();
+/// it, whether or not git accepts the repository, and a warning for each file
+/// that could not be read in full. git is only started for a file that can
+/// hold the key, so an ordinary launch pays two small reads.
+fn hooks_paths_on_disk(root: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut values, mut warnings) = (Vec::new(), Vec::new());
     for file in git_dirs_on_disk(root)
         .iter()
         .flat_map(|d| [d.join("config"), d.join("config.worktree")])
     {
-        let Ok(Some(text)) = crate::untrusted::read_untrusted(&file, 1 << 20) else {
-            continue;
+        let regular = match crate::untrusted::read_untrusted(&file, 1 << 20) {
+            Ok(Some(text)) => {
+                let lower = text.to_ascii_lowercase();
+                if !lower.contains("hookspath") && !lower.contains("[include") {
+                    continue;
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Too large, a link or not UTF-8: git can still read those.
+            _ => std::fs::metadata(&file).is_ok_and(|m| m.is_file()),
         };
-        let lower = text.to_ascii_lowercase();
-        if !lower.contains("hookspath") && !lower.contains("[include") {
-            continue;
-        }
         let name = file.to_string_lossy();
-        let args = [
-            "config",
-            "-z",
-            "--file",
-            &name,
-            "--includes",
-            "--path",
-            "--get-all",
-            "core.hooksPath",
-        ];
-        let out = crate::git::try_output(root, &args).map_err(|e| e.to_string())?;
-        if matches!(out.status.code(), Some(0 | 1)) {
-            let found = String::from_utf8_lossy(&out.stdout);
-            values.extend(found.split_terminator('\0').next_back().map(String::from));
-            continue;
+        // Without its includes when git cannot read the file with them. A file
+        // git cannot read at all must not stop the launch that repairs it.
+        let mut complete = false;
+        for includes in ["--includes", "--no-includes"] {
+            if !regular {
+                break;
+            }
+            let args = [
+                "config",
+                "-z",
+                "--file",
+                &name,
+                includes,
+                "--path",
+                "--get-all",
+                "core.hooksPath",
+            ];
+            let out = crate::git::try_output(root, &args).map_err(|e| e.to_string())?;
+            if matches!(out.status.code(), Some(0 | 1)) {
+                let found = String::from_utf8_lossy(&out.stdout);
+                values.extend(found.split_terminator('\0').next_back().map(String::from));
+                complete = includes == "--includes";
+                break;
+            }
         }
-        // A file git cannot parse still says where the hooks are once it is
-        // repaired, and must not stop the launch that repairs it.
-        // shortcut: plain `hooksPath = <dir>` lines only, not its includes.
-        values.extend(text.lines().filter_map(|line| {
-            let at = line.to_ascii_lowercase().find("hookspath")?;
-            let value = line[at + "hookspath".len()..].trim().strip_prefix('=')?;
-            let value = value.trim().trim_matches('"');
-            (!value.chars().any(char::is_control)).then(|| value.trim().to_string())
-        }));
+        if !complete {
+            warnings.push(format!(
+                "git cannot read all of {}; a core.hooksPath directory set in the part it cannot \
+                 read, or in a file it includes, is not write-protected this session",
+                crate::audit::escape_path(&name)
+            ));
+        }
     }
-    Ok(values)
+    Ok((values, warnings))
 }
 
 /// `a/./b/../c` to `a/c` without touching the filesystem.
@@ -1827,7 +1845,7 @@ fn git_dir_of_with(cmd: Option<std::process::Command>, dir: &Path) -> Option<Pat
     found.map(|(found, _)| found)
 }
 
-/// The flag is false when git was asked and did not confirm the directory.
+/// The flag is true only when git itself named the directory.
 fn try_git_dir_of_with(
     cmd: Option<std::process::Command>,
     dir: &Path,
@@ -1842,7 +1860,7 @@ fn try_git_dir_of_with(
         // Reading `<dir>/.git` and bare-repo metadata via `lstat` / `O_NONBLOCK`
         // recovers all layouts without running anything and is not a
         // PATH-hijack surface.
-        return Ok(gitdir_without_git_ancestors(dir).map(|found| (found, true)));
+        return Ok(gitdir_without_git_ancestors(dir).map(|found| (found, false)));
     };
     let output = match crate::git::output_bounded(cmd, crate::git::GIT_TIMEOUT) {
         Ok(output) => output,
@@ -1930,8 +1948,9 @@ pub fn git_dirs_on_disk(root: &Path) -> Vec<PathBuf> {
     };
     let common = resolve_commondir(named.clone());
     let mut dirs = vec![common];
-    // A linked worktree's admin directory holds no hooks or config.
-    if !dirs.contains(&named) && worktree_main(&named).is_none() {
+    // A linked worktree's admin directory too: a separate git directory can
+    // have the same kind of path.
+    if !dirs.contains(&named) {
         dirs.push(named);
     }
     dirs
@@ -1945,14 +1964,13 @@ fn worktree_main(git_dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Whether `dir` has `refs` and git's own `config`. `HEAD` and `objects` may be
-/// missing: they stay writable for git, so a damaged repository can lack them.
+/// Whether `dir` has the `config` git writes into every git directory. The
+/// other entries stay writable for git, so a damaged repository can lack them.
 fn has_git_dir_layout(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join("refs")).is_ok_and(|m| m.is_dir())
-        && matches!(
-            crate::untrusted::read_untrusted(&dir.join("config"), 1 << 20),
-            Ok(Some(text)) if text.to_ascii_lowercase().contains("repositoryformatversion")
-        )
+    matches!(
+        crate::untrusted::read_untrusted(&dir.join("config"), 1 << 20),
+        Ok(Some(text)) if text.to_ascii_lowercase().contains("repositoryformatversion")
+    )
 }
 
 /// Follow `<gitdir>/commondir` if present as a regular non-symlink file.
@@ -4047,6 +4065,7 @@ mod wsl_tool_report_tests {
                 );
                 std::fs::remove_file(git_dir.join("HEAD")).unwrap();
                 std::fs::remove_dir_all(git_dir.join("objects")).unwrap();
+                std::fs::remove_dir_all(git_dir.join("refs")).unwrap();
                 assert_eq!(try_git_dir_of(repo), Ok(Some(git_dir.clone())));
                 assert_eq!(git_dirs_on_disk(repo), [git_dir]);
                 assert_eq!(
@@ -4079,6 +4098,8 @@ mod wsl_tool_report_tests {
                 "{answer:?}"
             );
         }
+        let without_git = try_git_dir_of_with(None, &repo);
+        assert_eq!(without_git, Ok(Some((repo.join(".bare"), false))));
     }
 
     /// A linked worktree leads to the shared directory with its `commondir`
@@ -4095,13 +4116,35 @@ mod wsl_tool_report_tests {
             std::fs::create_dir_all(&wt).unwrap();
             std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
             let shared = vec![repo.join(".git")];
-            assert_eq!(git_dirs_on_disk(&wt), shared, "commondir missing");
+            let both = vec![repo.join(".git"), admin.clone()];
+            assert_eq!(git_dirs_on_disk(&wt), both, "commondir missing");
             let elsewhere = other.join(".git").display().to_string();
             std::fs::write(admin.join("commondir"), elsewhere).unwrap();
-            assert_eq!(git_dirs_on_disk(&wt), shared, "commondir different");
+            assert_eq!(git_dirs_on_disk(&wt), both, "commondir different");
             std::fs::remove_dir_all(repo.join(".git/worktrees")).unwrap();
             assert_eq!(git_dirs_on_disk(&wt), shared, "admin directory gone");
         });
+    }
+
+    /// The directory a `.git` file names counts next to the shared one, also
+    /// when its path looks like a linked worktree's or it has a `commondir`.
+    #[test]
+    fn the_named_git_dir_counts_next_to_the_shared_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let config = "[core]\n\trepositoryformatversion = 0\n";
+        for named in ["x/worktrees/n", "y/gd"] {
+            std::fs::create_dir_all(base.join(named)).unwrap();
+        }
+        std::fs::write(base.join("x/config"), config).unwrap();
+        std::fs::write(base.join("y/gd/commondir"), "..\n").unwrap();
+        for (named, shared) in [("x/worktrees/n", "x"), ("y/gd", "y")] {
+            std::fs::write(base.join(".git"), format!("gitdir: {named}\n")).unwrap();
+            assert_eq!(
+                git_dirs_on_disk(&base),
+                [base.join(shared), base.join(named)]
+            );
+        }
     }
 
     /// Only a `.git` entry of the directory itself, leading nowhere or to a
@@ -4152,9 +4195,11 @@ mod wsl_tool_report_tests {
             for name in ["objects", "refs"] {
                 std::fs::create_dir(plain.join(name)).unwrap();
             }
-            std::fs::write(plain.join("config"), "[core]\n").unwrap();
-            assert_eq!(try_git_dir_of(&plain), Ok(None));
-            assert_eq!(git_dirs_on_disk(&plain), Vec::<PathBuf>::new());
+            for text in ["[core]\n", "port = 8080\n", ""] {
+                std::fs::write(plain.join("config"), text).unwrap();
+                assert_eq!(try_git_dir_of(&plain), Ok(None));
+                assert_eq!(git_dirs_on_disk(&plain), Vec::<PathBuf>::new());
+            }
         });
     }
 
@@ -4164,21 +4209,54 @@ mod wsl_tool_report_tests {
     fn hooks_path_of_an_unreadable_repository_is_still_found() {
         crate::with_env_lock_no_xdg(|| {
             let tmp = tempfile::tempdir().unwrap();
-            for (name, extra) in [
-                ("set", "[core]\n\thooksPath = .githooks\n"),
-                ("included", "[include]\n\tpath = more\n"),
-                ("unparsable", "[core]\n\thooksPath = .githooks\n[core\n"),
+            let set = "[core]\n\thooksPath = .githooks\n";
+            let large = format!("# {}\n{set}", "x".repeat(1 << 20));
+            // The included file cannot be parsed in `bad include`, the config
+            // itself in `unparsable`.
+            for (name, extra, more, found, warned) in [
+                ("set", set, "", true, false),
+                ("included", "[include]\n\tpath = more\n", set, true, false),
+                ("large", &large, "", true, false),
+                ("no value", "[include]\n\tpath = more\n", "", false, false),
+                (
+                    "bad include",
+                    "[core]\n\thooksPath = .githooks\n[include]\n\tpath = more\n",
+                    "[core\n",
+                    true,
+                    true,
+                ),
+                (
+                    "unparsable",
+                    "[core]\n# hooksPath = a\n\thooksPath = ~/b\n[core\n",
+                    "",
+                    false,
+                    true,
+                ),
             ] {
                 let repo = init_repo(tmp.path(), name, &[]);
                 let git_dir = repo.join(".git");
                 let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
                 std::fs::write(git_dir.join("config"), config + extra).unwrap();
-                std::fs::write(git_dir.join("more"), "[core]\n\thooksPath = .githooks\n").unwrap();
+                std::fs::write(git_dir.join("more"), more).unwrap();
                 std::fs::remove_file(git_dir.join("HEAD")).unwrap();
+                let (_, warnings) = hooks_paths_on_disk(&repo).unwrap();
+                assert_eq!(!warnings.is_empty(), warned, "{name}: {warnings:?}");
                 let (dirs, problems, _) = repo_hooks_dirs(std::slice::from_ref(&repo));
-                assert!(dirs.contains(&repo.join(".githooks")), "{name}: {dirs:?}");
+                let expected: &[PathBuf] = if found {
+                    &[repo.join(".githooks")]
+                } else {
+                    &[]
+                };
+                assert_eq!(dirs, expected, "{name}");
                 assert!(problems.is_empty(), "{name}: {problems:?}");
             }
+            // Not a file at all: a warning, and git is not started for it.
+            let repo = init_repo(tmp.path(), "fifo", &[]);
+            std::fs::remove_file(repo.join(".git/config")).unwrap();
+            crate::untrusted::tests::mkfifo(&repo.join(".git/config"));
+            let (values, warnings) =
+                crate::untrusted::tests::bounded(move || hooks_paths_on_disk(&repo)).unwrap();
+            assert!(values.is_empty() && warnings.len() == 1, "{warnings:?}");
         });
     }
 }

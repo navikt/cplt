@@ -1179,7 +1179,7 @@ fn create_missing_dirs(wanted: &[PathBuf]) -> Vec<PathBuf> {
 /// The named roots' resolved gitdirs join the write grants' here: they are
 /// granted (see `named_root_git_dirs`) and therefore need the same
 /// persistence denies and the same bubblewrap read-only binds.
-fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
+pub fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
     let mut git_dirs = try_extra_git_dirs(config.extra_write, crate::discover::try_git_dir_of)?;
     for dir in config.named_root_git_dirs {
         if !git_dirs.contains(dir) {
@@ -1206,6 +1206,19 @@ fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
     git_dirs.sort();
     git_dirs.dedup();
     Ok(git_dirs)
+}
+
+/// The git directories [`launch_git_dirs`] leaves out because no sandbox rule
+/// can hold their name. The caller warns.
+pub fn unnameable_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| crate::discover::git_dirs_on_disk(root))
+        .filter(|dir| roots.iter().any(|r| dir.starts_with(r)) && validate_sbpl_path(dir).is_err())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 fn validate_pnpm_tool_dirs(config: &SandboxConfig) -> Result<(), String> {
@@ -7349,9 +7362,12 @@ mod tests {
                 Ok(vec![]),
                 "a name no rule can hold"
             );
-            // A bare repository without `HEAD` and `objects`.
+            let roots = std::slice::from_ref(&project);
+            assert_eq!(unnameable_git_dirs(roots), [project.join("a\"b")]);
+            std::fs::write(project.join(".git"), "gitdir: .bare\n").unwrap();
+            assert_eq!(unnameable_git_dirs(roots), Vec::<PathBuf>::new());
+            // A bare repository with only its `config` left.
             std::fs::remove_file(project.join(".git")).unwrap();
-            std::fs::create_dir(project.join("refs")).unwrap();
             let config_text = "[core]\n\trepositoryformatversion = 0\n";
             std::fs::write(project.join("config"), config_text).unwrap();
             assert_eq!(launch_git_dirs(&config), Ok(vec![project.clone()]));

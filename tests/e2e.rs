@@ -1227,6 +1227,39 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         );
     }
 
+    /// Doctor checks the same roots as a launch does.
+    #[test]
+    fn e2e_doctor_reports_a_git_file_that_leads_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (plain, broken) = (base.join("plain"), base.join("broken"));
+        for d in [&plain, &broken] {
+            std::fs::create_dir(d).unwrap();
+        }
+        git_ok(&plain, &["init", "-q"]);
+        std::fs::write(broken.join(".git"), "").unwrap();
+        let unresolved = "does not lead to a git directory";
+        for (flag, cwd, reason) in [
+            (None, &broken, unresolved),
+            (Some("--allow-write"), &plain, unresolved),
+            // Refused while the arguments are read, as at a launch.
+            (Some("--repo-dir"), &plain, "--repo-dir"),
+        ] {
+            let mut cmd = cplt_cmd();
+            cmd.args(["--agent", "shell"]);
+            if let Some(flag) = flag {
+                cmd.arg(flag).arg(&broken);
+            }
+            let output = cmd.arg("doctor").current_dir(cwd).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.code(), Some(1), "{flag:?}: {stdout}");
+            assert!(
+                stdout.contains(reason) && stdout.contains("\n1 blocking"),
+                "{flag:?}: {stdout}"
+            );
+        }
+    }
+
     /// #604: an allowlist that blocks the agent's hosts failed `cplt check`
     /// while doctor said "No problems found".
     #[test]
