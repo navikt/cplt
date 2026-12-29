@@ -2,7 +2,8 @@
 //!
 //! On macOS `.git/config` is write-denied, so the git gate strips `-u` from
 //! `git push -u` and the upstream is never recorded (#402). The gate appends
-//! `{cwd, argv}` for each stripped push to [`FILE`] in the session scratch dir.
+//! `{cwd, argv}` for each stripped push that succeeded to [`FILE`] in the
+//! session scratch dir.
 //! After the session, the unsandboxed parent reads that file and writes
 //! `branch.<b>.remote` and `branch.<b>.merge` for the entries that pass every
 //! check here.

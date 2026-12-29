@@ -215,7 +215,8 @@ sees no difference. If the gate blocks it, the wrapper prints an error and exits
 non-zero.
 
 On macOS the gate runs `git push -u` without `-u`, because the sandbox denies
-the `.git/config` write the flag asks for. It appends the original command and
+the `.git/config` write the flag asks for. It runs this push as a child instead
+of `exec`ing it. If the push succeeds, it appends the original command and
 working directory to a file in the scratch dir. When the session ends, cplt
 reads that file outside the sandbox, checks each entry against the repository
 and the guard's own policy, and writes only `branch.<b>.remote` and

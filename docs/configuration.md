@@ -199,9 +199,9 @@ granted as one subtree. What `--repo-dir` adds is that:
 - **`git push -u` upstreams are recorded at session exit (macOS):** On macOS,
   `.git/config` is read-only inside the sandbox, so when the git guard is active
   in a non-quiet session, `cplt` strips `-u` / `--set-upstream` inside the
-  sandbox and applies `branch.<name>.remote` and `branch.<name>.merge` from the
-  parent process when the session ends — for every named repository, not only the
-  launch one. (On Linux, `git push -u` records tracking directly unless
+  sandbox and, after a successful push, applies `branch.<name>.remote` and
+  `branch.<name>.merge` from the parent process when the session ends — for every
+  named repository, not only the launch one. (On Linux, `git push -u` records tracking directly unless
   bubblewrap is active; quiet macOS sessions strip `-u` without deferring
   upstream recording.)
 
