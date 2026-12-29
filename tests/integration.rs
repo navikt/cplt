@@ -3250,8 +3250,8 @@ int main(int argc, char **argv) {
                  mv tools/hooks tools/h2 2>/dev/null && echo TARGET_MOVE_OK; \
                  ln -sfn other t 2>/dev/null && echo TOP_RELINK_OK; \
                  ln -sfn other/hooks mid 2>/dev/null && echo MID_RELINK_OK; \
-                 rm mid 2>/dev/null && echo MID_UNLINK_OK; \
-                 echo a > tools/new && echo b > t/new2 && rm tools/new && \
+                 mv mid m2 2>/dev/null && echo MID_MOVE_OK; \
+                 echo a > tools/new && echo b > t/new2 && mv tools/new tools/new3 && \
                  mv other o2 && cat .git/hooks/pre-commit >/dev/null && echo OTHER_OK",
                 tmp.display()
             ),
@@ -3265,7 +3265,7 @@ int main(int argc, char **argv) {
             "TARGET_MOVE_OK",
             "TOP_RELINK_OK",
             "MID_RELINK_OK",
-            "MID_UNLINK_OK",
+            "MID_MOVE_OK",
         ] {
             assert!(!output.contains(bad), "{bad}: {output}");
         }

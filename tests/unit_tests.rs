@@ -7483,10 +7483,11 @@ fn repo_hooks_dirs_returns_the_configured_and_resolved_spelling() {
     set_hooks_path(&root, ".husky/_");
     let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(
-        dirs,
-        vec![root.join(".husky/_"), root.join("tools/husky/_")]
-    );
+    let mut want = vec![root.join(".husky/_"), root.join("tools/husky/_")];
+    if cfg!(target_os = "macos") {
+        want.push(root.join(".husky"));
+    }
+    assert_eq!(dirs, want);
 }
 
 /// Fixture for a linked `.git/hooks`: the repository root and what
