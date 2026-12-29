@@ -343,6 +343,23 @@ fn submodule_content_filter_does_not_execute_in_parent() {
         !f.marker.exists(),
         "submodule filter.evil.clean executed in the parent process"
     );
+
+    // A per-submodule `ignore` beats the config override, so the flag has to
+    // hold too. Same file size, so git must read the content.
+    for file in [".gitmodules", ".git/config"] {
+        let set = ["config", "-f", file, "submodule.sub.ignore", "none"];
+        assert!(git(&f.repo, &set));
+        std::fs::write(sub_worktree.join("sub.txt"), "v2\n").unwrap();
+        let baseline = cplt::audit::Baseline::capture(&f.repo);
+        let _ = baseline.finish(0, true);
+        let _ = cplt::repo_config::repo_config_state(&f.repo);
+        assert!(
+            !f.marker.exists(),
+            "submodule filter executed in the parent process, ignore set in {file}"
+        );
+        let unset = ["config", "-f", file, "--unset", "submodule.sub.ignore"];
+        assert!(git(&f.repo, &unset));
+    }
 }
 
 /// Turn `f.repo` into a partial clone whose promisor remote is `url`, and
