@@ -2974,6 +2974,113 @@ fn is_merge_endpoint(endpoint: &str) -> bool {
     }
 }
 
+/// Whether `args` is exactly a `gh api` request for pull request reviewers:
+/// `POST repos/{o}/{r}/pulls/{n}/requested_reviewers` with only `reviewers[]`
+/// and `team_reviewers[]` fields (#1360). The caller still checks the scope.
+///
+/// The one REST write let through without `allow_api_write`, so it accepts a
+/// closed list of flags and spellings and leaves every other argv blocked. The
+/// fields are limited to login characters, which also keeps out what gh expands
+/// in a `-F` value (`@file`, `{owner}`).
+fn is_review_request(args: &[&str]) -> bool {
+    let Some((&"api", rest)) = args.split_first() else {
+        return false;
+    };
+    let (mut endpoint, mut method, mut has_reviewer) = (None, None, false);
+    let mut words = rest.iter().copied();
+    while let Some(word) = words.next() {
+        let (flag, attached) = if word.starts_with("--") {
+            word.split_once('=')
+                .map_or((word, None), |(f, v)| (f, Some(v)))
+        } else if word.starts_with('-') {
+            let Some((flag, v)) = word.split_at_checked(2) else {
+                return false;
+            };
+            let attached = (!v.is_empty()).then(|| v.strip_prefix('=').unwrap_or(v));
+            (flag, attached)
+        } else {
+            if endpoint.replace(word).is_some() {
+                return false;
+            }
+            continue;
+        };
+        if flag == "--silent" && attached.is_none() {
+            continue;
+        }
+        let Some(value) = attached.or_else(|| words.next()) else {
+            return false;
+        };
+        let known = match flag {
+            "-X" | "--method" => {
+                method.replace(value).is_none() && value.eq_ignore_ascii_case("POST")
+            }
+            "-f" | "--raw-field" | "-F" | "--field" => {
+                has_reviewer = true;
+                is_reviewer_field(value)
+            }
+            // The two headers GitHub documents for this call.
+            "-H" | "--header" => value.split_once(':').is_some_and(|(name, _)| {
+                name.eq_ignore_ascii_case("Accept")
+                    || name.eq_ignore_ascii_case("X-GitHub-Api-Version")
+            }),
+            // The gate checks the host, and the scope on that host.
+            "--hostname" | "-q" | "--jq" => true,
+            _ => false,
+        };
+        if !known {
+            return false;
+        }
+    }
+    has_reviewer && endpoint.is_some_and(is_requested_reviewers_path)
+}
+
+/// A `reviewers[]=<login>` or `team_reviewers[]=<slug>` field. A bot's login
+/// ends in `[bot]`.
+fn is_reviewer_field(field: &str) -> bool {
+    let Some(("reviewers[]" | "team_reviewers[]", name)) = field.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix("[bot]").unwrap_or(name);
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// The literal path only: no query, fragment, percent-escape, placeholder or
+/// extra slash, all of which could reach another endpoint.
+fn is_requested_reviewers_path(endpoint: &str) -> bool {
+    let path = endpoint
+        .strip_prefix("https://api.github.com/")
+        .or_else(|| endpoint.strip_prefix('/'))
+        .unwrap_or(endpoint);
+    let segments: Vec<&str> = path.split('/').collect();
+    let ["repos", owner, repo, "pulls", number, "requested_reviewers"] = segments[..] else {
+        return false;
+    };
+    valid_repo_component(owner)
+        && valid_repo_component(repo)
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The accepted form, for a refused `gh api` call on the reviewers endpoint.
+fn review_request_hint(cmd: &ParsedCommand, policy: &GatePolicy) -> &'static str {
+    if policy.scope_check
+        && cmd
+            .api_endpoint
+            .as_deref()
+            .is_some_and(|e| e.contains("requested_reviewers"))
+    {
+        "\nRequesting reviewers is allowed without that key, for a repository in scope and in \
+         this form: gh api -X POST repos/<owner>/<repo>/pulls/<number>/requested_reviewers \
+         -f 'reviewers[]=<login>' (or 'team_reviewers[]=<slug>'). Write the path out in full, \
+         and use no other fields, --input or extra headers."
+    } else {
+        ""
+    }
+}
+
 /// Destination host for a `gh api` command that passed [`github_api_endpoint_path`].
 ///
 /// An absolute URL (only `https://api.github.com/` passes that check) decides
@@ -4151,6 +4258,16 @@ fn gate_decision(
         };
     }
 
+    // Without the scope check nothing holds the write to a repository.
+    let review_request =
+        policy.scope_check && result.decision == Decision::Block && is_review_request(args);
+    if review_request {
+        result = PolicyResult {
+            decision: Decision::ScopeCheck,
+            reason: "requesting pull request reviewers is allowed only in repositories in scope",
+        };
+    }
+
     // gh keeps the last `--hostname`; a check reading another one would
     // approve one host and let gh, and the github.com token, go to another.
     // Nothing needs two, so refuse rather than pick.
@@ -4363,6 +4480,14 @@ fn gate_decision(
             };
 
             if let Some(member) = is_repo_in_scope(&cmd, &scope, invocation_repo.as_deref()) {
+                if review_request {
+                    // The path names the repository, so only the host is open:
+                    // `GH_REPO` alone leaves it to gh's default host.
+                    return Ok(GateApproval {
+                        host_pin: Some(split_member(&member).0.to_string()),
+                        ..GateApproval::default()
+                    });
+                }
                 // The matched member, never the launch repository: pinning the
                 // launch repo with a set in play is #213, N repositories wide.
                 Ok(GateApproval {
@@ -4483,7 +4608,7 @@ fn gate_decision(
                 )
             } else {
                 format!("Reason: {}", result.reason)
-            },
+            } + review_request_hint(&cmd, policy),
             agent_note: &[
                 "This operation is restricted by the cplt sandbox to prevent unintended changes.",
                 NOTE,
@@ -16647,6 +16772,230 @@ mod tests {
             .is_ok(),
             "a GET is scope-checked, not refused"
         );
+    }
+
+    const REVIEWERS: &str = "repos/o/r/pulls/7/requested_reviewers";
+
+    fn review_gate(args: &[&str], policy: &GatePolicy) -> Result<GateApproval, Refusal> {
+        let scope = ["o/r".to_string(), "example.ghe.com/x/y".to_string()];
+        gate_with_scope_resolver_for(
+            args,
+            policy,
+            Some(&ghe_hosts()),
+            &[],
+            || Ok(scope.to_vec()),
+            None,
+        )
+    }
+
+    /// #1360: the one REST write allowed with `allow_api_write` off.
+    #[test]
+    fn review_requests_are_allowed_in_scope() {
+        let f = "reviewers[]=octocat";
+        let long_method = "--method=POST";
+        let slash = format!("/{REVIEWERS}");
+        let url = format!("https://api.github.com/{REVIEWERS}");
+        for args in [
+            vec!["api", "-X", "POST", REVIEWERS, "-f", f],
+            vec!["api", "-XPOST", REVIEWERS, "-f", f],
+            vec!["api", "-X=POST", REVIEWERS, "-f", f],
+            vec!["api", "--method", "POST", REVIEWERS, "-f", f],
+            vec!["api", long_method, REVIEWERS, "--raw-field", f],
+            // Fields alone make gh send a POST.
+            vec!["api", REVIEWERS, "-f", f],
+            vec!["api", REVIEWERS, "-F", f],
+            vec!["api", REVIEWERS, "-freviewers[]=octocat"],
+            vec!["api", REVIEWERS, "--field=reviewers[]=octocat"],
+            vec!["api", &slash, "-f", f],
+            vec!["api", &url, "-f", f],
+            vec!["api", "repos/O/R/pulls/7/requested_reviewers", "-f", f],
+            vec![
+                "api",
+                "-X",
+                "POST",
+                REVIEWERS,
+                "-f",
+                "reviewers[]=copilot-pull-request-reviewer[bot]",
+            ],
+            vec!["api", REVIEWERS, "-f", f, "-f", "team_reviewers[]=my_team"],
+            vec![
+                "api",
+                REVIEWERS,
+                "-f",
+                f,
+                "-H",
+                "Accept: application/vnd.github+json",
+                "--header=X-GitHub-Api-Version: 2022-11-28",
+            ],
+            vec!["api", REVIEWERS, "-f", f, "--silent", "--jq", ".number"],
+            vec!["api", "--hostname", "github.com", REVIEWERS, "-f", f],
+        ] {
+            let approval = review_gate(&args, &GatePolicy::default())
+                .unwrap_or_else(|e| panic!("{args:?} should be allowed: {e}"));
+            // Pinned, so gh's own default host cannot decide the target.
+            assert_eq!(approval.host_pin.as_deref(), Some("github.com"), "{args:?}");
+        }
+        let ghe = "repos/x/y/pulls/7/requested_reviewers";
+        let approval = review_gate(
+            &["api", "--hostname", "example.ghe.com", ghe, "-f", f],
+            &GatePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(approval.host_pin.as_deref(), Some("example.ghe.com"));
+    }
+
+    #[test]
+    fn other_forms_of_a_review_request_stay_blocked() {
+        let f = "reviewers[]=octocat";
+        let blocked = |args: &[&str]| {
+            assert!(
+                !is_review_request(args),
+                "{args:?} is not an accepted review request"
+            );
+            assert!(
+                review_gate(args, &GatePolicy::default()).is_err(),
+                "{args:?} should be refused"
+            );
+        };
+        for endpoint in [
+            "repos/{owner}/{repo}/pulls/7/requested_reviewers",
+            "repos/:owner/:repo/pulls/7/requested_reviewers",
+            "repos/o/r/pulls/{branch}/requested_reviewers",
+            "repos/o/r/pulls/abc/requested_reviewers",
+            "repos/o/r/pulls/-7/requested_reviewers",
+            "repos/o/r/pulls//requested_reviewers",
+            "repos/o/r/pulls/7/requested_reviewers/",
+            "repos/o/r/pulls/7/requested_reviewers/1",
+            "repos/o/r/pulls/7/requested_reviewers?x=1",
+            "repos/o/r/pulls/7/requested_reviewers#x",
+            "repos/o/r/pulls/7/Requested_Reviewers",
+            "repos/o/r/pulls/7/requested%5Freviewers",
+            "repos/%6F/r/pulls/7/requested_reviewers",
+            "repos/o/r/pulls/7/../7/requested_reviewers",
+            "repos/o/../r/pulls/7/requested_reviewers",
+            "//repos/o/r/pulls/7/requested_reviewers",
+            "REPOS/o/r/pulls/7/requested_reviewers",
+            "repos/o/r/issues/7/requested_reviewers",
+            "repos/o/r/pulls/7",
+            "repos/o/r/pulls/7/reviews",
+            "pulls/7/requested_reviewers",
+            "http://api.github.com/repos/o/r/pulls/7/requested_reviewers",
+            "https://example.com/repos/o/r/pulls/7/requested_reviewers",
+            "https://api.github.com:443/repos/o/r/pulls/7/requested_reviewers",
+            "graphql",
+        ] {
+            blocked(&["api", "-X", "POST", endpoint, "-f", f]);
+        }
+        for extra in [
+            // Method.
+            &["-f", f, "-X", "DELETE"][..],
+            &["-f", f, "-XDELETE"],
+            &["-f", f, "-X", "PUT"],
+            &["-f", f, "--method=PATCH"],
+            &["-f", f, "-X", "POST", "-X", "POST"],
+            &["-f", f, "-X", "POST", "--method=DELETE"],
+            &["-f", f, "-X"],
+            &["-f", f, "-iXPOST"],
+            // Fields and body.
+            &["-X", "POST"],
+            &["-f", "reviewers=octocat"],
+            &["-f", "reviewers[]"],
+            &["-f", "reviewers[]="],
+            &["-f", "reviewers[][login]=octocat"],
+            &["-f", f, "-f", "body=x"],
+            &["-f", f, "--field=event=APPROVE"],
+            &["-F", "reviewers[]=@/etc/hosts"],
+            &["-F", "reviewers[]=@-"],
+            &["-F", "team_reviewers[]=@file"],
+            &["-F", "reviewers[]={owner}"],
+            &["-F", "reviewers[]=:owner"],
+            &["-f", "reviewers[]=a b"],
+            &["-f", "reviewers[]=[bot]"],
+            &["-f", f, "--input", "body.json"],
+            &["-f", f, "--input=-"],
+            &["--input", "-"],
+            // Headers.
+            &["-f", f, "-H", "X-HTTP-Method-Override: DELETE"],
+            &["-f", f, "-H", "X_HTTP_Method_Override: POST"],
+            &["-f", f, "-HX-Method-Override: PATCH"],
+            &["-f", f, "--header=Authorization: token x"],
+            &["-f", f, "-H", "Accept"],
+            // Anything else.
+            &["-f", f, "--hostname", "evil.example.com"],
+            &["-f", f, "-R", "o/r"],
+            &["-f", f, "--repo=o/r"],
+            &["-f", f, "--paginate"],
+            &["-f", f, "--silent=false"],
+            &["-f", f, "--"],
+            &["-f", f, "repos/x/y/pulls/7/requested_reviewers"],
+            &["-f", f, "-"],
+            &["-f", f, "-\u{e6}"],
+        ] {
+            let args = [&["api", REVIEWERS][..], extra].concat();
+            if extra.contains(&"evil.example.com") {
+                // An accepted form; the host check refuses it.
+                assert!(review_gate(&args, &GatePolicy::default()).is_err());
+            } else {
+                blocked(&args);
+            }
+        }
+        blocked(&["-R", "o/r", "api", REVIEWERS, "-f", f]);
+    }
+
+    #[test]
+    fn review_requests_are_held_to_the_scope() {
+        let f = "reviewers[]=octocat";
+        for args in [
+            &["api", "repos/a/b/pulls/7/requested_reviewers", "-f", f][..],
+            // The same name on another host is another repository.
+            &["api", "repos/x/y/pulls/7/requested_reviewers", "-f", f],
+            &["api", "--hostname", "example.ghe.com", REVIEWERS, "-f", f],
+        ] {
+            let err = review_gate(args, &GatePolicy::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("outside the startup repo"), "{args:?}: {err}");
+        }
+        let unscoped = GatePolicy {
+            scope_check: false,
+            ..GatePolicy::default()
+        };
+        let err = review_gate(&["api", REVIEWERS, "-f", f], &unscoped)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("Requesting reviewers is allowed"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_review_request_names_the_accepted_form() {
+        for args in [
+            &["api", REVIEWERS, "--input", "-"][..],
+            &["api", REVIEWERS, "-X", "DELETE", "-f", "reviewers[]=a"],
+            &[
+                "api",
+                "repos/{owner}/{repo}/pulls/7/requested_reviewers",
+                "-f",
+                "reviewers[]=a",
+            ],
+        ] {
+            let err = review_gate(args, &GatePolicy::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("-f 'reviewers[]=<login>'"), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn pr_edit_add_reviewer_stays_scope_checked() {
+        let edit = |repo| {
+            let args = ["pr", "edit", "7", "-R", repo, "--add-reviewer", "octocat"];
+            review_gate(&args, &GatePolicy::default())
+        };
+        assert_eq!(
+            edit("o/r").unwrap().repo_scope.as_deref(),
+            Some("github.com/o/r")
+        );
+        assert!(edit("a/b").is_err());
     }
 
     #[test]

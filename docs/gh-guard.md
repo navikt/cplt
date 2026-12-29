@@ -71,7 +71,7 @@ scope_check = true          # enforce repo-scoping on write commands
 block_auth_token = true     # deny "gh auth token" exfiltration
 inject_token = false        # no effect on macOS; Linux Copilot may need it
 unknown_command = "block"   # block|allow unrecognized gh commands
-allow_api_write = false     # allow gh api write (POST/PUT/PATCH) to current repo (opt-in)
+allow_api_write = false     # allow gh api write (POST/PUT/PATCH) to current repo (opt-in; review requests need no opt-in)
 allow_pr_merge = false      # allow gh pr merge into a ruleset-protected branch (opt-in)
 hosts = ["github.com"]      # GitHub hosts whose remotes are scoped; global config only
 allow_extensions = []       # gh extensions allowed to run, e.g. ["dash"]; global config only
@@ -460,6 +460,7 @@ subcommand.
 | `-X POST/PUT/PATCH` | Block | ScopeCheck | Write operation, opt-in required (in-scope only) |
 | `-X DELETE` | Block | Block | Destructive, always blocked |
 | `-f`, `-F` without `-X GET`, or `--input` | Block | ScopeCheck | Implies POST or sends a request body; opt-in required (in-scope only) |
+| `POST` to `repos/{o}/{r}/pulls/{n}/requested_reviewers` in the [accepted form](#requesting-reviewers) | ScopeCheck | ScopeCheck | Requests reviewers on a pull request (in-scope only) |
 | `graphql` endpoint | See [below](#gh-api-graphql) | See [below](#gh-api-graphql) | Read-only queries of allowlisted pull request and review-thread fields on a repository in scope, and three review-thread mutations with verified targets. Everything else is blocked |
 | `-H` with `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` (`_` counts as `-`) | Block | ScopeCheck, Block for `DELETE` or a repeated header | The header overrides `-X`, except `-X DELETE`. An empty value, `GET` and `HEAD` count as `POST` |
 | Write to `repos/{o}/{r}/pulls/{n}/merge` or `repos/{o}/{r}/merges` | Block | Block | A merge must go through `gh pr merge` and its `allow_pr_merge` check |
@@ -495,6 +496,36 @@ cplt config set --force gh_guard.allow_api_write true
 > **Note:** `allow_api_write` has no effect on `gh api graphql`. What GraphQL allows is
 > fixed, and described in [`gh api graphql`](#gh-api-graphql).
 
+### Requesting reviewers
+
+One REST write is allowed without `allow_api_write`: requesting reviewers on a
+pull request in a repository in scope.
+
+```bash
+gh api -X POST repos/<owner>/<repo>/pulls/<number>/requested_reviewers \
+  -f 'reviewers[]=copilot-pull-request-reviewer[bot]'
+```
+
+Any reviewer can be named, and GitHub notifies each user and team that is
+requested. `gh pr edit --add-reviewer` is scope-checked as before; it cannot
+request the Copilot reviewer by that login, which is why this call is allowed.
+
+The guard accepts only this form:
+
+- The path written out in full, with or without a leading `/` or
+  `https://api.github.com/`. Placeholders (`{owner}`), percent-escapes, query
+  strings and trailing segments are refused.
+- `POST`, given at most once with `-X` or `--method`, or implied by the fields.
+- One or more `reviewers[]=<login>` or `team_reviewers[]=<slug>` fields with
+  `-f` or `-F`. Any other field, a value read from a file or stdin, and
+  `--input` are refused.
+- Optionally `--jq`, `--silent`, `--hostname` for an approved host, and the
+  headers `Accept` and `X-GitHub-Api-Version`. Any other flag or header is
+  refused.
+
+Removing a review request (`DELETE`) stays blocked. With `scope_check` off the
+call is treated like any other raw write.
+
 ### API scope enforcement
 
 REST `GET` requests (including `-X GET` with `-f`/`-F` query parameters, without `--input`) are allowed cross-repo on:
@@ -524,7 +555,7 @@ gh sends a path without `repos/{owner}/{repo}` to the API root, not to the curre
 - `/users/{user}/events` and other user sub-paths beyond `/users/{user}` and `/users/{user}/repos`
 - `/user` and `/user/repos`, authenticated user details and private repos across all orgs
 
-All `gh api` writes (`POST`/`PUT`/`PATCH`, `-f`/`-F` without `-X GET`, or `--input`) remain restricted to repositories in the startup scope (and require `allow_api_write = true`). If an agent needs org-level access beyond `/orgs/{org}/repos`, the human should run those commands outside the sandbox.
+All `gh api` writes (`POST`/`PUT`/`PATCH`, `-f`/`-F` without `-X GET`, or `--input`) remain restricted to repositories in the startup scope (and require `allow_api_write = true`, except for [requesting reviewers](#requesting-reviewers)). If an agent needs org-level access beyond `/orgs/{org}/repos`, the human should run those commands outside the sandbox.
 
 ### `gh api graphql`
 
@@ -740,7 +771,7 @@ What the gh/git guard stops, and what it does not.
 | Agent modifies secrets/variables | `gh secret set/delete`, `gh variable set/delete` blocked |
 | Agent installs malicious gh extensions | `gh extension install/remove` blocked |
 | Agent operates on other repositories | `-R other/repo` checked via ScopeCheck |
-| Agent uses `gh api` POST to mutate state | Non-GET methods, `--input`, and `-f`/`-F` without `-X GET` are blocked by default; opt-in with `allow_api_write = true` (scope-checked to repos in scope, cross-repo writes still blocked) |
+| Agent uses `gh api` POST to mutate state | Non-GET methods, `--input`, and `-f`/`-F` without `-X GET` are blocked by default; opt-in with `allow_api_write = true` (scope-checked to repos in scope, cross-repo writes still blocked). [Requesting reviewers](#requesting-reviewers) on a pull request in scope is allowed without it |
 | Agent uses `gh api graphql` to read outside the repository | Queries must start at a repository in scope and select only allowlisted pull request and review-thread fields; fragments are refused. See [`gh api graphql`](#gh-api-graphql) |
 | Agent uses `gh api graphql` for mutations | Only `resolveReviewThread`, `unresolveReviewThread` and `addPullRequestReviewThreadReply` are allowed, after a lookup shows every target is in a repository in scope. The document is parsed, and anything unparseable is refused. See [`gh api graphql`](#gh-api-graphql) |
 

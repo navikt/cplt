@@ -1397,6 +1397,50 @@ fn gh_gate_allow_api_write_permits_post_in_scope() {
     );
 }
 
+/// #1360, against a stub gh: the approved argv reaches gh unchanged, on a host
+/// the inherited environment cannot choose.
+#[test]
+fn gh_gate_runs_review_request_without_allow_api_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let fake_gh = temp.path().join("gh");
+    std::fs::write(
+        &fake_gh,
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"${GH_REPO-}\" \"${GH_HOST-}\" \"$*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |repo: &str| {
+        let path = format!("repos/{repo}/pulls/7/requested_reviewers");
+        cplt_cmd()
+            .args(["gh-gate", "--repo-scope", "navikt/cplt", "--real-gh"])
+            .arg(&fake_gh)
+            .args(["--", "api", "-X", "POST", &path])
+            .args(["-f", "reviewers[]=copilot-pull-request-reviewer[bot]"])
+            .env("GH_HOST", "example.ghe.com")
+            .env("GH_REPO", "x/y")
+            .output()
+            .expect("cplt gh-gate should run")
+    };
+
+    let allowed = run("navikt/cplt");
+    assert_eq!(
+        String::from_utf8_lossy(&allowed.stdout).trim(),
+        "|github.com|api -X POST repos/navikt/cplt/pulls/7/requested_reviewers \
+         -f reviewers[]=copilot-pull-request-reviewer[bot]",
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    let refused = run("x/y");
+    assert!(refused.stdout.is_empty(), "gh must not run");
+    assert_refused(
+        &String::from_utf8_lossy(&refused.stderr),
+        refused.status.success(),
+        "outside the startup repo",
+    );
+}
+
 #[test]
 fn gh_gate_blocks_method_override_header_with_underscores() {
     let (_, stderr, ok) = gh_gate(&[

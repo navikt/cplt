@@ -1061,6 +1061,7 @@ Enable them and cplt intercepts `gh` and `git` through wrapper scripts in `$PATH
 | `gh pr merge`, `gh repo delete`, `gh release create` | 🔒 Blocked |
 | `git push origin main`, `git push --force` | 🔒 Blocked |
 | `gh api` (write to other repos) | 🔒 Scope-checked |
+| `gh api` (request reviewers on a pull request in scope) | ✅ Allowed, GitHub notifies the reviewers ([details](docs/gh-guard.md#requesting-reviewers)) |
 | `gh pr list`, `gh issue list`, `git commit` | ✅ Allowed |
 | `git push origin feature-branch` | ✅ Allowed with `protect_default_branch_only` |
 
