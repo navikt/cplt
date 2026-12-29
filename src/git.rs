@@ -357,31 +357,48 @@ pub fn trusted_git() -> Option<&'static Path> {
 /// `xcodebuild -find`, about 2 s per launch on a CI runner. `PATH` is pinned
 /// to `/usr/bin:/bin` because `xcrun --find` falls back to a `PATH` search for
 /// a tool the developer directory lacks. And the target must be an executable
-/// file that this process can neither write nor replace ([`shim_target`]), so
-/// a developer directory a user owns (a dragged-in `Xcode.app`) keeps the
-/// shim. Any failure keeps the shim too:
-/// slower, never less safe.
+/// file that this process can neither write nor replace ([`shim_target`]).
+///
+/// Otherwise, as with a developer directory a user owns (a dragged-in
+/// `Xcode.app`), the git in the active developer directory is used, whose
+/// location does not depend on that cache ([`developer_dir_git`]). The shim
+/// cannot be kept there: without a usable cache entry it starts `xcodebuild`,
+/// which [`confine`] forbids. It is kept only when neither lookup finds a git.
 #[cfg(target_os = "macos")]
-#[allow(clippy::disallowed_methods)] // /usr/bin/xcrun is absolute and SIP-protected
 fn past_xcrun_shim(git: PathBuf) -> PathBuf {
     if git != Path::new("/usr/bin/git") {
         return git;
     }
-    let Ok(out) = crate::clean_env::helper_command("/usr/bin/xcrun")
-        .args(["--find", "git"])
+    printed_path("/usr/bin/xcrun", &["--find", "git"])
+        .and_then(|target| shim_target(&target))
+        .or_else(|| developer_dir_git(&printed_path("/usr/bin/xcode-select", &["-p"])?))
+        .unwrap_or(git)
+}
+
+/// The path a system tool prints, or `None` when it fails.
+#[cfg(target_os = "macos")]
+fn printed_path(tool: &str, args: &[&str]) -> Option<PathBuf> {
+    let out = crate::clean_env::helper_command(tool)
+        .args(args)
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    else {
-        return git;
-    };
-    let target = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        .ok()?;
     out.status
         .success()
-        .then(|| shim_target(&target))
-        .flatten()
-        .unwrap_or(git)
+        .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// The git in developer directory `dir`, symlinks resolved. It may belong to
+/// the user: the shim would run the same file.
+#[cfg(target_os = "macos")]
+fn developer_dir_git(dir: &Path) -> Option<PathBuf> {
+    let git = dir.join("usr/bin/git");
+    if !git.is_absolute() || !is_executable_file(&git) {
+        return None;
+    }
+    std::fs::canonicalize(git).ok()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2134,30 +2151,41 @@ pub(crate) mod tests {
         }
     }
 
-    /// On macOS with the Command Line Tools installed, the resolved git is the
-    /// one behind the shim, and it passes the same check.
+    /// On macOS the resolved git is the one behind the shim, whoever owns the
+    /// developer directory: the shim may start `xcodebuild`.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_resolves_past_the_xcrun_shim() {
+        let shim = Path::new("/usr/bin/git");
         let Some(git) = trusted_git() else { return };
-        let clt = "/Library/Developer/CommandLineTools/usr/bin/git";
-        #[allow(clippy::disallowed_methods)] // absolute, SIP-protected
-        let found = Command::new("/usr/bin/xcrun")
-            .args(["--find", "git"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .ok();
-        if trusted_binary("git").as_deref() != Some(Path::new("/usr/bin/git"))
-            || found.as_deref() != Some(clt)
-        {
-            return; // No shim, or it points at a developer dir other than the CLT.
+        let Some(dir) = printed_path("/usr/bin/xcode-select", &["-p"]) else {
+            return;
+        };
+        if trusted_binary("git").as_deref() != Some(shim) || developer_dir_git(&dir).is_none() {
+            return;
         }
-        assert_ne!(
-            git,
-            Path::new("/usr/bin/git"),
-            "still going through the shim"
+        assert_ne!(git, shim, "still going through the shim");
+        if dir == Path::new("/Library/Developer/CommandLineTools") {
+            assert_eq!(shim_target(git).as_deref(), Some(git), "{git:?}");
+        }
+    }
+
+    /// A git the user owns is found, unlike by `shim_target`; anything that is
+    /// not an executable below an absolute directory is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_developer_dir_the_user_owns_still_gives_its_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(developer_dir_git(dir.path()), None, "no git there");
+        std::fs::create_dir_all(dir.path().join("usr/bin")).unwrap();
+        let git = dir.path().join("usr/bin/git");
+        plant_executable(&git);
+        assert_eq!(shim_target(&git), None);
+        assert_eq!(
+            developer_dir_git(dir.path()),
+            Some(std::fs::canonicalize(&git).unwrap())
         );
-        assert_eq!(shim_target(git).as_deref(), Some(git), "{git:?}");
+        assert_eq!(developer_dir_git(Path::new("")), None, "relative");
     }
 
     /// Spelled out independently of the const, like the override table above: a
