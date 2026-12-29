@@ -1542,9 +1542,9 @@ mod tests {
             return;
         }
         assert!(
-            problems
-                .iter()
-                .any(|p| p.dir == locked && p.detail.starts_with("cannot read")),
+            problems.iter().any(|p| p.dir == locked
+                && p.detail.starts_with("cannot read")
+                && p.fix == LinkFix::Unreadable),
             "{problems:?}"
         );
 
@@ -1554,7 +1554,9 @@ mod tests {
         std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let expected = format!("cannot read {}:", admin.display());
         assert!(
-            problems.iter().any(|p| p.detail.starts_with(&expected)),
+            problems
+                .iter()
+                .any(|p| p.detail.starts_with(&expected) && p.fix == LinkFix::Unreadable),
             "{problems:?}"
         );
     }
@@ -1577,7 +1579,9 @@ mod tests {
         std::fs::create_dir(deep.join("d")).unwrap();
         let problems = link_problems(&common, &root, DEFAULT_WALK_MAX_DIRS);
         assert!(
-            problems.iter().any(|p| p.detail.contains("levels below")),
+            problems
+                .iter()
+                .any(|p| p.detail.contains("levels below") && p.fix == LinkFix::TooDeep),
             "{problems:?}"
         );
     }
@@ -2457,6 +2461,12 @@ mod tests {
             clean(at);
         }
 
+        // The root itself as a repository: not something to move out of it.
+        assert!(git_in(&root, &["init", "-q"]));
+        refused(LinkFix::Relink);
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        clean("root repository");
+
         // Symlink out of the worktree: only the link goes.
         std::os::unix::fs::symlink(&new, root.join("wt/link")).unwrap();
         let err = refused(LinkFix::Symlink);
@@ -2501,6 +2511,14 @@ mod tests {
         assert!(err.contains("copy out any work"), "{err}");
         std::fs::remove_dir_all(root.join("wt")).unwrap();
         clean("unregistered");
+
+        // The project's own .git is gone when the session ends.
+        std::fs::rename(&common, base.join("moved-git")).unwrap();
+        let found = session_end_problems(&home, &main, &root, DEFAULT_WALK_MAX_DIRS);
+        assert_eq!(
+            found.iter().map(|p| p.fix).collect::<Vec<_>>(),
+            [LinkFix::Repository]
+        );
     }
 
     /// Findings that share a fix share one line, and a finding whose text
