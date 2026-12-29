@@ -745,6 +745,37 @@ mod e2e_tests {
         );
     }
 
+    /// Doctor shows the hint without asking mise, so it is there even when
+    /// mise would report nothing missing: the only pin is for another OS.
+    #[test]
+    fn e2e_doctor_always_shows_the_mise_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[tools]\nnode = { version = \"24\", os = [\"windows\"] }\n",
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("mise")).unwrap();
+        std::fs::write(
+            home.path().join("mise/config.toml"),
+            "[settings]\ntrusted_config_paths = [\"/\"]\n",
+        )
+        .unwrap();
+        let output = cplt_cmd()
+            .args(["--no-proxy", "doctor"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .current_dir(dir.path())
+            .output()
+            .expect("binary should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("mise.toml pins tool versions. Run `mise install`"),
+            "{stdout}"
+        );
+    }
+
     /// The launcher's exec-time argv and environment stay readable by any
     /// same-user process, sandboxed or not. A value exported to cplt must not
     /// appear there: cplt re-execs itself with an empty environment first.
