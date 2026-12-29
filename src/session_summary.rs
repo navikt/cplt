@@ -75,7 +75,7 @@ pub const MESSAGE_IDS: &[(&str, &str)] = &[
     ),
     (
         "warn.antigravity-command",
-        "an Antigravity statusLine or title command changed, or could not be checked",
+        "an Antigravity statusLine, title or editor command changed, or could not be checked",
     ),
     (
         "warn.bubblewrap-unavailable",

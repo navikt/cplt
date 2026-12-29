@@ -1688,7 +1688,16 @@ fn golden_session_end_names_a_changed_antigravity_command() {
     std::fs::write(&settings, "{}").unwrap();
 
     let sh = |script: &str| {
-        let args = ["--yes", "--no-validate", "--quiet", "exec", "--"];
+        // `exec` grants no Antigravity folder, and Linux has a private /tmp.
+        let args = [
+            "--yes",
+            "--no-validate",
+            "--quiet",
+            "--allow-write",
+            settings.parent().unwrap().to_str().unwrap(),
+            "exec",
+            "--",
+        ];
         let (_, stderr, status) = launch(
             &home,
             repo.path(),

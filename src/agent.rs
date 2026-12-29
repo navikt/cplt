@@ -3640,7 +3640,8 @@ enum JsonNode {
 const ANTIGRAVITY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 
 /// The commands Antigravity runs from its user `settings.json`
-/// (`statusLine.command` and `title.command`), read before and after a session.
+/// (`statusLine.command`, `title.command` and a custom `editor`), read before
+/// and after a session.
 /// The file stays writable, like other agent settings (#1282), so a new or
 /// changed command is reported instead.
 pub struct AntigravityCommands {
@@ -3676,7 +3677,7 @@ impl AntigravityCommands {
     pub fn notice(&self, after: &Self) -> Option<String> {
         let unchecked = |why: &str| {
             Some(format!(
-                "Could not check statusLine.command and title.command in \
+                "Could not check statusLine.command, title.command and editor in \
                  ~/{ANTIGRAVITY_SETTINGS} after this session: {why}. Antigravity runs these \
                  commands. Check the file before you start Antigravity outside cplt."
             ))
@@ -3713,19 +3714,32 @@ fn antigravity_commands(text: &str) -> Option<std::collections::BTreeSet<(&'stat
     // Antigravity is a Go program, and Go matches JSON names in any case, with
     // `ſ` equal to `s`. Protobuf JSON also accepts `status_line`.
     let is = |name: &str, want: &str| name.replace('_', "").to_uppercase() == want;
-    let root: JsonEntries<JsonNode> = serde_json::from_str(&strip_jsonc(text)).ok()?;
+    let root: JsonEntries<JsonNode> = serde_json::from_str(text).ok()?;
     let mut commands = std::collections::BTreeSet::new();
     for (name, node) in root.0 {
         let key = if is(&name, "STATUSLINE") {
             "statusLine.command"
         } else if is(&name, "TITLE") {
             "title.command"
+        } else if is(&name, "EDITOR") {
+            match node {
+                JsonNode::Other(Value::Null) => {}
+                // Built-in choices, which Antigravity may write itself.
+                JsonNode::Other(Value::String(s))
+                    if matches!(s.as_str(), "" | "auto" | "vim" | "emacs") => {}
+                JsonNode::Other(Value::String(s)) => {
+                    commands.insert(("editor", s));
+                }
+                _ => return None,
+            }
+            continue;
         } else {
             continue;
         };
         let fields = match node {
             JsonNode::Object(JsonEntries(fields)) => fields,
-            JsonNode::Other(Value::Null) => continue,
+            // Antigravity reads a boolean as "no command".
+            JsonNode::Other(Value::Null | Value::Bool(_)) => continue,
             JsonNode::Other(_) => return None,
         };
         for (_, value) in fields.into_iter().filter(|(n, _)| is(n, "COMMAND")) {
@@ -5514,8 +5528,8 @@ mod tests {
 
     #[test]
     fn antigravity_unchanged_commands_are_not_reported() {
-        let after = "// note\n{\"model\":\"x\",\"title\":{\"command\":\"b\"},\
-                     \"statusLine\":{\"command\":\"a\",\"type\":\"\"},}";
+        let after = r#"{"model":"x","title":{"command":"b"},
+                        "statusLine":{"command":"a","type":""}}"#;
         assert_eq!(antigravity_notice(Some(AGY_BOTH), Some(after)), None);
         assert_eq!(antigravity_notice(None, None), None);
     }
@@ -5523,8 +5537,23 @@ mod tests {
     #[test]
     fn antigravity_removed_command_is_not_reported() {
         let empty = r#"{"statusLine":{"command":""},"title":null}"#;
-        for after in [None, Some("{}"), Some(empty)] {
+        let off = r#"{"statusLine":false,"title":true}"#;
+        for after in [None, Some("{}"), Some(empty), Some(off)] {
             assert_eq!(antigravity_notice(Some(AGY_BOTH), after), None);
+        }
+    }
+
+    #[test]
+    fn antigravity_custom_editor_is_reported() {
+        let mine = r#"{"editor":"nano"}"#;
+        for before in [None, Some(r#"{"editor":"auto"}"#), Some(mine)] {
+            let n = antigravity_notice(before, Some(r#"{"editor":"./x"}"#)).unwrap();
+            assert!(n.starts_with("editor in"), "{n}");
+        }
+        assert_eq!(antigravity_notice(Some(mine), Some(mine)), None);
+        for builtin in ["auto", "vim", "emacs", ""] {
+            let after = format!(r#"{{"editor":"{builtin}"}}"#);
+            assert_eq!(antigravity_notice(None, Some(&after)), None);
         }
     }
 
@@ -5550,6 +5579,7 @@ mod tests {
             "[]",
             r#"{"statusLine":"x"}"#,
             r#"{"title":{"command":["x"]}}"#,
+            r#"{"editor":["x"]}"#,
             &big,
         ] {
             let n = antigravity_notice(Some(AGY_BOTH), Some(bad)).unwrap();
