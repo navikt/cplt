@@ -1965,6 +1965,7 @@ mod tests {
             .find(|p| p.detail.contains("sandbox.worktree_walk_max_dirs"))
             .unwrap_or_else(|| panic!("{problems:?}"));
         assert!(p.detail.contains("more than 3 directories"), "{p:?}");
+        assert_eq!(p.fix, LinkFix::InDetail, "the detail names the fix");
         let big = format!("{}: ", root.join("big").display());
         let small = format!("{}: 1", root.join("small").display());
         assert!(p.detail.contains(&big), "{p:?}");
