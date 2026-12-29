@@ -9749,6 +9749,9 @@ fn run_audited_session(
     let mut proxy_handle = proxy_handle;
     s.prepared.create_placeholder_dirs();
     let managed_guard = s.prepared.guard_managed();
+    // For every agent and `cplt exec`: a write grant or the project can cover
+    // the file, or the file it links to.
+    let antigravity_before = agent::AntigravityCommands::read(s.home_dir);
     let audit_mode = audit::AuditMode::for_run(audit_enabled, cli.observe_domains);
     let (exit_code, snapshot, settled) = audit::run(
         s.project_dir,
@@ -9793,6 +9796,9 @@ fn run_audited_session(
         if needs_snapshot && !settled {
             ui::warn_id("warn.managed-unsettled", config::UNSETTLED_MANAGED_WARNING);
         }
+    }
+    if let Some(line) = antigravity_before.notice(&agent::AntigravityCommands::read(s.home_dir)) {
+        ui::warn_id("warn.antigravity-command", &line);
     }
     agent_post(audit_mode, settled);
     if resolved.git_guard.enabled
