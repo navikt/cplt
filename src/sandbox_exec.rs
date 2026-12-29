@@ -241,7 +241,7 @@ fn configure_command(
     cplt_exec_denied: Option<&Path>,
     // #1057: the OpenCode store's parent is agent-writable; no handover.
     opencode_auth_refused: Option<&str>,
-) {
+) -> Result<(), String> {
     for arg in copilot_args {
         cmd.arg(arg);
     }
@@ -493,7 +493,7 @@ fn configure_command(
             pnpm_shadow_dir,
             worktree_root,
             cplt_exec_denied,
-        );
+        )?;
         if gh_guard.enabled && scratch.join("bin").join("gh").is_file() {
             route_github_credentials_through_gh_guard(cmd, inherit_env);
         }
@@ -507,6 +507,7 @@ fn configure_command(
             &crate::scratch::pnpm_path_roots(home_dir, env_home.as_deref()),
         );
     }
+    Ok(())
 }
 
 /// Inject GH_TOKEN into the command env if not already present.
@@ -992,19 +993,16 @@ fn install_command_wrappers(
     pnpm_shadow_dir: Option<&Path>,
     worktree_root: Option<&Path>,
     cplt_exec_denied: Option<&Path>,
-) {
-    // Find cplt binary (ourselves)
-    let Ok(cplt_bin) = std::env::current_exe() else {
-        return;
-    };
-
+) -> Result<(), String> {
     let bin_dir = scratch_dir.join("bin");
-    if std::fs::create_dir_all(&bin_dir).is_err() {
-        return;
-    }
-
+    let mut installed: Vec<&str> = Vec::new();
+    let cplt_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        // Nothing to install, so nothing is lost.
+        Err(_) if !gh_guard.enabled && !git_guard.enabled => PathBuf::new(),
+        Err(e) => return Err(format!("cannot find the cplt binary for the guards: {e}")),
+    };
     let cplt_str = cplt_bin.to_string_lossy();
-    let mut installed_any = false;
 
     // The git both wrappers bake in and run INSIDE the sandbox.
     //
@@ -1154,12 +1152,8 @@ fn install_command_wrappers(
                     .as_deref(),
             )
         };
-        match crate::scratch::write_session_file(&bin_dir.join("gh"), script.as_bytes(), 0o755) {
-            Ok(()) => installed_any = true,
-            Err(e) => ui::warn(&format!(
-                "gh guard not installed: cannot write its wrapper: {e}"
-            )),
-        }
+        write_guard_wrapper(&bin_dir, "gh", &script)?;
+        installed.push("gh");
     }
 
     // Install git guard wrapper (only if git_guard enabled). It runs
@@ -1294,17 +1288,17 @@ fn install_command_wrappers(
                 &repo_facts,
             )
         };
-        match crate::scratch::write_session_file(&bin_dir.join("git"), script.as_bytes(), 0o755) {
-            Ok(()) => installed_any = true,
-            Err(e) => ui::warn(&format!(
-                "git guard not installed: cannot write its wrapper: {e}"
-            )),
-        }
+        write_guard_wrapper(&bin_dir, "git", &script)?;
+        installed.push("git");
+    }
+
+    if let Some(w) = guards_not_executable(&bin_dir, &installed) {
+        ui::warn(&w);
     }
 
     // Prepend {scratch}/bin to PATH so wrappers shadow the real binaries.
     let mut prefixes = Vec::new();
-    if installed_any {
+    if !installed.is_empty() {
         prefixes.push(bin_dir.as_path());
     }
     if let Some(shadow) = pnpm_shadow_dir {
@@ -1313,6 +1307,50 @@ fn install_command_wrappers(
     if !prefixes.is_empty() {
         prepend_path(cmd, &prefixes);
     }
+    Ok(())
+}
+
+/// Write one guard wrapper. An error stops the launch: without the wrapper the
+/// session would run the real command with the guard configured but absent.
+fn write_guard_wrapper(bin_dir: &Path, name: &str, script: &str) -> Result<(), String> {
+    let path = bin_dir.join(name);
+    std::fs::create_dir_all(bin_dir)
+        .and_then(|()| crate::scratch::write_session_file(&path, script.as_bytes(), 0o755))
+        .map_err(|e| {
+            format!(
+                "cannot write the {name} guard wrapper {}: {e}. The guard is on, so cplt does \
+                 not start without it. Check that the directory is writable and the disk is \
+                 not full.",
+                path.display()
+            )
+        })
+}
+
+/// The warning for guard wrappers the system will not execute, which is how a
+/// `noexec` filesystem looks: the shell skips such a file on PATH and runs the
+/// real command. Warned, not refused: sessions on such a home start today.
+fn guards_not_executable(bin_dir: &Path, installed: &[&str]) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let blocked: Vec<&str> = installed
+        .iter()
+        .copied()
+        .filter(|name| {
+            std::ffi::CString::new(bin_dir.join(name).as_os_str().as_bytes())
+                // SAFETY: `p` is a NUL-terminated path that outlives the call.
+                .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } != 0)
+        })
+        .collect();
+    if blocked.is_empty() {
+        return None;
+    }
+    let guards = blocked.join(" and ");
+    Some(format!(
+        "The {guards} guard does not work in this session: files in {} cannot be executed \
+         (is the filesystem mounted noexec?), so {guards} commands run without it. Mount a \
+         filesystem that allows execution at ~/.cplt-scratch. See \"Scratch directories live \
+         in ~/.cplt-scratch\" in docs/known-impacts.md.",
+        bin_dir.display()
+    ))
 }
 
 /// Point git's credential helper for `https://github.com` at the `gh` on PATH,
@@ -1397,14 +1435,14 @@ fn install_push_hint_helper(
     };
     let dir = scratch.join("bin");
     let path = dir.join("cplt-push-hint-credential");
-    if std::fs::create_dir_all(&dir).is_err()
-        || crate::scratch::write_session_file(
-            &path,
-            push_hint_helper_script(hint).as_bytes(),
-            0o755,
-        )
-        .is_err()
-    {
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| {
+        crate::scratch::write_session_file(&path, push_hint_helper_script(hint).as_bytes(), 0o755)
+    }) {
+        ui::warn(&format!(
+            "The hint for a failed git push will not be shown in this session: cannot write \
+             {}: {e}",
+            path.display()
+        ));
         return;
     }
     let current = match cmd.get_envs().find(|(k, _)| *k == "GIT_CONFIG_COUNT") {
@@ -1456,7 +1494,14 @@ fn install_open_url_shims(
     let Ok(cplt) = std::env::current_exe() else {
         return;
     };
-    if std::fs::create_dir_all(&dir).is_err() {
+    let failed = |path: &Path, e: &std::io::Error| {
+        ui::warn(&format!(
+            "MCP login links will not open in the browser in this session: cannot write {}: {e}",
+            path.display()
+        ));
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        failed(&dir, &e);
         return;
     }
     for name in crate::mcp_broker::OPEN_URL_SHIMS {
@@ -1478,7 +1523,8 @@ fn install_open_url_shims(
             )
         };
         let path = dir.join(name);
-        if crate::scratch::write_session_file(&path, script.as_bytes(), 0o755).is_err() {
+        if let Err(e) = crate::scratch::write_session_file(&path, script.as_bytes(), 0o755) {
+            failed(&path, &e);
             return;
         }
     }
@@ -2135,7 +2181,7 @@ pub fn exec(
     let mut cmd = Command::new(SANDBOX_EXEC);
     cmd.arg("-p").arg(&sandbox.profile_text).arg(copilot_bin);
 
-    configure_command(
+    if let Err(e) = configure_command(
         &mut cmd,
         copilot_args,
         &sandbox.project_dir,
@@ -2164,7 +2210,10 @@ pub fn exec(
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
         sandbox.opencode_auth_refused.as_deref(),
-    );
+    ) {
+        ui::error(&e);
+        return 1;
+    }
 
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
     if let Some(n) = apply_session_env(
@@ -2299,7 +2348,7 @@ pub fn exec(
     // Direct Landlock + seccomp path (also the auto-detect fallback).
     let mut cmd = Command::new(copilot_bin);
 
-    configure_command(
+    if let Err(e) = configure_command(
         &mut cmd,
         copilot_args,
         &sandbox.project_dir,
@@ -2328,7 +2377,10 @@ pub fn exec(
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
         sandbox.opencode_auth_refused.as_deref(),
-    );
+    ) {
+        ui::error(&e);
+        return 1;
+    }
 
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
     if let Some(n) = apply_session_env(
@@ -2617,7 +2669,7 @@ fn exec_bwrap(
 
     let mut cmd = Command::new(&wrapper.bwrap_path);
     cmd.args(&bwrap_argv);
-    configure_command(
+    if let Err(e) = configure_command(
         &mut cmd,
         &[],
         &sandbox.project_dir,
@@ -2646,7 +2698,20 @@ fn exec_bwrap(
         sandbox.opencode_v2,
         sandbox.cplt_exec_denied.as_deref(),
         sandbox.opencode_auth_refused.as_deref(),
-    );
+    ) {
+        ui::error(&e);
+        // SAFETY: descriptors this function opened and nothing else holds;
+        // the info pair is -1 when unused.
+        unsafe {
+            for fd in [policy_read_fd, policy_write_fd, read_fd, write_fd] {
+                libc::close(fd);
+            }
+            for fd in info_fds.into_iter().filter(|fd| *fd >= 0) {
+                libc::close(fd);
+            }
+        }
+        return BwrapOutcome::Ran(1);
+    }
     apply_deny_env_and_credential(&mut cmd, deny_env, sandbox.keychain_substitute.as_ref());
     if let Some(n) = apply_session_env(
         &mut cmd,
@@ -3815,7 +3880,8 @@ mod gh_config_dir_pin_tests {
                     None,
                     None,
                     None,
-                );
+                )
+                .unwrap();
             },
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
@@ -3835,6 +3901,28 @@ mod gh_config_dir_pin_tests {
             || {
                 assert_eq!(super::launch_gh_config_dir(), None);
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod guard_executability_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_wrapper_that_cannot_run_is_named_in_the_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, mode) in [("gh", 0o755), ("git", 0o644)] {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(super::guards_not_executable(tmp.path(), &["gh"]), None);
+        let w = super::guards_not_executable(tmp.path(), &["gh", "git"]).unwrap();
+        assert!(w.starts_with("The git guard does not work"), "{w}");
+        assert!(
+            w.contains("noexec") && w.contains("known-impacts.md"),
+            "{w}"
         );
     }
 }
@@ -3877,7 +3965,8 @@ mod git_transport_env_record_tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         if scratch.join("bin/git").is_symlink() {
             return; // no git available

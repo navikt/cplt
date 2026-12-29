@@ -2621,6 +2621,8 @@ fn tilde(home: &Path, path: &Path) -> String {
 
 /// The short tool-dir line (#1314); `grant` names the key that would allow it.
 fn tool_dir_short(home: &Path, var: &str, path: &Path, grant: Option<&str>) -> String {
+    // A grant there would be refused, so the hint must not suggest one.
+    let grant = grant.filter(|_| sandbox::scratch_base_grant(home, path).is_none());
     let allow = grant.map_or(String::new(), |g| format!(" To allow it: add it to {g}."));
     format!(
         "Ignoring {var} ({}): no access added.{allow} Details: cplt --verbose",
@@ -8385,6 +8387,9 @@ impl HostProbe {
 /// The next step for a refused env tool dir: a copy-pasteable grant when the
 /// path passes the hint safety checks, otherwise "point it elsewhere".
 fn tool_dir_grant_fix(home: &Path, path: &Path, kind: &str, var: &str, roots: &[&Path]) -> String {
+    if let Some(base) = sandbox::scratch_base_grant(home, path) {
+        return format!("Point {var} at a directory outside {}.", base.display());
+    }
     // A read grant is offered only for a dir that looks like the SDK it names.
     let sdk_ok = kind != "read"
         || match var {
@@ -20093,6 +20098,23 @@ mod tests {
         assert!(
             !tool_dir_grant_fix(&h, &work, "write", "GOCACHE", &[&proj]).contains("config set")
         );
+    }
+
+    /// A grant there is refused, so neither line may suggest one.
+    #[test]
+    fn tool_dir_in_the_scratch_base_gets_no_grant_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(home.path()).unwrap();
+        let cache = h.join(".cplt-scratch/s/go-build");
+        std::fs::create_dir_all(&cache).unwrap();
+        let other = h.join("go-build");
+        std::fs::create_dir_all(&other).unwrap();
+        let fix = |p: &Path| tool_dir_grant_fix(&h, p, "write", "GOCACHE", &[]);
+        let short = |p: &Path| tool_dir_short(&h, "GOCACHE", p, Some("allow.write"));
+        assert!(fix(&other).contains("config set") && short(&other).contains("allow.write"));
+        assert!(!fix(&cache).contains("config set"), "{}", fix(&cache));
+        assert!(fix(&cache).contains("outside"), "{}", fix(&cache));
+        assert!(!short(&cache).contains("allow.write"), "{}", short(&cache));
     }
 
     #[test]

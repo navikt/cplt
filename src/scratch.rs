@@ -2953,6 +2953,26 @@ mod tests {
         );
     }
 
+    /// The temp name is known in advance, so it can be taken already.
+    #[test]
+    fn write_session_file_writes_only_to_a_new_temp_file() {
+        let tmp = canonical_tempdir();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let file = tmp.path().join("git");
+        let temp = tmp.path().join(format!("git.tmp.{}", std::process::id()));
+
+        std::os::unix::fs::symlink(&target, &temp).unwrap();
+        assert!(write_session_file(&file, b"x", 0o755).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+        std::fs::remove_file(&temp).unwrap();
+        std::fs::hard_link(&target, &temp).unwrap();
+        assert!(write_session_file(&file, b"x", 0o755).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!file.exists());
+    }
+
     #[test]
     fn write_session_file_refuses_a_linked_directory() {
         let tmp = canonical_tempdir();

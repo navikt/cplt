@@ -2256,8 +2256,23 @@ run at the same time. These setups may notice the change:
 - A script or ignore rule that names the old path needs the new one. Inside a
   session, use `$TMPDIR`.
 - If `~/.cache` is on its own filesystem, scratch files now use space on the
-  filesystem that holds your home directory, and it must allow execution
-  (no `noexec`). `--no-scratch-dir` turns the directory off.
+  filesystem that holds your home directory.
+- That filesystem must allow execution. If it is mounted `noexec`, the gh and
+  git guards **do not work**: cplt puts their wrappers in the scratch directory,
+  the shell skips a file it cannot execute, and `gh` and `git` run unguarded.
+  Build tools that run binaries from `$TMPDIR` fail too. cplt warns at launch
+  and starts anyway. To get the guards back, remove `noexec`, or mount a
+  filesystem that allows execution at `~/.cplt-scratch`, owned by you with mode
+  `0700`. `--no-scratch-dir` is not a workaround for this, since it turns the
+  guards off as well.
+- `--allow-write`, `allow.write`, `allow.socket` and `--project-dir` are refused
+  when they name `~/.cplt-scratch` or something in it, because it holds the
+  files of every session. A session can already write its own `$TMPDIR`; to
+  share files between sessions, grant a directory elsewhere. A grant that covers
+  the whole home directory still works, with a warning that it includes
+  `~/.cplt-scratch`.
+- If a gh or git guard is on and its wrapper cannot be written, for example
+  because the disk is full, cplt does not start.
 - cplt must be able to create `~/.cplt-scratch`. Where the top level of the home
   directory is read-only, create it once with mode `0700`, or use
   `--no-scratch-dir`.

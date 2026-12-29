@@ -223,6 +223,23 @@ pub fn cplt_state_ancestor_grant(home: &Path, path: &Path) -> Option<PathBuf> {
         .find(|dir| canon(dir).starts_with(&resolved) || dir.starts_with(path))
 }
 
+/// The scratch base, when `path` is that directory or inside it. Links and
+/// `..` are resolved first. Every session's scratch directory is in there, so
+/// no session may be given write access to it.
+#[must_use]
+pub fn scratch_base_grant(home: &Path, path: &Path) -> Option<PathBuf> {
+    let base = crate::scratch::ScratchDir::base(home);
+    let canon = resolver(home);
+    (canon(path).starts_with(canon(&base)) || path.starts_with(&base)).then_some(base)
+}
+
+/// Whether a write grant on `path` covers the scratch base from above.
+#[must_use]
+pub fn covers_scratch_base(home: &Path, path: &Path) -> bool {
+    let canon = resolver(home);
+    canon(&crate::scratch::ScratchDir::base(home)).starts_with(canon(path))
+}
+
 /// nav-pilot's state directory, relative to `$HOME`.
 pub const NAV_PILOT_STATE_DIR: &str = ".nav-pilot";
 
