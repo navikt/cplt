@@ -401,8 +401,7 @@ strip_otlp_vendor_auth = true
 # inherit_env = false
 #
 # Enable per-session scratch directory for TMPDIR redirect (default: true).
-# Creates ~/.cache/cplt/tmp/{session}/ (Linux) or
-# ~/Library/Caches/cplt/tmp/{session}/ (macOS) with write+exec permissions
+# Creates ~/.cplt-scratch/{session}/ with write+exec permissions
 # so tools like `go test`, `mise` inline tasks, and `node-gyp` can work.
 # Cleaned up automatically on exit.
 # scratch_dir = true

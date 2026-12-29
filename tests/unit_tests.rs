@@ -3137,9 +3137,7 @@ fn write_grant_keeps_the_documented_write_exec_trees() {
         &SandboxConfig {
             project_dir: std::path::Path::new("/Users/test/repos/app"),
             extra_write: &write,
-            scratch_dir: Some(std::path::Path::new(
-                "/Users/test/Library/Caches/cplt/tmp/x",
-            )),
+            scratch_dir: Some(std::path::Path::new("/Users/test/.cplt-scratch/x")),
             ..base_profile_options()
         },
         &[],
@@ -3150,7 +3148,7 @@ fn write_grant_keeps_the_documented_write_exec_trees() {
         .expect("allow.write tree must get an exec-deny");
     let mut expected = vec![
         "/Users/test/repos/app".to_string(),
-        "/Users/test/Library/Caches/cplt/tmp/x".to_string(),
+        "/Users/test/.cplt-scratch/x".to_string(),
     ];
     expected.extend(
         cplt::sandbox::EXEC_IN_WRITABLE
@@ -6797,7 +6795,7 @@ fn env_otel_passes_through_for_opencode_agent() {
 
 #[test]
 fn profile_scratch_dir_adds_all_permissions() {
-    let scratch = std::path::Path::new("/Users/test/Library/Caches/cplt/tmp/abc123");
+    let scratch = std::path::Path::new("/Users/test/.cplt-scratch/abc123");
     let p = generate_profile(
         &SandboxConfig {
             scratch_dir: Some(scratch),
@@ -8173,7 +8171,7 @@ fn env_scratch_dir_sets_tmpdir_vars() {
         ("PATH", "/usr/bin"),
         ("TMPDIR", "/private/var/folders/old"),
     ]);
-    let scratch = std::path::Path::new("/Users/test/Library/Caches/cplt/tmp/session123");
+    let scratch = std::path::Path::new("/Users/test/.cplt-scratch/session123");
     let env = build_sandbox_env(
         &parent,
         &[],

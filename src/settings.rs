@@ -560,7 +560,7 @@ fn validate_pending_grants(
                     Path::new("/nonexistent-project"),
                     &[],
                     &[],
-                    None,
+                    &[],
                 );
                 let tool_dirs: Vec<PathBuf> = crate::sandbox::HOME_TOOL_DIRS
                     .iter()

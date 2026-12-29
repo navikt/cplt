@@ -137,6 +137,8 @@ fn gh_token_spec_filters_opencode_github_mcp() {
 
     let scratch = tmp.path().join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
+    // As `ScratchDir::create` returns it: macOS temp dirs are behind a link.
+    let scratch = std::fs::canonicalize(scratch).unwrap();
     let mut session = cplt::opencode_v2::prepare(&scratch, &home, tmp.path()).unwrap();
     assert!(cplt::opencode_v2::github_mcp(
         &mut session,
