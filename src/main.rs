@@ -11481,6 +11481,13 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
             Vec::new()
         }
     };
+    if let Err(message) = discover::try_git_dir_of(&project_dir) {
+        findings.push(Finding {
+            level: Level::Blocking,
+            message,
+            fix: None,
+        });
+    }
     let policy_roots = policy_roots(&repo_paths, worktree_root.as_deref());
     // Built once: the brief, the startup summary and `doctor` must not each
     // resolve the identities separately and risk disagreeing.

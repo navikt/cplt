@@ -2246,6 +2246,27 @@ Not granting the git directory <gitdir> named by this project's .git file: ...
 | A project inside a repository (no `.git` of its own) | Unaffected |
 | A separate git directory outside the project | git fails inside the sandbox until you grant it once: `cplt --allow-write <gitdir>`, or keep it with `cplt config set --local allow.write <gitdir>` |
 
+## A `.git` file that leads nowhere
+
+cplt write-protects the hooks and config of the git directory a `.git` file or
+link names. If the file is empty or unreadable, or names a missing directory
+inside the project, there is nothing to protect yet, and the launch is refused:
+
+```text
+<project>/.git does not lead to a git directory, so cplt cannot write-protect the hooks and config of that repository. ...
+```
+
+Run `git status` in the project outside the sandbox to see what is wrong and
+restore the git directory. If the directory is not a repository, remove the
+`.git` entry. The same applies to a repository named with `--repo-dir` and to an
+`allow.write` directory.
+
+| Setup | Impact |
+| --- | --- |
+| A damaged repository with an ordinary `.git` directory | Launches, so the agent can help repair it |
+| A stale worktree, or a copied submodule, whose git directory outside the project is gone | Launches |
+| A folder below a parent with an empty or broken `.git` | Launches |
+
 ## Scratch cleanup skipped when the cache path is a link
 
 At launch cplt deletes scratch directories older than 24 hours from
