@@ -5493,6 +5493,28 @@ finally:
         );
     }
 
+    /// The git directory a `.git` file names gets the same binds when git
+    /// cannot read the repository.
+    #[test]
+    fn bwrap_protects_a_separate_git_dir_git_cannot_read() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "-q", "--separate-git-dir=.bare"]);
+        fs::remove_file(project.join(".bare/HEAD")).unwrap();
+        let (code, stdout, stderr) = run_sandboxed_with_flags(
+            &project,
+            &["--use-bubblewrap"],
+            "sh -c '(touch .bare/hooks/post-commit) 2>/dev/null && echo CREATED \
+             || echo CREATE-DENIED; echo \"ref: refs/heads/main\" > .bare/HEAD && echo REPAIRED'",
+        );
+        assert!(
+            code == 0 && stdout.contains("CREATE-DENIED") && stdout.contains("REPAIRED"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+        assert!(!project.join(".bare/hooks/post-commit").exists());
+    }
+
     /// Linux cannot pin a symlink, so a `core.hooksPath` through one inside a
     /// writable root refuses the launch.
     #[test]

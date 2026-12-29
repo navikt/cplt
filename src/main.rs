@@ -8357,6 +8357,14 @@ impl HostProbe {
                  core.hooksPath set by a repository it did not reach is not protected this session",
             );
         }
+        for dir in sandbox::unnameable_git_dirs(&hook_roots) {
+            ui::warn(&format!(
+                "the hooks and config in {} are not write-protected this session: the sandbox \
+                 profile cannot name that path. Rename the git directory to a path without \
+                 ( ) \" ; or \\.",
+                cplt::audit::escape_path(&dir.to_string_lossy())
+            ));
+        }
         Self {
             home_dir: home_dir.to_path_buf(),
             project_dir: project_dir.to_path_buf(),
@@ -11856,6 +11864,16 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
         },
         keychain_substitute.clone(),
     );
+    // The launch's own check of every writable root.
+    if let Err(message) = sandbox::launch_git_dirs(&sandbox_config)
+        && !findings.iter().any(|f| f.message == message)
+    {
+        findings.push(Finding {
+            level: Level::Blocking,
+            message,
+            fix: None,
+        });
+    }
     let policy = sandbox::generate_policy(&sandbox_config);
     // The host opener's allow-list is `proxy.allow_private_domains` (#1091).
     // A launch turns the opener off when the sandbox can write the LaunchServices

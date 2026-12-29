@@ -1169,21 +1169,56 @@ fn create_missing_dirs(wanted: &[PathBuf]) -> Vec<PathBuf> {
     created
 }
 
-/// The gitdirs a launch protects beyond the project's own.
+/// The gitdirs a launch protects beyond each root's own `.git`.
+///
+/// Those found on disk count even when git reports none or another one: git
+/// answers for a repository it can read, and one it cannot read may be
+/// repaired during the session. An error is a `.git` entry that leads nowhere
+/// (`discover::try_git_dir_of`).
 ///
 /// The named roots' resolved gitdirs join the write grants' here: they are
 /// granted (see `named_root_git_dirs`) and therefore need the same
 /// persistence denies and the same bubblewrap read-only binds.
-fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
-    let mut git_dirs = try_extra_git_dirs(config.extra_write)?;
+pub fn launch_git_dirs(config: &SandboxConfig) -> Result<Vec<PathBuf>, String> {
+    let mut git_dirs = try_extra_git_dirs(config.extra_write, crate::discover::try_git_dir_of)?;
     for dir in config.named_root_git_dirs {
         if !git_dirs.contains(dir) {
             git_dirs.push(dir.clone());
         }
     }
+    let roots: Vec<&Path> = std::iter::once(config.project_dir)
+        .chain(config.named_roots.iter().map(PathBuf::as_path))
+        .chain(config.extra_write.iter().map(PathBuf::as_path))
+        .collect();
+    for root in &roots {
+        let mut on_disk = crate::discover::git_dirs_on_disk(root);
+        if on_disk.is_empty() && root.join(".git").symlink_metadata().is_ok() {
+            on_disk.extend(crate::discover::try_git_dir_of(root)?);
+        }
+        // Read from files a session may have written, so only denies inside
+        // what this launch makes writable, and never a path that stops it.
+        git_dirs.extend(on_disk.into_iter().filter(|dir| {
+            *dir != root.join(".git")
+                && roots.iter().any(|r| dir.starts_with(r))
+                && validate_sbpl_path(dir).is_ok()
+        }));
+    }
     git_dirs.sort();
     git_dirs.dedup();
     Ok(git_dirs)
+}
+
+/// The git directories [`launch_git_dirs`] leaves out because no sandbox rule
+/// can hold their name. The caller warns.
+pub fn unnameable_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| crate::discover::git_dirs_on_disk(root))
+        .filter(|dir| roots.iter().any(|r| dir.starts_with(r)) && validate_sbpl_path(dir).is_err())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 fn validate_pnpm_tool_dirs(config: &SandboxConfig) -> Result<(), String> {
@@ -3141,10 +3176,13 @@ const SYSTEM_TEMP_DIRS: &[&str] = &["/tmp"];
 /// PARENT process, with the granted repo's config in scope — so it routes
 /// through the hardened invoker (`git::command`, #211) like every other
 /// parent-side git invocation.
-fn try_extra_git_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+fn try_extra_git_dirs(
+    roots: &[PathBuf],
+    git_dir_of: fn(&Path) -> Result<Option<PathBuf>, String>,
+) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::new();
     for root in roots {
-        let Some(dir) = crate::discover::try_git_dir_of(root)? else {
+        let Some(dir) = git_dir_of(root)? else {
             continue;
         };
         // Ordinary repo — already covered by the `<root>/.git` denies.
@@ -3161,7 +3199,7 @@ fn try_extra_git_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
 #[cfg(test)]
 fn extra_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
-    try_extra_git_dirs(roots).expect("extra_git_dirs")
+    try_extra_git_dirs(roots, crate::discover::try_git_dir_of).expect("extra_git_dirs")
 }
 
 /// The real `.git` of every named root that does not keep it at `<root>/.git`.
@@ -3171,10 +3209,11 @@ fn extra_git_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// a linked worktree's objects and refs live in the main checkout's gitdir, and
 /// without it `git` inside the named root fails with `not a git repository`.
 /// Callers build the policy from it, so it is resolved once, parent-side,
-/// through the hardened invoker. Fails closed if `git` times out on a root
-/// and git-free fallback finds no gitdir.
+/// through the hardened invoker, and only a directory git confirms is granted.
+/// Fails closed if `git` times out on a root and git-free fallback finds no
+/// gitdir.
 pub fn named_root_git_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    try_extra_git_dirs(roots)
+    try_extra_git_dirs(roots, crate::discover::try_confirmed_git_dir_of)
 }
 
 /// The credential that stands in for the login Keychain this run, if any
@@ -7289,6 +7328,49 @@ mod tests {
             "{err}"
         );
         assert!(refuse_unreadable_hooks_path(&test_config(tmp.path(), &[])).is_ok());
+    }
+
+    /// The git directory a root's own `.git` file names is protected whether
+    /// or not git can read it, unless it lies outside every writable root. A
+    /// `.git` file that leads nowhere refuses the launch.
+    #[test]
+    fn launch_git_dirs_come_from_disk_when_git_cannot_read_them() {
+        crate::with_env_lock_no_xdg(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let project = base.join("p");
+            for d in ["p/.bare/refs", "p/objects", "outside/refs"] {
+                std::fs::create_dir_all(base.join(d)).unwrap();
+            }
+            let config = SandboxConfig {
+                project_dir: &project,
+                ..test_config(&base, &[])
+            };
+            assert_eq!(launch_git_dirs(&config), Ok(vec![]), "no repository");
+            std::fs::write(project.join(".git"), "gitdir: .bare\n").unwrap();
+            assert_eq!(launch_git_dirs(&config), Ok(vec![project.join(".bare")]));
+            std::fs::write(project.join(".git"), "gitdir: ../outside\n").unwrap();
+            assert_eq!(launch_git_dirs(&config), Ok(vec![]), "outside every root");
+            std::fs::write(project.join(".git"), "gitdir: .gone\n").unwrap();
+            let err = launch_git_dirs(&config).unwrap_err();
+            assert!(err.contains("does not lead to a git directory"), "{err}");
+            std::fs::create_dir(project.join("a\"b")).unwrap();
+            std::fs::write(project.join(".git"), "gitdir: a\"b\n").unwrap();
+            assert_eq!(
+                launch_git_dirs(&config),
+                Ok(vec![]),
+                "a name no rule can hold"
+            );
+            let roots = std::slice::from_ref(&project);
+            assert_eq!(unnameable_git_dirs(roots), [project.join("a\"b")]);
+            std::fs::write(project.join(".git"), "gitdir: .bare\n").unwrap();
+            assert_eq!(unnameable_git_dirs(roots), Vec::<PathBuf>::new());
+            // A bare repository with only its `config` left.
+            std::fs::remove_file(project.join(".git")).unwrap();
+            let config_text = "[core]\n\trepositoryformatversion = 0\n";
+            std::fs::write(project.join("config"), config_text).unwrap();
+            assert_eq!(launch_git_dirs(&config), Ok(vec![project.clone()]));
+        });
     }
 
     pub(super) fn test_config<'a>(home_dir: &'a Path, grants: &'a [PathBuf]) -> SandboxConfig<'a> {
