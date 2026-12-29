@@ -2245,13 +2245,16 @@ Not granting the git directory <gitdir> named by this project's .git file: ...
 Session scratch directories are created in `~/.cplt-scratch` on macOS and
 Linux. Earlier versions used `~/Library/Caches/cplt/tmp` (macOS) and
 `~/.cache/cplt/tmp` (Linux). Nothing needs to be moved, and an older cplt can
-run at the same time. Two setups may notice the change:
+run at the same time. These setups may notice the change:
 
 - A script or ignore rule that names the old path needs the new one. Inside a
   session, use `$TMPDIR`.
 - If `~/.cache` is on its own filesystem, scratch files now use space on the
   filesystem that holds your home directory, and it must allow execution
   (no `noexec`). `--no-scratch-dir` turns the directory off.
+- cplt must be able to create `~/.cplt-scratch`. Where the top level of the home
+  directory is read-only, create it once with mode `0700`, or use
+  `--no-scratch-dir`.
 
 ## Scratch cleanup skipped when the cache path is a link
 
