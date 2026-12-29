@@ -762,7 +762,8 @@ mod tests {
         record(scratch.path(), &repo, &argv("push -u origin feat"));
         let s = scratch.path().to_path_buf();
         let r = repo.clone();
-        // `apply` runs `session_repo_facts` (2 calls) + `check` (1 call) = 3 * GIT_TIMEOUT.
+        // `apply` runs `session_repo_facts` (`remote`, then `rev-parse` twice) + `check` (1 call)
+        // = 4 * GIT_TIMEOUT.
         crate::untrusted::tests::bounded_within(std::time::Duration::from_secs(25), move || {
             apply(&s, &r, &[], &policy(), true);
         });
