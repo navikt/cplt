@@ -952,7 +952,7 @@ does not:
   Because unlinking `<root>/<name>/.git` is denied, **`git worktree remove`
   fails inside cplt.** It gets far enough to delete the worktree's files and
   its admin directory, leaves the `.git` pointer, and the next launch refuses
-  to start until that directory is deleted and `git worktree prune` is run.
+  to start until that directory is deleted.
   Remove worktrees outside cplt; the agent brief says so.
 
   The check compares exact text rather than following links, because a link

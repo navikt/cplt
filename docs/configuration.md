@@ -725,7 +725,20 @@ What you get:
     npm's `node_modules/.bin/x -> ../pkg/bin/x` pass.
 
   Any finding prints an error at session end naming the directories not to
-  run Git in, and makes the next launch with the key on refuse to start.
+  run Git in, and makes the next launch with the key on refuse to start. The
+  error ends with the fix for each kind of finding:
+
+  | Finding | Fix |
+  | --- | --- |
+  | Worktree directory that no longer exists | `git worktree prune`, or `git worktree repair <new path>` if you moved it |
+  | Worktree directory without its `.git` file | `git worktree repair`; pruning would drop the worktree |
+  | Directory whose worktree is no longer registered | Copy out work you want to keep, then delete the directory |
+  | Nested repository, clone or submodule | Move it out of the root. Do not delete it: it can hold work that exists nowhere else |
+  | Symlink that leads out of its worktree | Remove the link (`rm <link>`), or point it inside the worktree |
+  | `commondir` that does not read `../..` | Replace the file with one that holds that line |
+  | File or link where only directories belong | Move it out |
+  | Any other link Git did not write | Put back what Git writes, or copy out your work and remove the worktree |
+
   With the key off, a session can still rewrite a worktree's `commondir` in
   place (the deny that stops it is part of the key-on profile only, so the
   key-off profile is unchanged from main). So whenever this repository's
@@ -754,7 +767,7 @@ What you get:
   you are done. Inside cplt `git worktree remove` fails: deleting a
   worktree's `.git` is denied, so it removes the files and the admin
   directory but leaves the pointer, and the next launch refuses to start
-  until you delete that directory and run `git worktree prune`.
+  until you delete that directory.
 - The end-of-session audit does not cover the worktrees' contents yet. It
   prints a line saying so. Review them with `git worktree list`.
 
@@ -1256,7 +1269,7 @@ If you already export `CLAUDE_CODE_OAUTH_TOKEN`, Claude Code loses the Keychain 
 
 When a substitute resolves, cplt removes the read+write grant on `~/Library/Keychains` and hands over that credential. For Copilot it first selects a nonblank exported `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` not denied by `deny.env`. Otherwise it retrieves gh's stored token with trusted `gh auth token --hostname github.com`, clearing those three variables from the subprocess, and passes the result into the first permitted name in the order `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_GITHUB_TOKEN`. The retrieval has a 5-second exit timeout and 500 ms stdout-EOF grace. Failed or empty retrieval, no trusted gh, or no permitted name keeps the Keychain grant when no exported substitute resolves.
 
-On the stored-gh path, a detected mismatch between gh's github.com `user:` and a Copilot `copilot-cli` Keychain item's `acct` also keeps the grant. cplt reads attributes, not the secret. With several items it compares the one matching gh's login, else the first `security` returns. This cannot identify Copilot's actively selected account. Missing metadata, an error or timeout permits substitution; exported tokens skip the check. `gh_guard.inject_token` is a separate channel and does not perform that account comparison.
+On the stored-gh path, a detected mismatch between gh's github.com `user:` and a Copilot `copilot-cli` Keychain item's `acct` also keeps the grant. cplt reads attributes, not the secret. With several accounts cplt cannot tell which one Copilot uses, so it keeps the grant. The launch says so once, and `cplt doctor` every time, with the fix: delete the unused `copilot-cli` entries in Keychain Access. No Copilot item in the Keychain permits substitution, and an error or timeout keeps the grant. Exported tokens skip the check. `gh_guard.inject_token` is a separate channel and does not perform that account comparison.
 
 The launch summary and doctor's `keychain:` and `auth:` lines report the resolved grant and credential source. A retrieved token is not proof of validity, Copilot entitlement, selected account or renewal. A retained grant is not proof of a stored native login. cplt does not extract Copilot's Keychain secret.
 
