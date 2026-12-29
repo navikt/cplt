@@ -7,6 +7,8 @@ mod common;
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -89,6 +91,7 @@ fn wait_until(what: &str, child: &mut Child, mut done: impl FnMut() -> bool) {
         let status = child.try_wait().unwrap();
         if status.is_some() || Instant::now() >= deadline {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("no {what}; cplt status: {status:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -328,7 +331,8 @@ fn stop_between_the_prompt_and_the_agent_cleans_up() {
         let fake = common::fake_agent(
             "copilot",
             &format!(
-                "echo $$ > '{0}.new' && mv '{0}.new' '{0}'\nexec /bin/sleep 60\n",
+                // Ends with the fixture if cplt does not end it.
+                "echo $$ > '{0}.new' && mv '{0}.new' '{0}'\nwhile [ -e '{0}' ]; do /bin/sleep 1; done\n",
                 marker.display()
             ),
         );
@@ -350,13 +354,85 @@ fn stop_between_the_prompt_and_the_agent_cleans_up() {
             .parse()
             .unwrap();
         kill(&child, sig);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while unsafe { libc::kill(probe, 0) } == 0 {
-            assert!(Instant::now() < deadline, "the runtime check still runs");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        // A second, different stop does not cut the cleanup short.
+        let status = wait_exit(&mut child);
+        f.assert_stopped(status, sig, &format!("signal={sig}"));
+        assert_ne!(
+            unsafe { libc::kill(probe, 0) },
+            0,
+            "the runtime check still runs"
+        );
+    }
+}
+
+/// `cleanup_stale_pnpm_shadows` takes this lock on every launch.
+#[test]
+fn stop_while_waiting_for_the_pnpm_shadow_lock_cleans_up() {
+    for sig in SIGNALS {
+        let f = Fixture::new();
+        let base = f.home.path().join(".cplt-pnpm-shadow");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let lock = std::fs::File::open(&base).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let mut child = f.launch(false, true).stderr(Stdio::null()).spawn().unwrap();
+        wait_until("scratch directory", &mut child, || f.scratch_dirs() == 1);
+        // Let cplt get from there to the lock.
+        std::thread::sleep(Duration::from_millis(300));
+        kill(&child, sig);
+        let status = wait_exit(&mut child);
+        f.assert_stopped(status, sig, &format!("signal={sig}"));
+    }
+}
+
+/// A FIFO as config file: cplt reads it until the returned end is closed.
+fn blocked_on_config(f: &Fixture) -> (Child, std::fs::File) {
+    f.configure("");
+    let path = f.home.path().join(".config/cplt/config.toml");
+    std::fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut child = f.launch(false, true).stderr(Stdio::null()).spawn().unwrap();
+    let mut writer = None;
+    wait_until("config read", &mut child, || {
+        writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .ok();
+        writer.is_some()
+    });
+    (child, writer.unwrap())
+}
+
+#[test]
+fn second_stop_ends_a_blocked_setup_step() {
+    for sig in SIGNALS {
+        let f = Fixture::new();
+        let (mut child, _writer) = blocked_on_config(&f);
+        kill(&child, sig);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(child.try_wait().unwrap().is_none(), "the first stop waits");
+        let second = libc::SIGTERM + libc::SIGHUP - sig;
+        kill(&child, second);
+        assert_eq!(wait_exit(&mut child).signal(), Some(second));
+    }
+}
+
+/// `timeout` and a closing terminal can send two stops at nearly the same time.
+#[test]
+fn repeated_stop_does_not_skip_the_cleanup() {
+    for sig in SIGNALS {
+        let f = Fixture::new();
+        let (mut child, writer) = blocked_on_config(&f);
+        kill(&child, sig);
+        std::thread::sleep(Duration::from_millis(100));
         kill(&child, libc::SIGTERM + libc::SIGHUP - sig);
+        std::thread::sleep(Duration::from_millis(100));
+        // Not earlier: a stop can interrupt cplt's open, which then runs again.
+        std::fs::remove_file(f.home.path().join(".config/cplt/config.toml")).unwrap();
+        drop(writer);
         let status = wait_exit(&mut child);
         f.assert_stopped(status, sig, &format!("signal={sig}"));
     }
@@ -370,7 +446,13 @@ fn stop_after_launch_keeps_the_exit_code() {
         let f = Fixture::new();
         let mut cmd = f.command(true);
         let mut child = cmd
-            .args(["exec", "--", "/bin/sh", "-c", ": > ran; exec /bin/sleep 60"])
+            .args([
+                "exec",
+                "--",
+                "/bin/sh",
+                "-c",
+                ": > ran; while [ -e ran ]; do /bin/sleep 1; done",
+            ])
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -381,4 +463,33 @@ fn stop_after_launch_keeps_the_exit_code() {
         assert_eq!(status.code(), Some(128 + sig), "{status}");
         assert_eq!(f.scratch_dirs(), 0);
     }
+}
+
+/// The second stop that ends a blocked setup must not end a running agent.
+#[test]
+fn second_stop_after_launch_is_ignored() {
+    require_sandbox!();
+    let f = Fixture::new();
+    let mut child = f
+        .command(true)
+        .args([
+            "exec",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap ': > stopped' TERM; : > ran; while [ -e ran ]; do /bin/sleep 0.1; done; exit 7",
+        ])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (ran, stopped) = (f.project.join("ran"), f.project.join("stopped"));
+    wait_until("agent", &mut child, || ran.exists());
+    kill(&child, libc::SIGTERM);
+    wait_until("forwarded stop", &mut child, || stopped.exists());
+    std::thread::sleep(Duration::from_millis(1500));
+    kill(&child, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::remove_file(&ran).unwrap();
+    assert_eq!(wait_exit(&mut child).code(), Some(7));
+    assert_eq!(f.scratch_dirs(), 0);
 }
