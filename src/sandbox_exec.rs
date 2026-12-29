@@ -1239,7 +1239,11 @@ fn install_command_wrappers(
         // captured; when it could not be, the rule falls back to URL identity
         // alone. Say so rather than leaving the operator with a rule that is
         // quieter than they think.
-        if !git_guard.allow_push.is_empty()
+        if let Some(warning) = repo_facts.unanswered_warning(&git_guard) {
+            if !quiet {
+                ui::warn(&warning);
+            }
+        } else if !git_guard.allow_push.is_empty()
             && repo_facts.git_common_dir.is_empty()
             && repo_facts.named.iter().all(|n| n.git_common_dir.is_empty())
             && !quiet
