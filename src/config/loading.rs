@@ -1531,14 +1531,11 @@ impl Resolved {
                 ports.join(", ")
             );
         }
-        if self.allow_localhost_any && self.allow_jvm_attach {
-            let red = ui::color(ui::RED);
+        if self.allow_localhost_any {
+            let (color, state, note) = localhost_any_summary(cfg!(target_os = "linux"), self.netns);
             out!(
-                "{blue}[cplt]{nc}    Localhost:     {red}ALL TCP{nc}     {dim}⚠ all outbound TCP (JVM IPv4-mapped workaround){nc}"
-            );
-        } else if self.allow_localhost_any {
-            out!(
-                "{blue}[cplt]{nc}    Localhost:     {yellow}all ports{nc}   {dim}(--allow-localhost-any){nc}"
+                "{blue}[cplt]{nc}    Localhost:     {}{state:<9}{nc}   {dim}{note}{nc}",
+                ui::color(color)
             );
         } else if !self.allow_localhost.is_empty() {
             let ports: Vec<String> = self
@@ -2262,6 +2259,26 @@ pub fn repo_proposal_refusals(
     repo_proposal_refusals_targets(&crate::trust::Targets::take(propose, config_dir), home)
 }
 
+/// What `allow_localhost_any` opens, as `(colour, state, note)` for the summary.
+/// Seatbelt can name localhost. Landlock rules are port-based, so on Linux the
+/// flag lifts the whole TCP connect filter, with or without JVM attach. Under
+/// `proxy.netns` the session has a loopback of its own and the flag opens nothing.
+fn localhost_any_summary(linux: bool, netns: bool) -> (&'static str, &'static str, &'static str) {
+    match (linux, netns) {
+        (false, _) => (ui::YELLOW, "all ports", "(--allow-localhost-any)"),
+        (true, false) => (
+            ui::RED,
+            "ALL TCP",
+            "\u{26a0} --allow-localhost-any opens outbound TCP to every host on Linux",
+        ),
+        (true, true) => (
+            ui::GREEN,
+            "isolated",
+            "--allow-localhost-any has no effect under proxy.netns",
+        ),
+    }
+}
+
 /// Drop ANSI SGR sequences (`ESC [ ... m`), the only ones `ui` emits.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -2284,6 +2301,30 @@ fn strip_ansi(s: &str) -> String {
 mod tests {
     /// The launch confirmation must change with every widening the table
     /// hides, and not with the per-launch proxy port.
+    /// #1200: only Linux opens more than localhost, and netns closes it again.
+    #[test]
+    fn localhost_any_summary_is_true_per_os() {
+        let (_, mac, note) = localhost_any_summary(false, false);
+        assert_eq!(mac, "all ports");
+        assert!(
+            !note.contains("TCP") && !note.contains('\u{26a0}'),
+            "{note}"
+        );
+        assert_eq!(localhost_any_summary(false, true).1, "all ports");
+
+        let (_, linux, note) = localhost_any_summary(true, false);
+        assert_eq!(linux, "ALL TCP");
+        // The marker keeps the line on launches that print no table.
+        assert!(
+            note.contains('\u{26a0}') && note.contains("every host"),
+            "{note}"
+        );
+
+        let (_, netns, note) = localhost_any_summary(true, true);
+        assert_eq!(netns, "isolated");
+        assert!(note.contains("no effect"), "{note}");
+    }
+
     #[test]
     fn policy_fingerprint_covers_widenings_not_the_port() {
         // `merge` reads HOME and XDG, which other tests set through

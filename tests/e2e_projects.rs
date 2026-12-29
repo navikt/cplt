@@ -6645,6 +6645,17 @@ done
                 && stderr.contains(&format!("\n    {}\n", root.join("a").display())),
             "the key-off session end names the worktree.\n{stderr}"
         );
+        // #1043: the session end and the next key-off launch say how to fix
+        // this finding, and neither tells the user to delete the worktree.
+        let (_, next, _) = run_exec_with_home(&project, home.path(), "", "true\n");
+        assert!(
+            next.contains("sandbox.allow_git_worktrees is off, but"),
+            "{next}"
+        );
+        for out in [&stderr, &next] {
+            assert!(out.contains("single line ../.."), "{out}");
+            assert!(!out.contains("git worktree prune"), "{out}");
+        }
     }
 
     #[test]

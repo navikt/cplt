@@ -1426,7 +1426,11 @@ fn golden_untrusted_repo_config_is_announced_inert_then_applied() {
         "an approved config must stop being announced as untrusted:\n{stderr}"
     );
     assert!(
-        stderr.contains("Localhost:     all ports"),
+        stderr.contains(if cfg!(target_os = "linux") {
+            "Localhost:     ALL TCP"
+        } else {
+            "Localhost:     all ports"
+        }),
         "after approval the proposal must actually apply:\n{stderr}"
     );
 }

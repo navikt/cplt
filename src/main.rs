@@ -2340,7 +2340,7 @@ fn warn_worktrees_not_audited(
         if tampering.is_empty() {
             ui::warn(&format!(
                 "{}.",
-                cplt::worktrees::format_stale_scratch_warning(&stale)
+                cplt::worktrees::format_stale_scratch_warning(&problems)
             ));
         } else {
             let dirs = cplt::worktrees::problem_dirs_for(&tampering);
@@ -2348,15 +2348,16 @@ fn warn_worktrees_not_audited(
             let mut msg = format!(
                 "WORKTREE LINKS CHANGED. Do not run git in these directories until this is \
                  fixed:\n    {}\n  git there would follow a link the agent wrote and could run \
-                 agent-written config on this machine. Found:\n    {}\n  The next cplt launch \
+                 agent-written config on this machine. Found:\n    {}{}\n  The next cplt launch \
                  with sandbox.allow_git_worktrees on refuses to start until they are fixed; with \
                  it off, the launch repeats this error.",
                 dirs.join("\n    "),
-                details.join("\n    ")
+                details.join("\n    "),
+                cplt::worktrees::format_fixes(&problems)
             );
             if !stale.is_empty() {
                 msg.push_str("\n  Also found ");
-                msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&stale));
+                msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&problems));
                 msg.push('.');
             }
             ui::error(&msg);
@@ -2410,25 +2411,24 @@ fn managed_worktree_root(
             if tampering.is_empty() {
                 ui::warn(&format!(
                     "{}.",
-                    cplt::worktrees::format_stale_scratch_warning(&stale)
+                    cplt::worktrees::format_stale_scratch_warning(&problems)
                 ));
             } else {
                 let mut msg = format!(
                     "sandbox.allow_git_worktrees is off, but the worktree root an earlier session \
                      left has links that do not match what git writes. Do not run git in these \
-                     directories until this is fixed:\n    {}\n  Found:\n    {}\n  Inspect them \
-                     without git and remove the worktrees involved (delete the directories, then \
-                     run `git worktree prune` from this repository)",
+                     directories until this is fixed:\n    {}\n  Found:\n    {}{}",
                     cplt::worktrees::problem_dirs_for(&tampering).join("\n    "),
                     tampering
                         .iter()
                         .map(|p| p.detail.as_str())
                         .collect::<Vec<_>>()
-                        .join("\n    ")
+                        .join("\n    "),
+                    cplt::worktrees::format_fixes(&problems)
                 );
                 if !stale.is_empty() {
                     msg.push_str("\n  Also found ");
-                    msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&stale));
+                    msg.push_str(&cplt::worktrees::format_stale_scratch_warning(&problems));
                 }
                 ui::error(&msg);
             }
@@ -2589,6 +2589,27 @@ fn warn_once(topic: &str, key: &str, short: &str, full: &str) {
         });
     }
 }
+
+/// #1358: say at launch what `cplt doctor` says when several Copilot accounts
+/// keep the Keychain grant. Keyed on the reason, so a new count shows again.
+fn queue_multiple_accounts_notice(
+    silent: bool,
+    agent: agent::Agent,
+    macos: bool,
+    has_token: bool,
+    reason: Option<String>,
+) {
+    if silent
+        || !cplt::doctor::multiple_copilot_accounts(agent, macos, has_token, reason.as_deref())
+    {
+        return;
+    }
+    let (short, full) = cplt::doctor::multiple_copilot_accounts_notice();
+    let key = reason.unwrap_or_default();
+    warn_once(MULTIPLE_ACCOUNTS_TOPIC, &key, &short, &full);
+}
+
+const MULTIPLE_ACCOUNTS_TOPIC: &str = "copilot-keychain-accounts";
 
 /// Print the queued notices. `validated`: the state dir passed
 /// `pin_state_out_of_grants` and `prepare`, so records may be read and
@@ -9151,6 +9172,17 @@ fn assemble_sandbox(
         .iter()
         .filter(|v| !resolved.deny_env.iter().any(|d| d == **v))
         .any(|v| std::env::var(v).is_ok_and(|t| !t.trim().is_empty()));
+    queue_multiple_accounts_notice(
+        resolved.quiet || opts.inspect_only,
+        active_agent,
+        cfg!(target_os = "macos"),
+        keychain_substitute.is_some() || env_token,
+        cplt::sandbox::keychain_kept_reason(
+            active_agent,
+            resolved.keychain_substitute,
+            &resolved.deny_env,
+        ),
+    );
     let timed_out = cplt::sandbox::SECRET_TOOL_TIMED_OUT.load(std::sync::atomic::Ordering::Relaxed);
     // The timeout line already names inject_token; say it once.
     let login_hint = (!resolved.quiet && active_agent == agent::Agent::Copilot && !timed_out)
@@ -18287,6 +18319,38 @@ mod tests {
                 PathBuf::from("/h/.cplt-worktrees/x")
             ]
         );
+    }
+
+    /// #1358: the launch queues one notice, and none when quiet or when a
+    /// token reaches Copilot.
+    #[test]
+    fn multiple_accounts_notice_is_queued_once() {
+        let reason = || {
+            Some(
+                "the Keychain holds 2 Copilot accounts and cplt cannot tell which one Copilot \
+                 uses: kept to avoid switching account"
+                    .to_string(),
+            )
+        };
+        let queued = || {
+            super::PENDING_NOTICES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|n| n.topic == super::MULTIPLE_ACCOUNTS_TOPIC)
+                .map(|n| (n.key.clone(), n.short.clone()))
+                .collect::<Vec<_>>()
+        };
+        let copilot = cplt::agent::Agent::Copilot;
+        super::queue_multiple_accounts_notice(true, copilot, true, false, reason());
+        super::queue_multiple_accounts_notice(false, copilot, true, true, reason());
+        super::queue_multiple_accounts_notice(false, copilot, true, false, None);
+        assert!(queued().is_empty());
+        super::queue_multiple_accounts_notice(false, copilot, true, false, reason());
+        let got = queued();
+        assert_eq!(got.len(), 1);
+        assert_eq!(Some(&got[0].0), reason().as_ref());
+        assert!(got[0].1.contains("Keychain Access"));
     }
 
     /// #531 on, outside a repository: a key in local config fails the launch
