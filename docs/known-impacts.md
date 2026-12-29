@@ -2269,9 +2269,9 @@ run at the same time. These setups may notice the change:
   and `--project-dir` are refused when they name `~/.cplt-scratch` or something
   in it, because it holds the files of every session. A session can already
   read, write and run files in its own `$TMPDIR`; to
-  share files between sessions, grant a directory elsewhere. A grant that covers
-  the whole home directory still works, with a warning that it includes
-  `~/.cplt-scratch`.
+  share files between sessions, grant a directory elsewhere. A write grant that
+  covers the whole home directory still works, with a warning that it includes
+  `~/.cplt-scratch`. A read grant does too, without the warning.
 - If a gh or git guard is on and its wrapper cannot be written, for example
   because the disk is full, cplt does not start.
 - cplt must be able to create `~/.cplt-scratch`. Where the top level of the home
