@@ -2007,6 +2007,7 @@ impl Agent {
                 "npm",
                 "git",
                 "skills",
+                "tools",
             ],
             // Antigravity's grants are ~/.gemini/config and
             // ~/.gemini/antigravity-cli, not ~/.gemini itself, so Gemini's own
@@ -2696,7 +2697,9 @@ impl Agent {
                 // deliberately absent: they are `host_persistence_denies`
                 // entries, so read-only is what they are meant to be, and
                 // `bin/` is absent because it is the whole point of the
-                // narrowing. `skills/` was writable until navikt/copilot#858 —
+                // narrowing. So is `tools/`, the managed-binary directory before
+                // `bin/`: Pi 1.12.0 only moves files out of it
+                // (`dist/migrations.js`). `skills/` was writable until navikt/copilot#858 —
                 // dropping the grant, rather than relying on the tail deny
                 // alone, is what makes it read-only on a Linux host with no
                 // bubblewrap.
@@ -2768,7 +2771,6 @@ impl Agent {
                     writable(agent.join("sessions")),
                     writable(agent.join("prompts")),
                     writable(agent.join("themes")),
-                    writable(agent.join("tools")),
                     writable(agent.join("tmp")),
                     AgentDir {
                         is_file: false,
@@ -5642,6 +5644,7 @@ mod tests {
             "pkg",
             "plugins",
             "skills",
+            "tools",
             "vendor_completions.d",
             "vendor_conf.d",
             "vendor_functions.d",
@@ -5679,7 +5682,8 @@ mod tests {
                 "extensions",
                 "npm",
                 "git",
-                "skills"
+                "skills",
+                "tools"
             ]
         );
         assert_eq!(
@@ -5764,6 +5768,7 @@ mod tests {
                 home.join(".pi/agent/npm"),
                 home.join(".pi/agent/git"),
                 home.join(".pi/agent/skills"),
+                home.join(".pi/agent/tools"),
             ],
             "the denies belong to the ~/.pi/agent root — the nested grants \
              (sessions/, bin/, …) must contribute nothing, and the read-only \
@@ -6284,6 +6289,17 @@ mod tests {
             Agent::Pi.host_persistence_denies().contains(&"skills"),
             "the tail deny must hold too, so a user allow.write on              ~/.pi/agent cannot reopen it on macOS"
         );
+    }
+
+    /// Pi takes managed binaries from `tools/`, so it is held like `bin/`.
+    #[test]
+    fn pi_tools_dir_is_inside_no_writable_grant() {
+        let home = Path::new("/Users/test");
+        let tools = home.join(".pi/agent/tools");
+        for dir in Agent::Pi.config_dirs(home).iter().filter(|d| d.write) {
+            assert!(!tools.starts_with(&dir.path), "{}", dir.path.display());
+        }
+        assert!(Agent::Pi.host_persistence_denies().contains(&"tools"));
     }
 
     /// The load-bearing precondition for `create_dirs`: it grants `mkdir` of any

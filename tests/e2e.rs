@@ -17165,7 +17165,7 @@ mod agent_stubs {
             agent: "pi",
             bin: "pi",
             writable: &[".pi/agent/sessions"],
-            read_only: &[".pi/agent/settings.json"],
+            read_only: &[".pi/agent/settings.json", ".pi/agent/tools/rg"],
             extra_args: "",
         });
     }
