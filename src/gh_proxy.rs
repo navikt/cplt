@@ -6375,7 +6375,7 @@ pub fn gate_git(
     // changing its URL, so a push URL check alone says nothing once they move.
     if prevent_push
         && sub == "push"
-        && let Some(name) = repo_facts.changed_transport_env(std::env::vars())
+        && let Some(name) = repo_facts.changed_transport_env(std::env::vars(), &repo_args, real_git)
     {
         return Err(Refusal {
             headline: format!("{name} differs from its value when this session started."),
@@ -6414,8 +6414,8 @@ pub fn gate_git(
     }
 
     if prevent_push
-        && protect_default_branch_only
         && sub == "push"
+        && (protect_default_branch_only || !allow_push_rules.is_empty())
         && repo_facts.trusted_ssh.is_empty()
         && let Some(git) = real_git
         && !repo_facts.ssh_recorded(&repo_args, real_git)
@@ -7622,6 +7622,15 @@ pub fn push_ssh_command(args: &[&str], facts: &RepoFacts, real_git: &Path) -> Op
         .flatten()
 }
 
+/// The `ssh` a session's approved pushes run, for [`RepoFacts::trusted_ssh`].
+/// Everything that asks the gate for a verdict sets it, or an ssh push the
+/// session allows looks refused.
+pub fn launch_ssh() -> String {
+    crate::git::trusted_binary("ssh")
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 /// Whether `url` is one git reaches over ssh: an `ssh://` URL or the
 /// scp-like `host:path` form (a colon before any slash).
 fn is_ssh_url(url: &str) -> bool {
@@ -7992,12 +8001,17 @@ impl RepoFacts {
     fn changed_transport_env(
         &self,
         vars: impl Iterator<Item = (String, String)>,
+        repo_args: &[&str],
+        real_git: Option<&Path>,
     ) -> Option<&'static str> {
         let mut now = transport_env(vars);
         // The pin an approved push sets is not a change: a pre-push hook's own
-        // `git push` inherits it.
-        if !self.transport_env.contains_key("GIT_SSH_COMMAND")
-            && now.get("GIT_SSH_COMMAND") == self.pinned_ssh_command().as_ref()
+        // `git push` inherits it. With a recorded ssh program no push sets the
+        // pin, and git would run it instead of the recorded one.
+        if now
+            .get("GIT_SSH_COMMAND")
+            .is_some_and(|v| Some(v) == self.pinned_ssh_command().as_ref())
+            && !self.ssh_recorded(repo_args, real_git)
         {
             now.remove("GIT_SSH_COMMAND");
         }
@@ -8973,9 +8987,10 @@ mod tests {
             .and_then(|i| args.get(i + 1))
             .copied()
             .unwrap_or(".");
-        let facts = real_git.map_or_else(RepoFacts::default, |git| {
+        let mut facts = real_git.map_or_else(RepoFacts::default, |git| {
             capture_repo_facts(git, Path::new(dir))
         });
+        facts.trusted_ssh = "/usr/bin/ssh".to_string();
         gate_git(
             args,
             prevent_push,
@@ -16021,6 +16036,97 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// `allow_push` rules without `protect_default_branch_only` need a trusted
+    /// ssh for an ssh push as well.
+    #[test]
+    fn an_allow_push_rule_needs_a_trusted_ssh_for_an_ssh_push() {
+        for (url, needs_ssh) in [
+            ("ssh://git@github.com/o/o.git", true),
+            ("https://github.com/o/o.git", false),
+        ] {
+            let Some((_tmp, repo)) = scratch_repo_with_default("main", url, "main") else {
+                return; // no git available
+            };
+            let git = which_git().unwrap();
+            make_branches(&git, &repo, &["feature"]);
+            let mut facts = capture_repo_facts(&git, &repo);
+            let rule = crate::config::ResolvedPushRule {
+                remote: Some("origin".to_string()),
+                branches: vec!["feature".to_string()],
+                force: false,
+                url: Some(crate::trust::normalize_remote_url(url)),
+            };
+            let dir = repo.to_string_lossy().into_owned();
+            let push = |facts: &RepoFacts| {
+                gate_git(
+                    &["-C", dir.as_str(), "push", "origin", "feature"],
+                    true,
+                    true,
+                    false,
+                    std::slice::from_ref(&rule),
+                    Some(&git),
+                    facts,
+                )
+            };
+            match push(&facts) {
+                Err(e) if needs_ssh => {
+                    assert!(e.headline.contains("No trusted ssh"), "{}", e.headline);
+                }
+                verdict => assert!(verdict.is_ok() && !needs_ssh, "{url}: {verdict:?}"),
+            }
+            facts.trusted_ssh = "/usr/bin/ssh".to_string();
+            assert!(push(&facts).is_ok(), "{url}");
+        }
+    }
+
+    /// An ssh program recorded at launch runs instead of the pin, whichever of
+    /// the three settings named it, and the pin does not replace it later.
+    #[test]
+    fn a_recorded_ssh_wins_over_the_pin() {
+        let Some((_tmp, repo)) =
+            scratch_repo_with_default("main", "ssh://git@github.com/o/o.git", "main")
+        else {
+            return; // no git available
+        };
+        let git = which_git().unwrap();
+        let dir = repo.to_string_lossy().into_owned();
+        let repo_args = ["-C", dir.as_str()];
+        let push = ["-C", dir.as_str(), "push", "origin", "feature"];
+        let mut plain = capture_repo_facts(&git, &repo);
+        plain.trusted_ssh = "/usr/bin/ssh".to_string();
+        let pin = "'/usr/bin/ssh'";
+        let changed = |facts: &RepoFacts| {
+            let mut env = facts.transport_env.clone();
+            env.insert("GIT_SSH_COMMAND".to_string(), pin.to_string());
+            facts.changed_transport_env(env.into_iter(), &repo_args, Some(&git))
+        };
+        assert_eq!(push_ssh_command(&push, &plain, &git).as_deref(), Some(pin));
+        assert_eq!(changed(&plain), None, "the pin itself is not a change");
+
+        let with_env = |name: &str| {
+            let mut facts = plain.clone();
+            facts
+                .transport_env
+                .insert(name.to_string(), "/k/ssh".to_string());
+            facts
+        };
+        assert!(run_in(
+            &git,
+            &repo,
+            &["config", "core.sshCommand", "/k/ssh"]
+        ));
+        let mut with_config = capture_repo_facts(&git, &repo);
+        with_config.trusted_ssh = plain.trusted_ssh.clone();
+        for (name, facts) in [
+            ("GIT_SSH", with_env("GIT_SSH")),
+            ("GIT_SSH_COMMAND", with_env("GIT_SSH_COMMAND")),
+            ("core.sshCommand", with_config),
+        ] {
+            assert_eq!(push_ssh_command(&push, &facts, &git), None, "{name}");
+            assert_eq!(changed(&facts), Some("GIT_SSH_COMMAND"), "{name}");
+        }
     }
 
     /// The advisory, verbatim: default branch `trunk`, stock configuration.

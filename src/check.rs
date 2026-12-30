@@ -798,9 +798,10 @@ impl<'a> ExecContext<'a> {
         // needs its default branch.
         let ask_remote =
             resolved.git_guard.enabled && resolved.git_guard.protect_default_branch_only;
-        let repo_facts = real_git
+        let mut repo_facts = real_git
             .map(|git| crate::gh_proxy::capture_repo_facts_at_launch(git, project_dir, ask_remote))
             .unwrap_or_default();
+        repo_facts.trusted_ssh = crate::gh_proxy::launch_ssh();
         // `repos_match`, not `contains`: the launch dedups case-insensitively
         // and ignoring a `.git` suffix, so holding an exact-match set here
         // would be a scope set the launch never has.

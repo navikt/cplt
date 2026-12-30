@@ -1193,9 +1193,7 @@ fn install_command_wrappers(
             cmd.get_envs()
                 .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string()))),
         );
-        repo_facts.trusted_ssh = crate::git::trusted_binary("ssh")
-            .and_then(|p| p.to_str().map(str::to_string))
-            .unwrap_or_default();
+        repo_facts.trusted_ssh = crate::gh_proxy::launch_ssh();
         // Baked, not read from the agent's env, which it can rewrite (#962).
         if let Some(root) = worktree_root {
             repo_facts.worktree_root = root.to_string_lossy().into_owned();
@@ -4037,6 +4035,10 @@ mod git_transport_env_record_tests {
                 .contains(r#""transport_env":{"GIT_SSH":"/k/ssh","GIT_SSH_COMMAND":"ssh -i key"}"#),
             "{script}"
         );
+        if let Some(ssh) = crate::git::trusted_binary("ssh") {
+            let entry = format!(r#""trusted_ssh":"{}""#, ssh.display());
+            assert!(script.contains(&entry), "{entry} missing: {script}");
+        }
     }
 }
 

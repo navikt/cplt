@@ -793,6 +793,38 @@ fn cplt_check_matches_the_gate_when_cwd_differs_from_project_dir() {
     );
 }
 
+/// `cplt check exec git push` knows the ssh the launch would record, so it
+/// does not report an ssh push refused that the session allows.
+#[test]
+fn cplt_check_allows_the_ssh_push_the_session_allows() {
+    if cplt::git::trusted_binary("ssh").is_none() {
+        return;
+    }
+    let (_t, work, _origin) = pushed_repo("main");
+    assert!(git_ok(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://cplt-test.invalid/x.git"
+        ]
+    ));
+    let output = cplt_cmd()
+        .arg("--project-dir")
+        .arg(&work)
+        .arg("--git-guard")
+        .args(["check", "exec", "git", "push", "origin", "feat"])
+        .current_dir(&work)
+        .env("CPLT_CONFIG", "/dev/null/nonexistent")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .output()
+        .expect("cplt check should run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("allowed by the git guard"), "{stdout}");
+}
+
 #[test]
 fn gh_gate_allows_global_read_from_sibling_repo() {
     // Commands that do not resolve a repository from the cwd stay usable.

@@ -360,7 +360,8 @@ pub fn apply(
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
     let ask_remote = policy.enabled && policy.protect_default_branch_only;
-    let (facts, _) = gh_proxy::session_repo_facts(project_dir, repo_paths, ask_remote);
+    let (mut facts, _) = gh_proxy::session_repo_facts(project_dir, repo_paths, ask_remote);
+    facts.trusted_ssh = gh_proxy::launch_ssh();
     let mut seen = HashSet::new();
     // Newest first: a branch pushed twice gets the remote of the last push,
     // which is what the second `-u` would have written.
@@ -697,6 +698,31 @@ mod tests {
             ]
         );
         assert_eq!(after.lines().count(), before.lines().count() + 2);
+    }
+
+    /// The session allows this push, so the recording must as well.
+    #[test]
+    fn apply_records_the_upstream_of_an_ssh_push() {
+        if crate::git::trusted_binary("ssh").is_none() {
+            return;
+        }
+        let (_d, repo) = fixture();
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://git@example.invalid/o/r.git",
+            ],
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        record(scratch.path(), &repo, &argv("push -u origin feat"));
+        apply(scratch.path(), &repo, &[], &policy(), true);
+        assert_eq!(
+            git(&repo, &["config", "--local", "branch.feat.remote"]).trim(),
+            "origin"
+        );
     }
 
     #[test]
