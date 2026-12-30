@@ -1094,9 +1094,13 @@ mod tests {
         assert_ne!(a, b, "two staging dirs collided");
         let name = a.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name.len(), 32, "expected 128 bits of hex, got {name:?}");
+        // One random name can contain the pid's digits by chance; a name built
+        // from the pid has them every time.
+        let other = b.file_name().unwrap().to_string_lossy().into_owned();
+        let pid = std::process::id().to_string();
         assert!(
-            !name.contains(&std::process::id().to_string()),
-            "staging dir name {name:?} leaks the pid"
+            !(name.contains(&pid) && other.contains(&pid)),
+            "staging dir names {name:?} and {other:?} leak the pid"
         );
 
         // Owner-only from the moment it exists (mkdir with mode, not chmod after).
