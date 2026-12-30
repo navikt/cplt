@@ -1896,8 +1896,10 @@ impl Resolved {
         }
         // deny.env is stored separately — the caller must use it when building
         // the sandbox environment (strip these vars). We store them on the
-        // resolved struct for that purpose.
-        self.deny_env.extend(repo_config.deny.env.iter().cloned());
+        // resolved struct for that purpose. Names cplt sets itself are skipped;
+        // one the user denied with `--deny-env` is already in the list.
+        self.deny_env
+            .extend(crate::repo_config::applied_deny_env(&repo_config.deny));
         self.deny_env.sort_unstable();
         self.deny_env.dedup();
     }
@@ -3852,6 +3854,34 @@ validate = false
         );
         assert!(resolved.deny_env.contains(&"MY_SECRET".to_string()));
         assert!(resolved.deny_env.contains(&"VAULT_TOKEN".to_string()));
+    }
+
+    #[test]
+    fn repo_deny_env_keeps_what_cplt_sets_and_the_users_own_deny_wins() {
+        let mut names: Vec<String> = crate::sandbox::HARDENING_ENV_VARS
+            .iter()
+            .map(|h| h.name.to_string())
+            .collect();
+        names.push("YARN_IGNORE_SCRIPTS".to_string());
+        names.push("MY_SECRET".to_string());
+        let repo_config = crate::repo_config::RepoConfig {
+            deny: crate::repo_config::DenySection {
+                env: names.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dir = std::path::Path::new("/nonexistent-repo");
+        let mut resolved = Config::default().merge(CliFlags::default()).unwrap();
+        resolved.apply_repo_deny(&repo_config, dir);
+        assert_eq!(resolved.deny_env, ["MY_SECRET"]);
+
+        // `--deny-env` is in the list before the repository's file applies.
+        let mut resolved = Config::default().merge(CliFlags::default()).unwrap();
+        resolved.deny_env = names.clone();
+        resolved.apply_repo_deny(&repo_config, dir);
+        names.sort_unstable();
+        assert_eq!(resolved.deny_env, names);
     }
 
     #[test]

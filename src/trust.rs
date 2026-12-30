@@ -180,15 +180,12 @@ pub struct PinnedDeny {
     pub pins: DenyPins,
 }
 
-/// Whether `deny.env` may name `var` in a record. A cplt-injected hardening
-/// variable is refused: denying it would remove a protection, and a record
-/// would keep that removal after the commit that asked for it is reverted.
+/// Whether `deny.env` may name `var` in a record. A variable cplt sets itself
+/// is refused, as it is when `.cplt.toml` is applied. An older cplt may have
+/// recorded one, so every reader of a record filters with this too.
 #[must_use]
 pub fn deny_env_recordable(var: &str) -> bool {
-    !crate::sandbox::HARDENING_ENV_VARS
-        .iter()
-        .any(|h| h.name == var)
-        && !var.starts_with("__CPLT_")
+    !crate::repo_config::is_cplt_set_env(var)
 }
 
 /// The pin [`AcceptedProposals::deny_targets`] stores for a deny path that
@@ -1056,8 +1053,6 @@ pub struct Recorded {
     /// The entry for this origin belongs to the checkout at this path, so
     /// nothing was written and its restrictions do not apply here.
     pub foreign: Option<String>,
-    /// `deny.env` names not recorded because they clear cplt's hardening.
-    pub refused_env: Vec<String>,
     /// Entries not recorded because the record is full.
     pub over_limit: usize,
 }
@@ -1077,13 +1072,7 @@ pub fn record_deny(
 ) -> Result<Recorded, String> {
     let mut out = Recorded::default();
     let mut add = ApprovedDeny::of(deny);
-    add.env.retain(|v| {
-        let ok = deny_env_recordable(v);
-        if !ok {
-            out.refused_env.push(v.clone());
-        }
-        ok
-    });
+    add.env.retain(|v| deny_env_recordable(v));
     // Union with nothing changes nothing: no lock, no write.
     if add.is_empty() {
         return Ok(out);
@@ -2101,6 +2090,7 @@ mod tests {
             Some(PathBuf::from("/w/a"))
         );
         assert!(!deny_env_recordable("npm_config_ignore_scripts"));
+        assert!(!deny_env_recordable("YARN_IGNORE_SCRIPTS"));
         assert!(deny_env_recordable("MY_SECRET"));
     }
 

@@ -310,8 +310,9 @@ struct Cli {
     deny_paths: Vec<PathBuf>,
 
     /// Strip an environment variable from the sandbox, even if `--pass-env`
-    /// or `--inherit-env` would let it through. Same effect as `deny.env` in
-    /// `.cplt.toml`. Launchers use it to keep provider keys from an agent,
+    /// or `--inherit-env` would let it through. Works like `deny.env` in
+    /// `.cplt.toml`, and can also remove a variable cplt sets itself, which
+    /// `.cplt.toml` cannot. Launchers use it to keep provider keys from an agent,
     /// e.g. nav-pilot strips OpenCode's voice keys (#814).
     /// Can be specified multiple times.
     #[arg(long = "deny-env", value_name = "VAR")]
@@ -2736,6 +2737,27 @@ fn warn_glob_like_deny_paths(globs: &[&str], label: &str) {
     ));
 }
 
+/// Warn about `deny.env` names the launch skips, from
+/// `repo_config::skipped_deny_env`.
+fn warn_skipped_deny_env(skipped: &[&str], label: &str) {
+    if skipped.is_empty() {
+        return;
+    }
+    let (verb, flags) = (
+        if skipped.len() == 1 { "is" } else { "are" },
+        skipped
+            .iter()
+            .map(|v| format!("--deny-env {v}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    ui::warn(&format!(
+        "{label}: deny.env cannot remove variables cplt sets for the agent. {} {verb} skipped; \
+         the rest of the file applies. To remove it for your own session, run cplt with {flags}.",
+        skipped.join(", ")
+    ));
+}
+
 /// `gh_guard.inject_token` does nothing while the guard is off.
 ///
 /// The injection happens inside the `gh_guard.enabled` branch of the wrapper
@@ -4000,6 +4022,11 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 &repo_config::glob_like_deny_paths(&loaded.config, &loaded.dir),
                 ".cplt.toml",
             );
+            // `resolved.deny_env` holds only the user's own `--deny-env` here.
+            warn_skipped_deny_env(
+                &repo_config::skipped_deny_env(&loaded.config.deny, &resolved.deny_env),
+                ".cplt.toml",
+            );
             // An unknown `[deny]` key is a restriction that is not applied,
             // the same loss as a file that does not parse. Unknown `[propose]`
             // keys grant nothing and stay forward-compatible.
@@ -4305,13 +4332,14 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                             proposed.join(", ")
                         ));
                     }
-                    if !loaded.config.deny.env.is_empty() {
+                    let denied = repo_config::applied_deny_env(&loaded.config.deny);
+                    if !denied.is_empty() {
                         // The one part of a named repository's deny that is not
                         // scoped to its own tree: env is process-wide, so this
                         // strips the variable for the whole session.
                         ui::info(&format!(
                             "{shown_root} denies {} for the whole session.",
-                            loaded.config.deny.env.join(", ")
+                            denied.join(", ")
                         ));
                     }
                 }
@@ -4320,6 +4348,10 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
                 warn_unknown_repo_config_keys(&loaded.config, &label);
                 warn_glob_like_deny_paths(
                     &repo_config::glob_like_deny_paths(&loaded.config, &loaded.dir),
+                    &label,
+                );
+                warn_skipped_deny_env(
+                    &repo_config::skipped_deny_env(&loaded.config.deny, &resolved.deny_env),
                     &label,
                 );
                 if resolved.refuse_invalid_repo_config
@@ -12999,12 +13031,13 @@ fn display_repo_config(
     let rc = &loaded.config;
 
     // [deny]
-    if !rc.deny.paths.is_empty() || !rc.deny.env.is_empty() {
+    let deny_env = repo_config::applied_deny_env(&rc.deny);
+    if !rc.deny.paths.is_empty() || !deny_env.is_empty() {
         println!("{blue}[cplt]{nc}  {dim}[deny]{nc} {green}{LABEL_DENY_APPLIED}{nc}");
         for p in &rc.deny.paths {
             println!("{blue}[cplt]{nc}    paths   = {p}");
         }
-        for v in &rc.deny.env {
+        for v in &deny_env {
             println!("{blue}[cplt]{nc}    env     = {v}");
         }
         warn_glob_like_deny_paths(
@@ -13013,6 +13046,7 @@ fn display_repo_config(
         );
         println!();
     }
+    warn_skipped_deny_env(&repo_config::skipped_deny_env(&rc.deny, &[]), ".cplt.toml");
 
     // Tighten-only proposals turn a guard on without approval, like [deny]; the
     // launch applies them only as `true`. Shown apart from [allow], which
@@ -13172,7 +13206,7 @@ fn config_hosts(agent: agent::Agent, deny_env: &[String]) -> (Vec<String>, Vec<S
 fn repo_deny_env() -> Vec<String> {
     detect_project_root()
         .and_then(|d| repo_config::load_repo_config(&d).ok().flatten())
-        .map(|l| l.config.deny.env)
+        .map(|l| repo_config::applied_deny_env(&l.config.deny))
         .unwrap_or_default()
 }
 
@@ -14069,6 +14103,11 @@ fn run_config_set_repo(
             .filter(|p| values.contains(p) || stored.iter().any(|s| s == p))
             .collect();
         warn_glob_like_deny_paths(&globs, ".cplt.toml");
+    }
+    if !unset && target == config::RepoKeyTarget::Deny("env") {
+        let mut skipped = repo_config::skipped_deny_env(&written.deny, &[]);
+        skipped.retain(|v| values.contains(v));
+        warn_skipped_deny_env(&skipped, ".cplt.toml");
     }
 
     // Remind about trust approval for propose keys
@@ -15307,7 +15346,8 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
     }
 
     // Deny section
-    if !loaded.config.deny.paths.is_empty() || !loaded.config.deny.env.is_empty() {
+    let deny_env = repo_config::applied_deny_env(&loaded.config.deny);
+    if !loaded.config.deny.paths.is_empty() || !deny_env.is_empty() {
         println!("{blue}[cplt]{nc}  {green}[deny]{nc} {LABEL_DENY_APPLIED}");
         for p in &loaded.config.deny.paths {
             println!(
@@ -15315,7 +15355,7 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
                 spelled_with_canonical(p, &loaded.dir)
             );
         }
-        for v in &loaded.config.deny.env {
+        for v in &deny_env {
             println!("{blue}[cplt]{nc}    env:  {v}");
         }
         warn_glob_like_deny_paths(
@@ -15324,6 +15364,10 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
         );
         println!();
     }
+    warn_skipped_deny_env(
+        &repo_config::skipped_deny_env(&loaded.config.deny, &[]),
+        ".cplt.toml",
+    );
 
     // Entries the launch would refuse (#1116): name them here, before any
     // approval is offered, so nobody approves a grant that will never apply.
@@ -16234,13 +16278,6 @@ fn record_head_deny(project_dir: &Path, deny: &repo_config::DenySection) {
                 if trust::first_disclosure(project_dir, &marker) {
                     ui::warn(&line);
                 }
-            }
-            if !r.refused_env.is_empty() {
-                ui::warn(&format!(
-                    "deny.env names cplt's own hardening variable {}, so it is not recorded and \
-                     a later commit may remove it without notice.",
-                    r.refused_env.join(", ")
-                ));
             }
             if r.over_limit > 0 {
                 ui::warn(&format!(

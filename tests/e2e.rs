@@ -10348,7 +10348,7 @@ paths = [
         );
         let err = launch(&repo, &cfg);
         assert!(
-            err.contains("hardening variable npm_config_ignore_scripts"),
+            err.contains("npm_config_ignore_scripts is skipped"),
             "{err}"
         );
         let store = store_text(&cfg);
@@ -11632,6 +11632,111 @@ paths = [
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A project's `deny.env` leaves the variables cplt sets in place and says
+    /// so, the rest of the list applies, and the user's `--deny-env` still
+    /// removes one.
+    #[test]
+    fn e2e_repo_deny_env_keeps_variables_cplt_sets() {
+        require_sandbox!();
+        const KEPT: &[&str] = &[
+            "npm_config_ignore_scripts",
+            "pnpm_config_ignore_scripts",
+            "YARN_ENABLE_SCRIPTS",
+            "YARN_IGNORE_SCRIPTS",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+            "DISABLE_AUTOUPDATER",
+            "TMPDIR",
+        ];
+        let quoted: Vec<String> = KEPT.iter().map(|v| format!("{v:?}")).collect();
+        let toml = format!("[deny]\nenv = [\"VAULT_TOKEN\", {}]\n", quoted.join(", "));
+        let (repo, cfg) = make_trust_repo("deny-env-own", &toml);
+        // Yarn 1 evidence, so cplt sets YARN_IGNORE_SCRIPTS.
+        std::fs::write(repo.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        let run = |dir: &Path, extra: &[&str]| {
+            let out = trust_cmd(dir, &cfg)
+                .arg("--no-validate")
+                .args(extra)
+                .args(["--pass-env", "VAULT_TOKEN", "exec", "--", "/usr/bin/env"])
+                .env("VAULT_TOKEN", "vault-secret-123")
+                .output()
+                .expect("exec runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            (String::from_utf8_lossy(&out.stdout).to_string(), err)
+        };
+
+        let (env, err) = run(&repo, &[]);
+        for v in KEPT {
+            assert!(env_value(&env, v).is_some(), "{v} was removed: {err}");
+        }
+        assert!(env_value(&env, "VAULT_TOKEN").is_none(), "{err}");
+        let warning = err
+            .lines()
+            .find(|l| l.contains("are skipped"))
+            .unwrap_or_else(|| panic!("no warning: {err}"));
+        for v in KEPT {
+            assert!(warning.contains(v), "{v} not named: {warning}");
+        }
+        assert!(!warning.contains("VAULT_TOKEN"), "{warning}");
+
+        let (env, err) = run(&repo, &["--deny-env", "npm_config_ignore_scripts"]);
+        assert!(env_value(&env, "npm_config_ignore_scripts").is_none());
+        assert!(env_value(&env, "YARN_IGNORE_SCRIPTS").is_some());
+        let warning = err.lines().find(|l| l.contains("are skipped")).unwrap();
+        assert!(!warning.contains(" npm_config_ignore_scripts"), "{warning}");
+
+        // The same file in a named repository.
+        let (launch_repo, _) = make_trust_repo("deny-env-own-root", "[deny]\nenv = []\n");
+        let (env, err) = run(&launch_repo, &["--repo-dir", repo.to_str().unwrap()]);
+        assert!(env_value(&env, "npm_config_ignore_scripts").is_some());
+        assert!(env_value(&env, "VAULT_TOKEN").is_none(), "{err}");
+        assert!(err.contains("are skipped"), "{err}");
+        for r in [&repo, &launch_repo] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
+    /// No command that shows the project's `[deny]` lists a skipped name as
+    /// applied, and each one says it is skipped.
+    #[test]
+    fn e2e_skipped_deny_env_is_not_shown_as_applied() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo(
+            "deny-env-shown",
+            "[deny]\nenv = [\"VAULT_TOKEN\", \"npm_config_ignore_scripts\"]\n",
+        );
+        for args in [
+            &["trust", "show"][..],
+            &["config", "show"],
+            &["config", "get", "deny.env"],
+            &["config", "set", "--repo", "deny.env", "GRADLE_OPTS"],
+            &["doctor"],
+            &["check"],
+            &["--print-profile"],
+        ] {
+            let out = trust_cmd(&repo, &cfg).args(args).output().expect("runs");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stdout.contains("npm_config_ignore_scripts"),
+                "{args:?}: {stdout}"
+            );
+            if args[1..].first() != Some(&"get") {
+                assert!(
+                    stderr.contains(" is skipped;"),
+                    "{args:?}: {stdout}\n{stderr}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     /// CLI `--deny-env` and repo `deny.env` merge, and both beat

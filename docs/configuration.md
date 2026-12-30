@@ -284,7 +284,8 @@ needs no approval, no trust entry and no content hash — there is no grant a
 second repository could open with it. Paths anchor to the repository that wrote
 them, so each repository's deny applies inside itself. `deny.env` is the
 exception and is process-wide: a named repository stripping a variable strips it
-for the session, and cplt says so at launch.
+for the session, and cplt says so at launch. A variable cplt sets itself is
+[skipped](#variables-denyenv-cannot-remove) there too.
 
 `[propose]` is launch-repository only. A named repository that proposes
 something gets one line saying it was not consulted; approving proposals per
@@ -1720,6 +1721,23 @@ Globs are not expanded. Each entry is one path, so `**/*.pem` denies only a file
 Approved `[propose.allow]` paths must stay inside the repo. A trust approval pins a hash of the `.cplt.toml` bytes, so it only vouches for what those bytes name. A relative entry names a location in the repo. If a symlink resolves it somewhere outside, the entry is refused with a warning rather than granted. Otherwise a repo could get `read = ["data"]` approved while `data -> ./safe`, then repoint `data -> /` in a later commit with `.cplt.toml` unchanged, hash unchanged, and the approval still live. Absolute and `~/` entries are exempt, because they are written literally in the file and the pinned hash does cover them. `[deny]` has no such restriction, since it needs no approval and can only tighten.
 
 Unlike global config, a repo path that does not exist yet is kept rather than treated as an error. macOS starts enforcing the deny once the directory appears, and one committed typo cannot brick cplt for everyone who clones the repo. On Linux such a path cannot be masked, and cplt warns.
+
+### Variables `deny.env` cannot remove
+
+`deny.env` in a `.cplt.toml` cannot remove the variables below, because cplt sets them for the agent. This also holds for a named repository's file. cplt skips the entry, applies the rest of the file, and names the variable in a warning. The warning is shown at launch, in `cplt doctor`, `cplt check`, `cplt config show` and `cplt trust`, and after `cplt config set --repo`.
+
+Skipped names:
+
+- the install-script, git and telemetry settings, such as `npm_config_ignore_scripts`, `YARN_IGNORE_SCRIPTS`, `GIT_TERMINAL_PROMPT`, `GIT_CONFIG_*` and `DO_NOT_TRACK`
+- the scratch directory variables: `TMPDIR`, `TMP`, `TEMP`, `GOCACHE`, `GOTMPDIR`
+- proxy and build tool settings: `NODE_USE_ENV_PROXY`, `JAVA_TOOL_OPTIONS`, `GRADLE_OPTS`, `GRADLE_MACOS_SANDBOX`, `DOTNET_CLI_HOME`, `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER`, `NPM_CONFIG_USERCONFIG`, `MISE_IGNORED_CONFIG_PATHS`
+- agent settings: `PLAYWRIGHT_MCP_SANDBOX`, `COPILOT_CLI_SANDBOX_SUPPORT_OVERRIDE`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`, `CPLT_BRIEF`, `CPLT_BRIEF_JSON`, `CPLT_WORKTREE_ROOT`, `CPLT_WORKTREE_SOCKET`
+
+A file that names `PATH`, `HOME`, a proxy or CA variable, or a name starting with `__CPLT_` is refused as a whole, as before.
+
+A repository can still deny credentials, such as `GH_TOKEN`. Names are case-sensitive.
+
+If your own `JAVA_TOOL_OPTIONS` or `GRADLE_OPTS` holds a secret, a repository's `deny.env` does not remove it, because cplt adds its settings to your value. Use `--deny-env`, which removes any variable for your session.
 
 ### Example `.cplt.toml`
 
