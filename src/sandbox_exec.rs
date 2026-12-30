@@ -230,6 +230,8 @@ fn configure_command(
     // child afterwards, so a parent value that is about to be denied must not
     // suppress the extraction. See `child_keeps_a_github_token`.
     deny_env: &[String],
+    // The user's own values of these never reach the child; cplt's do.
+    drop_user_env: &[String],
     worktree_root: Option<&Path>,
     worktree_socket: Option<&Path>,
     // The Keychain substitute this run resolved. A `GhToken` one already puts
@@ -249,7 +251,16 @@ fn configure_command(
     cmd.current_dir(launch_dir);
 
     // Build and apply environment
-    let parent_env: Vec<(String, String)> = std::env::vars().collect();
+    // As if the user had neither set nor passed the dropped names, so the
+    // setters below give cplt's own value or none.
+    let parent_env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !drop_user_env.contains(k))
+        .collect();
+    let extra_pass_env: &[String] = &extra_pass_env
+        .iter()
+        .filter(|v| !drop_user_env.contains(v))
+        .cloned()
+        .collect::<Vec<_>>();
     let sandbox_env = build_sandbox_env(
         &parent_env,
         extra_pass_env,
@@ -266,7 +277,7 @@ fn configure_command(
             cmd.env(key, val);
         }
     } else {
-        for var in &sandbox_env.remove {
+        for var in sandbox_env.remove.iter().chain(drop_user_env) {
             cmd.env_remove(var);
         }
         for (key, val) in &sandbox_env.vars {
@@ -2262,6 +2273,7 @@ pub fn exec(
         sandbox.playwright_socket_dir.as_deref(),
         sandbox.playwright_runtime,
         deny_env,
+        &sandbox.drop_user_env,
         sandbox.worktree_root.as_deref(),
         sandbox.worktree_socket.as_deref(),
         sandbox.keychain_substitute.as_ref(),
@@ -2429,6 +2441,7 @@ pub fn exec(
         sandbox.playwright_socket_dir.as_deref(),
         sandbox.playwright_runtime,
         deny_env,
+        &sandbox.drop_user_env,
         sandbox.worktree_root.as_deref(),
         sandbox.worktree_socket.as_deref(),
         sandbox.keychain_substitute.as_ref(),
@@ -2750,6 +2763,7 @@ fn exec_bwrap(
         sandbox.playwright_socket_dir.as_deref(),
         sandbox.playwright_runtime,
         deny_env,
+        &sandbox.drop_user_env,
         sandbox.worktree_root.as_deref(),
         sandbox.worktree_socket.as_deref(),
         sandbox.keychain_substitute.as_ref(),

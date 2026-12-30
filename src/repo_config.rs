@@ -278,6 +278,99 @@ const RESERVED_DENY_ENV: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
 ];
 
+/// Variables cplt sets for the agent that no other list names. The rest come
+/// from [`RESERVED_DENY_ENV`] and the sandbox's own lists; a test compares
+/// [`is_cplt_set_env`] with what the launch code sets.
+const OTHER_CPLT_SET_ENV: &[&str] = &[
+    "YARN_IGNORE_SCRIPTS",
+    "NODE_USE_ENV_PROXY",
+    "JAVA_TOOL_OPTIONS",
+    "GRADLE_OPTS",
+    "GRADLE_MACOS_SANDBOX",
+    "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER",
+    "DOTNET_CLI_HOME",
+    "NPM_CONFIG_USERCONFIG",
+    "MISE_IGNORED_CONFIG_PATHS",
+    "PLAYWRIGHT_MCP_SANDBOX",
+    "COPILOT_CLI_SANDBOX_SUPPORT_OVERRIDE",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+    "CPLT_BRIEF",
+    "CPLT_BRIEF_JSON",
+    crate::worktrees::ENV,
+    crate::worktree_broker::SOCKET_ENV,
+];
+
+/// Whether cplt sets `var` for the agent itself, so a repository's `deny.env`
+/// may not remove it. The user's own `--deny-env` may.
+///
+/// Names are compared exactly: environment names are case-sensitive, and the
+/// launch removes them by exact name.
+///
+/// Not here, because a repository may deny them: the agent's credentials, and
+/// variables documented as something `deny.env` turns off.
+#[must_use]
+pub fn is_cplt_set_env(var: &str) -> bool {
+    RESERVED_DENY_ENV.contains(&var)
+        || OTHER_CPLT_SET_ENV.contains(&var)
+        || crate::sandbox::SCRATCH_DIR_ENV_VARS.contains(&var)
+        || crate::sandbox::HARDENING_ENV_VARS
+            .iter()
+            .any(|h| h.name == var)
+        || ["__CPLT_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+            .iter()
+            .any(|p| var.starts_with(p))
+}
+
+/// The `deny.env` names the launch skips: the ones cplt sets itself. A name in
+/// `user_denied` is left out, because the user's own deny removes it anyway.
+#[must_use]
+pub fn skipped_deny_env<'a>(deny: &'a DenySection, user_denied: &[String]) -> Vec<&'a str> {
+    deny.env
+        .iter()
+        .filter(|v| is_cplt_set_env(v) && !user_denied.contains(v))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether the sandbox rules follow the user's own value of `var`. Dropping
+/// only the value would point the agent and the rules at different folders.
+fn rules_follow_user_value(var: &str) -> bool {
+    // The agent's state directory grant is this path.
+    var == "CLAUDE_CONFIG_DIR"
+        // `GOCACHE`: the rules grant the folder it names.
+        || crate::sandbox::TOOL_PATH_ENV_VARS.iter().any(|t| t.name == var)
+}
+
+/// Whether a repository's skipped `deny.env` entry still keeps the user's own
+/// value from the agent, leaving only what cplt sets.
+#[must_use]
+pub fn drops_user_value(var: &str) -> bool {
+    is_cplt_set_env(var) && !rules_follow_user_value(var)
+}
+
+/// How a message names the `deny.env` entry `var`: for a variable cplt sets,
+/// what is enforced is only that the user's own value stays out.
+#[must_use]
+pub fn deny_env_label(var: &str) -> String {
+    let own = if drops_user_value(var) {
+        " (your own value; what cplt sets stays)"
+    } else {
+        ""
+    };
+    format!("deny.env {}{own}", var.escape_debug())
+}
+
+/// The `deny.env` names the launch applies.
+#[must_use]
+pub fn applied_deny_env(deny: &DenySection) -> Vec<String> {
+    deny.env
+        .iter()
+        .filter(|v| !is_cplt_set_env(v))
+        .cloned()
+        .collect()
+}
+
 /// Read `.cplt.toml` from the project directory.
 ///
 /// Read from git HEAD when the file is committed, so what grants permissions is
@@ -584,11 +677,7 @@ pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
         d.paths
             .iter()
             .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
-            .chain(
-                d.env
-                    .iter()
-                    .map(|v| format!("deny.env {}", v.escape_debug())),
-            )
+            .chain(d.env.iter().map(|v| deny_env_label(v)))
             .collect()
     };
     let (h, t) = (names(&head), names(&tree));
@@ -2096,5 +2185,113 @@ paths = [".env", "certs/server.pem", "~/secrets", "apps/web/.env.local"]
         let err = crate::untrusted::tests::bounded(move || load_repo_config(&path))
             .expect_err("must not fall back to relaxed working tree when HEAD read times out");
         assert!(err.contains(REPO_CONFIG_FILE), "unexpected error: {err}");
+    }
+
+    /// What the launch sets, against what a repository may deny. A new setter
+    /// fails here until it is added to `is_cplt_set_env` or listed below.
+    #[test]
+    fn every_variable_the_launch_sets_is_kept_or_listed_as_deniable() {
+        const DENIABLE: &[&str] = &[
+            // Credentials: a repository may keep them from the agent.
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "COPILOT_GITHUB_TOKEN",
+            "OPENCODE_AUTH_CONTENT",
+            // SECURITY.md: a repo `deny.env` applies last.
+            "PWTEST_SOCKETS_DIR",
+            // Set after the deny sweep, so never removed.
+            "pnpm_config_store_dir",
+            "PUPPETEER_CACHE_DIR",
+        ];
+        let mut set = std::collections::BTreeSet::new();
+        for agent in crate::agent::Agent::ALL {
+            let env = crate::sandbox::build_sandbox_env(
+                &[],
+                &[],
+                false,
+                &[],
+                Some(Path::new("/scratch")),
+                Some(18080),
+                *agent,
+            );
+            set.extend(env.vars.into_iter().map(|(k, _)| k));
+        }
+        assert!(set.contains("npm_config_ignore_scripts") && set.contains("TMPDIR"));
+        let source = include_str!("sandbox_exec.rs");
+        let launch = &source[..source.find("\nmod ").expect("has a test module")];
+        let literals: Vec<_> = launch
+            .split("cmd.env(")
+            .skip(1)
+            .filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next())
+            .map(String::from)
+            .collect();
+        assert!(literals.iter().any(|v| v == "YARN_IGNORE_SCRIPTS"));
+        set.extend(literals);
+        let open: Vec<_> = set
+            .iter()
+            .filter(|v| !is_cplt_set_env(v) && !DENIABLE.contains(&v.as_str()))
+            .collect();
+        assert!(open.is_empty(), "set by the launch, not decided: {open:?}");
+        for v in DENIABLE {
+            assert!(!is_cplt_set_env(v), "{v} is documented as deniable");
+        }
+    }
+
+    /// The names no other list holds. The test above only sees the ones set by
+    /// a literal `cmd.env("…")` or with an empty environment, on this system.
+    #[test]
+    fn every_other_variable_cplt_sets_is_kept() {
+        for v in [
+            "YARN_IGNORE_SCRIPTS",
+            "NODE_USE_ENV_PROXY",
+            "JAVA_TOOL_OPTIONS",
+            "GRADLE_OPTS",
+            "GRADLE_MACOS_SANDBOX",
+            "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER",
+            "DOTNET_CLI_HOME",
+            "NPM_CONFIG_USERCONFIG",
+            "MISE_IGNORED_CONFIG_PATHS",
+            "PLAYWRIGHT_MCP_SANDBOX",
+            "COPILOT_CLI_SANDBOX_SUPPORT_OVERRIDE",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+            "CPLT_BRIEF",
+            "CPLT_BRIEF_JSON",
+            "CPLT_WORKTREE_ROOT",
+            "CPLT_WORKTREE_SOCKET",
+        ] {
+            assert!(is_cplt_set_env(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn the_users_value_is_dropped_unless_the_sandbox_rules_follow_it() {
+        let kept: Vec<_> = OTHER_CPLT_SET_ENV
+            .iter()
+            .chain(crate::sandbox::SCRATCH_DIR_ENV_VARS)
+            .copied()
+            .chain(crate::sandbox::HARDENING_ENV_VARS.iter().map(|h| h.name))
+            .filter(|v| !drops_user_value(v))
+            .collect();
+        assert_eq!(kept, ["CLAUDE_CONFIG_DIR", "GOCACHE"]);
+        assert!(!drops_user_value("MY_SECRET"), "denied outright instead");
+    }
+
+    #[test]
+    fn deny_env_skips_only_exact_cplt_names_and_leaves_out_the_users_own() {
+        let cfg = parse_repo_config(
+            "[deny]\nenv = [\"MY_SECRET\", \"npm_config_ignore_scripts\", \
+             \"YARN_IGNORE_SCRIPTS\", \"NPM_CONFIG_IGNORE_SCRIPTS\", \"GIT_CONFIG_KEY_7\"]\n",
+        )
+        .unwrap();
+        validate_repo_config(&cfg).expect("the file still loads");
+        assert_eq!(
+            applied_deny_env(&cfg.deny),
+            ["MY_SECRET", "NPM_CONFIG_IGNORE_SCRIPTS"]
+        );
+        assert_eq!(
+            skipped_deny_env(&cfg.deny, &["YARN_IGNORE_SCRIPTS".to_string()]),
+            ["npm_config_ignore_scripts", "GIT_CONFIG_KEY_7"]
+        );
     }
 }

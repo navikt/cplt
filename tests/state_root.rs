@@ -497,6 +497,33 @@ fn a_recorded_hardening_variable_is_not_replayed() {
     });
 }
 
+/// A recorded variable cplt sets drops only the user's own value, also when an
+/// older cplt recorded it: the record then holds it beside a hardening one.
+#[test]
+fn a_recorded_cplt_variable_drops_only_the_users_value() {
+    with_roots("deny-own", |home, legacy, _| {
+        let p = repo(home, "p", Some(A));
+        record_deny(&p, &deny(&[], &["MY_SECRET"]), &p).unwrap();
+        let file = entry_files(legacy).pop().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap().replace(
+            "\"MY_SECRET\"",
+            "\"CLAUDE_CONFIG_DIR\", \"JAVA_TOOL_OPTIONS\", \"MY_SECRET\", \"npm_config_ignore_scripts\"",
+        );
+        assert!(text.contains("JAVA_TOOL_OPTIONS"), "{text}");
+        std::fs::write(&file, text).unwrap();
+        let mut resolved = cplt::config::Config::default()
+            .merge(cplt::config::CliFlags::default())
+            .unwrap();
+        let record = RecordedDeny::load(&p).unwrap();
+        let lapsed = record.apply(&mut resolved);
+        assert_eq!(lapsed.env, ["JAVA_TOOL_OPTIONS", "MY_SECRET"]);
+        assert_eq!(resolved.deny_env, ["MY_SECRET"]);
+        assert_eq!(resolved.drop_user_env, ["JAVA_TOOL_OPTIONS"]);
+        // Already dropped by the current file: nothing has lapsed.
+        assert!(record.apply(&mut resolved).is_empty());
+    });
+}
+
 /// #1306: the recorded `[deny]` of an approval applies at its path when `.git`
 /// there is another one. The approved keys do not, and stay as they were.
 #[test]
