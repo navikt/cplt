@@ -3597,7 +3597,8 @@ pub fn detect_current_repo(real_git: &Path, project_dir: &Path) -> Result<String
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .current_dir(project_dir);
-    let output = crate::git::output_bounded(command, crate::git::GIT_TIMEOUT)
+    let output = confine_outside_gate(command, in_gate())
+        .and_then(|command| crate::git::output_bounded(command, crate::git::GIT_TIMEOUT))
         .map_err(|e| format!("failed to run trusted git binary: {e}"))?;
 
     if !output.status.success() {
@@ -7420,6 +7421,10 @@ pub fn enter_gate() {
     IN_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn in_gate() -> bool {
+    IN_GATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Which inherited `GIT_*` a query keeps. In the gate: all of them, see
 /// [`enter_gate`]. At launch, in the parent outside the sandbox: only where the
 /// repository is, never credentials or config (`GIT_PASSWORD`,
@@ -7452,10 +7457,7 @@ fn run_git_any_status(
     // Runs in the parent at launch too: only the helper env, no user secret.
     let mut cmd = crate::clean_env::helper_command(real_git);
     for (key, value) in std::env::vars_os() {
-        if git_env_passes(
-            &key.to_string_lossy(),
-            IN_GATE.load(std::sync::atomic::Ordering::Relaxed),
-        ) {
+        if git_env_passes(&key.to_string_lossy(), in_gate()) {
             cmd.env(key, value);
         }
     }
@@ -7467,7 +7469,7 @@ fn run_git_any_status(
     // `refuse_transport` adds only `help.autocorrect` and `alias.remote-/`.
     // No `git::neutralise_filters`: `config`, `remote`, `rev-parse` and
     // `symbolic-ref` read no working-tree content, so run no filter.
-    if !IN_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+    if !in_gate() {
         crate::git::refuse_transport(&mut cmd);
     }
     // The session runs git with GIT_CONFIG_NOSYSTEM=1 (HARDENING_ENV_VARS);
@@ -7475,7 +7477,23 @@ fn run_git_any_status(
     cmd.args(repo_args)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1");
-    crate::git::output_bounded(cmd, crate::git::GIT_TIMEOUT).ok()
+    crate::git::output_bounded(
+        confine_outside_gate(cmd, in_gate()).ok()?,
+        crate::git::GIT_TIMEOUT,
+    )
+    .ok()
+}
+
+/// [`crate::git::confine`] for git that may run in the parent or in a gate. A
+/// gate already runs in the session's sandbox, so its git is left as it is.
+fn confine_outside_gate(
+    cmd: std::process::Command,
+    in_gate: bool,
+) -> std::io::Result<std::process::Command> {
+    if in_gate {
+        return Ok(cmd);
+    }
+    crate::git::confine(cmd)
 }
 
 fn resolve_token_branch(real_git: &Path, repo_args: &[&str], token: &str) -> Option<String> {
@@ -8503,10 +8521,11 @@ fn ls_remote_default_branch(
 
 /// The `ls-remote` for [`ls_remote_default_branch`]. One of the two
 /// parent-side gits that allow a transport (the other is the clone fallback
-/// in main.rs), and like it, it pins `PATH` to the trusted bin dirs: no `git-remote-<helper>` or other helper resolves from an
-/// agent-writable directory. git's own `git-remote-https` is in its exec path.
+/// in main.rs), and like it, it pins `PATH` to the trusted bin dirs: no
+/// `git-remote-<helper>` or other helper resolves from an agent-writable
+/// directory. git's own `git-remote-https` is in its exec path.
 fn ls_remote_command(url: &str, protocols: &str) -> Option<std::process::Command> {
-    let mut cmd = crate::git::command(
+    let mut cmd = crate::git::unconfined_command(
         Path::new("/"),
         &["ls-remote", "--symref", "--", url, "HEAD"],
     )?;
@@ -8850,7 +8869,7 @@ mod tests {
         for gate in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let git = dir.path().join("git");
-            std::fs::write(&git, "#!/bin/sh\nenv >> \"$0.env\"\nexit 1\n").unwrap();
+            std::fs::write(&git, "#!/bin/sh\nexec env >> \"$0.env\"\n").unwrap();
             std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--ignored", "--exact", "gh_proxy::tests::git_env_child"])
@@ -16576,10 +16595,7 @@ mod tests {
         let git = dir.path().join("git");
         std::fs::write(
             &git,
-            "#!/bin/sh
-{ env; echo \"ARGS $*\"; } >> \"$0.log\"
-\
-             echo https://github.com/o/r.git\n",
+            "#!/bin/sh\necho \"ARGS $*\" >> \"$0.log\"\nexec env >> \"$0.log\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -16592,6 +16608,26 @@ mod tests {
         assert!(seen.contains("GIT_NO_LAZY_FETCH=1\n"), "{seen}");
         assert!(seen.contains(" --no-pager -c "), "{seen}");
         assert!(seen.contains("-c alias.remote-/.command= "), "{seen}");
+    }
+
+    #[test]
+    fn launch_git_is_not_run_when_it_cannot_be_confined() {
+        let Some(git) = crate::git::trusted_git() else {
+            return;
+        };
+        let version = || run_git_any_status(git, &[], &["version"]);
+        assert!(version().is_some(), "control");
+        crate::git::tests::without_confinement(|| {
+            assert!(version().is_none());
+            let e = detect_current_repo(git, Path::new("/")).unwrap_err();
+            assert!(e.contains("forced by a test"), "{e}");
+            let cmd = || std::process::Command::new(git);
+            assert!(confine_outside_gate(cmd(), false).is_err());
+            assert!(
+                confine_outside_gate(cmd(), true).is_ok(),
+                "a gate is sandboxed"
+            );
+        });
     }
 
     #[test]
@@ -17206,13 +17242,12 @@ mod tests {
 
     /// The real git behind a script that gives no answer the first `times` times
     /// it is asked `query`. `how` is the shell that fails. Every query that
-    /// matches is counted.
+    /// matches is counted. Shell builtins only: git started by cplt may not start
+    /// another program.
     struct SilentGit {
         dir: tempfile::TempDir,
     }
 
-    /// git answers, but a process it left behind keeps the output pipe open.
-    const PIPE_HELD: &str = "{ sleep 3 & }";
     const KILLED: &str = "kill -9 $$";
 
     impl SilentGit {
@@ -17225,7 +17260,8 @@ mod tests {
                 format!(
                     "#!/bin/sh\ncase \"$*\" in *{query}*)\n\
                      echo x >> \"$0.asked\"\n\
-                     if [ $(wc -l < \"$0.asked\") -le {times} ]; then {how}; fi;;\nesac\n\
+                     n=0; while read -r _; do n=$((n+1)); done < \"$0.asked\"\n\
+                     if [ $n -le {times} ]; then {how}; fi;;\nesac\n\
                      exec '{}' \"$@\"\n",
                     which_git().unwrap().display()
                 ),
@@ -17260,15 +17296,9 @@ mod tests {
         let expected = capture_repo_facts(&which_git().unwrap(), &repo);
         assert!(!expected.unanswered && !expected.git_common_dir.is_empty());
         for query in [COMMON_DIR, TRANSPORT] {
-            for (how, asked) in [(PIPE_HELD, 1), (KILLED, 2)] {
-                let git = SilentGit::new(query, 1, how);
-                assert_eq!(
-                    capture_repo_facts(&git.path(), &repo),
-                    expected,
-                    "{query}: {how}"
-                );
-                assert_eq!(git.asked(), asked, "{query}: {how}");
-            }
+            let git = SilentGit::new(query, 1, KILLED);
+            assert_eq!(capture_repo_facts(&git.path(), &repo), expected, "{query}");
+            assert_eq!(git.asked(), 2, "{query}");
             let git = SilentGit::new(query, 9, KILLED);
             assert!(capture_repo_facts(&git.path(), &repo).unanswered, "{query}");
             assert_eq!(git.asked(), 2, "{query}");

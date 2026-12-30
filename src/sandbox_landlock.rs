@@ -3296,8 +3296,9 @@ fn access_to_flags(access: &FsAccess) -> landlock::BitFlags<landlock::AccessFs> 
 
 /// Apply a pre-built seccomp BPF filter via prctl.
 ///
-/// The filter must be constructed by `build_seccomp_filter()` in the
-/// parent process. This function only makes one syscall.
+/// The filter must be constructed by `build_seccomp_filter()` or
+/// `build_no_child_filter()` in the parent process. This function only makes
+/// one syscall.
 #[cfg(target_os = "linux")]
 fn apply_seccomp_filter(filter: &[BpfInstruction]) -> std::io::Result<()> {
     #[repr(C)]
@@ -3311,7 +3312,8 @@ fn apply_seccomp_filter(filter: &[BpfInstruction]) -> std::io::Result<()> {
         filter: filter.as_ptr(),
     };
 
-    // PR_SET_NO_NEW_PRIVS is already set by Landlock's restrict_self().
+    // PR_SET_NO_NEW_PRIVS is already set, by Landlock's restrict_self() or by
+    // apply_no_child_filter().
     let ret = unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
@@ -3325,6 +3327,81 @@ fn apply_seccomp_filter(filter: &[BpfInstruction]) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+/// A filter that lets a process run but not start another one: `fork`, `vfork`
+/// and `clone` fail with `EPERM` unless `clone` makes a thread. `execve` stays
+/// allowed, since a wrapper that execs the real program is still one process.
+///
+/// `clone3` passes its flags through a pointer, which seccomp cannot read, so
+/// it reports `ENOSYS` and libc falls back to `clone`.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn build_no_child_filter() -> Vec<BpfInstruction> {
+    // LD | W | ABS, ALU | AND | K, JMP | JEQ | K, JMP | JGE | K, RET | K.
+    const LOAD: u16 = 0x20;
+    const AND: u16 = 0x54;
+    const JEQ: u16 = 0x15;
+    #[cfg(target_arch = "x86_64")]
+    const JGE: u16 = 0x35;
+    const RET: u16 = 0x06;
+
+    const ALLOW: u32 = 0x7fff_0000;
+    const DENY: u32 = 0x0005_0000 | libc::EPERM as u32;
+    const NO_SUCH_CALL: u32 = 0x0005_0000 | libc::ENOSYS as u32;
+
+    #[cfg(target_arch = "x86_64")]
+    const NATIVE_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const NATIVE_ARCH: u32 = 0xC000_00B7;
+
+    const fn op(code: u16, k: u32, jt: u8, jf: u8) -> BpfInstruction {
+        BpfInstruction { code, jt, jf, k }
+    }
+
+    #[allow(unused_mut)] // only x86_64 appends
+    let mut filter = vec![
+        // seccomp_data: nr at 0, arch at 4, low word of arg 0 at 16.
+        op(LOAD, 4, 0, 0),
+        op(JEQ, NATIVE_ARCH, 1, 0),
+        op(RET, DENY, 0, 0),
+        op(LOAD, 0, 0, 0),
+        op(JEQ, libc::SYS_clone3 as u32, 0, 1),
+        op(RET, NO_SUCH_CALL, 0, 0),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    filter.extend([
+        // The x32 table repeats these calls under numbers with bit 30 set.
+        op(JGE, 0x4000_0000, 0, 1),
+        op(RET, DENY, 0, 0),
+        op(JEQ, libc::SYS_fork as u32, 0, 1),
+        op(RET, DENY, 0, 0),
+        op(JEQ, libc::SYS_vfork as u32, 0, 1),
+        op(RET, DENY, 0, 0),
+    ]);
+    filter.extend([
+        op(JEQ, libc::SYS_clone as u32, 0, 4),
+        op(LOAD, 16, 0, 0),
+        op(AND, libc::CLONE_THREAD as u32, 0, 0),
+        op(JEQ, 0, 0, 1),
+        op(RET, DENY, 0, 0),
+        op(RET, ALLOW, 0, 0),
+    ]);
+    filter
+}
+
+/// Apply [`build_no_child_filter`] to the calling thread. Two `prctl` calls and
+/// no allocation, so it is safe between fork and exec.
+///
+/// Sets `no_new_privs` itself: without it an unprivileged process may not
+/// install a filter. That also drops setuid, so never use it on bubblewrap.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_no_child_filter(filter: &[BpfInstruction]) -> std::io::Result<()> {
+    // SAFETY: plain syscall with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    apply_seccomp_filter(filter)
 }
 
 /// Names of blocked syscalls for display/testing purposes.
@@ -5233,6 +5310,85 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn sock_proto(family: u64, ty: u64, proto: u64) -> [u64; 6] {
         [family, ty, proto, 0, 0, 0]
+    }
+
+    /// Without `no_new_privs` only root could install the filter.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn applying_the_no_child_filter_sets_no_new_privs() {
+        // On a thread of its own: neither setting can be undone.
+        std::thread::spawn(|| {
+            apply_no_child_filter(&build_no_child_filter()).unwrap();
+            // SAFETY: plain syscall with integer arguments.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) },
+                1
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // never run
+    fn a_refused_no_child_filter_is_reported_with_its_reason() {
+        std::thread::spawn(|| {
+            // Refuse `prctl(PR_SET_SECCOMP)`, the call that installs a filter.
+            let op = |code, k, jt, jf| BpfInstruction { code, jt, jf, k };
+            let refuse = [
+                op(0x20, 0, 0, 0),
+                op(0x15, libc::SYS_prctl as u32, 0, 3),
+                op(0x20, 16, 0, 0),
+                op(0x15, libc::PR_SET_SECCOMP as u32, 0, 1),
+                op(0x06, EPERM, 0, 0),
+                op(0x06, ALLOW, 0, 0),
+            ];
+            apply_no_child_filter(&refuse).unwrap();
+            let e = crate::git::confine(std::process::Command::new("/bin/true")).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains("seccomp filter: Operation not permitted"),
+                "{e}"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_child_filter_allows_threads_and_denies_processes() {
+        const ENOSYS: u32 = 0x0005_0000 | libc::ENOSYS as u32;
+        let filter = build_no_child_filter();
+        let run = |nr: libc::c_long, arg0: libc::c_int| {
+            run_filter(&filter, nr as u32, ARCH, [arg0 as u64, 0, 0, 0, 0, 0])
+        };
+        let thread = libc::CLONE_VM | libc::CLONE_FS | libc::CLONE_SIGHAND | libc::CLONE_THREAD;
+        assert_eq!(run(libc::SYS_clone, thread), ALLOW, "a thread");
+        assert_eq!(run(libc::SYS_clone, libc::SIGCHLD), EPERM, "fork");
+        assert_eq!(
+            run(
+                libc::SYS_clone,
+                libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD
+            ),
+            EPERM,
+            "posix_spawn"
+        );
+        assert_eq!(run(libc::SYS_clone3, 0), ENOSYS, "clone3 flags are opaque");
+        assert_eq!(run(libc::SYS_execve, 0), ALLOW, "exec in place");
+        assert_eq!(run(libc::SYS_read, 0), ALLOW);
+        // Another architecture numbers the calls differently.
+        assert_eq!(
+            run_filter(&filter, libc::SYS_read as u32, ARCH ^ 1, [0; 6]),
+            EPERM
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(run(libc::SYS_fork, 0), EPERM);
+            assert_eq!(run(libc::SYS_vfork, 0), EPERM);
+            assert_eq!(run(libc::SYS_fork | 0x4000_0000, 0), EPERM, "x32");
+        }
     }
 
     #[cfg(target_os = "linux")]

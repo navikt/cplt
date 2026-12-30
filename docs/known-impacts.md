@@ -1892,7 +1892,7 @@ If a repository's **own** `.git/config` defines a content filter, `filter.<name>
 
 ```
 [cplt] audit: incomplete
-[cplt] .cplt.toml differs from the version committed in git HEAD.
+[cplt] Could not check .cplt.toml against git HEAD: cplt does not run `git diff` in this repository (see the warning above).
 ```
 
 The audit reports `incomplete` instead of listing changes, and the one-time `cplt trust accept` fails, because it approves only a `Committed` state and the drift check could not run.
@@ -1901,7 +1901,7 @@ The audit reports `incomplete` instead of listing changes, and the one-time `cpl
 
 **A committed `.cplt.toml` still applies.** cplt reads it from the object store with `git cat-file`, which cannot reach a filter and is never refused. Permissions you have already approved keep working. It is the one-time accept that is blocked.
 
-**Why it works this way.** Git runs a content filter's program when it reads working-tree files, and cplt runs `git` in the parent process, *outside* the sandbox. `.git/config` is write-denied on macOS, and on Linux under Bubblewrap with `sandbox.allow_git_config_write = false`, but otherwise stays writable to the agent on Linux (see [Git restrictions](#git-restrictions)), and on either platform the file may already carry a filter from before the session, so a repository could otherwise pick a program that cplt executes unsandboxed ([#210](https://github.com/navikt/cplt/issues/210)). Unlike the other executable config keys, filters are named by an arbitrary subsection, so no fixed `-c` override can neutralise them. That leaves two options. Run the filter, which is the escape. Or refuse, and say so. An `incomplete` audit is a loud "could not verify", not a clean session cplt never checked.
+**Why it works this way.** Git runs a content filter's program when it reads working-tree files, and cplt runs `git` in the parent process, *outside* the sandbox. `.git/config` is write-denied on macOS, and on Linux under Bubblewrap with `sandbox.allow_git_config_write = false`, but otherwise stays writable to the agent on Linux (see [Git restrictions](#git-restrictions)), and on either platform the file may already carry a filter from before the session, so a repository could otherwise pick a program that cplt executes unsandboxed ([#210](https://github.com/navikt/cplt/issues/210)). Unlike the other executable config keys, filters are named by an arbitrary subsection, so no fixed `-c` override can neutralise them. cplt also stops its own git from starting any other program, so the filter could not run, and git would compare content the filter never saw. cplt refuses instead, and says so. An `incomplete` audit is a loud "could not verify", not a clean session cplt never checked.
 
 One consequence is worth knowing: on Linux without that setting (or without Bubblewrap), where `.git/config` is writable, an agent can deliberately force the audit to `incomplete` by writing a filter into it. That is inherent to failing closed.
 

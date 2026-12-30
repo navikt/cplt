@@ -538,10 +538,36 @@ pub fn assert_refused(stderr: &str, ok: bool, reason: &str) {
 /// If the directory cannot be created.
 #[must_use]
 pub fn make_config_home(label: &str) -> tempfile::TempDir {
-    tempfile::Builder::new()
+    let home = tempfile::Builder::new()
         .prefix(&format!(".cplt-e2e-{label}-"))
         .tempdir()
-        .expect("scratch HOME should be creatable")
+        .expect("scratch HOME should be creatable");
+    warm_shim_lookup(home.path());
+    home
+}
+
+/// Write the licence entry that Apple's `/usr/bin` shims (git, python3, ...)
+/// share for `home`, one HOME at a time.
+///
+/// With a full Xcode the entry is per HOME, but all HOMEs share one cache
+/// file. A shim that misses its entry reads the file, runs `xcodebuild`, and
+/// then replaces the whole file, which drops entries written in between. Tests
+/// that launch in parallel with new HOMEs did that to each other: a session
+/// lost its entry and its shim started `xcodebuild` in the sandbox, where it
+/// crashes. A user has one HOME, so this belongs here and not in cplt.
+fn warm_shim_lookup(home: &Path) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let _guard = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The result does not matter: without developer tools there is no entry.
+    let _ = Command::new("/usr/bin/xcrun")
+        .args(["--find", "git"])
+        .env("HOME", home)
+        .output();
 }
 
 /// A `cplt` `Command` that reads `home`'s config from inside `repo`.

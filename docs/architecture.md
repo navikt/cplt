@@ -75,6 +75,7 @@ src/
   trust.rs             Trust store: accept/revoke repo config proposals.
   repo_config.rs       Per-repo .cplt.toml parsing and application.
   git.rs               Hardened parent-side git invocation (single choke point).
+                       Git may start no other program; exceptions are listed there.
   audit.rs             Post-session project-change report.
   check.rs             Startup sandbox self-check.
   init.rs              `cplt init` output generation.

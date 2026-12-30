@@ -3724,6 +3724,38 @@ fn warn_unlinked_child_repos(home_dir: &Path, project_dir: &Path, named_roots: &
     }
 }
 
+/// Why the launch uses the current directory as the project.
+fn no_project_root_warning(reason: Option<&str>) -> String {
+    match reason {
+        Some(r) if r.contains(cplt::git::NOT_RUN) => format!(
+            "git could not be run, so the repository was not checked. Using cwd (git: {})",
+            sanitize_terminal_text(r)
+        ),
+        Some(r) => format!(
+            "No git repo detected, using cwd (git: {})",
+            sanitize_terminal_text(r)
+        ),
+        None => "No git repo detected, using cwd".to_string(),
+    }
+}
+
+/// Without git, cplt does not know whether there is a committed `.cplt.toml`.
+fn repo_config_not_loaded_warning(e: &str) -> String {
+    let (what, whose) = if e.contains(cplt::git::NOT_RUN) {
+        (
+            "git could not be run, so the repository was not checked for a .cplt.toml",
+            "If there is one, its",
+        )
+    } else {
+        ("Failed to load .cplt.toml", "Its")
+    };
+    format!(
+        "{what}: {e}\n  \
+         {whose} [deny] section is NOT applied. Set \
+         sandbox.refuse_invalid_repo_config to refuse the launch instead."
+    )
+}
+
 /// Load config, merge CLI flags, resolve paths, detect agent, print info messages.
 fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContext> {
     // Canonicalize CLI paths for consistency with config path handling
@@ -3749,13 +3781,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         None => match cplt::git::project_root(Path::new(".")) {
             Ok(root) => std::fs::canonicalize(&root).unwrap_or(root),
             Err(reason) => {
-                ui::warn(&match reason {
-                    Some(r) => format!(
-                        "No git repo detected, using cwd (git: {})",
-                        sanitize_terminal_text(&r)
-                    ),
-                    None => "No git repo detected, using cwd".to_string(),
-                });
+                ui::warn(&no_project_root_warning(reason.as_deref()));
                 std::env::current_dir()
                     .and_then(std::fs::canonicalize)
                     .map_err(|e| anyhow::anyhow!("Cannot resolve cwd: {e}"))?
@@ -4309,11 +4335,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
             ));
         }
         Err(e) => {
-            ui::warn(&format!(
-                "Failed to load .cplt.toml: {e}\n  \
-                 Its [deny] section is NOT applied. Set \
-                 sandbox.refuse_invalid_repo_config to refuse the launch instead."
-            ));
+            ui::warn(&repo_config_not_loaded_warning(&e));
         }
     }
 
@@ -15146,14 +15168,12 @@ fn recorded_trust(project_dir: &Path) -> Result<Option<RecordedTrust>, String> {
 /// trust store still holds records for it.
 fn stranded_next_step(project_dir: &Path, problem: &str) -> String {
     use repo_config::RepoConfigState as S;
-    let gone = matches!(
-        repo_config::repo_config_state(project_dir),
-        S::Missing | S::CommittedButMissing | S::NotAGitRepo { has_file: false }
-    );
-    let fix = if gone {
-        "restore .cplt.toml (for example: git checkout -- .cplt.toml), then run cplt trust accept"
-    } else {
-        "fix .cplt.toml, then run cplt trust accept"
+    let fix = match repo_config::repo_config_state(project_dir) {
+        S::Missing | S::CommittedButMissing | S::NotAGitRepo { has_file: false } => {
+            "restore .cplt.toml (for example: git checkout -- .cplt.toml), then run cplt trust accept"
+        }
+        S::Unchecked(_) => "fix what stops git, then run cplt trust accept",
+        _ => "fix .cplt.toml, then run cplt trust accept",
     };
     format!("{problem} What is recorded stays as listed: {fix}")
 }
@@ -15207,17 +15227,33 @@ fn print_recorded_trust(project_dir: &Path, problem: &str) -> bool {
 }
 
 fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
+    use repo_config::RepoConfigState as S;
     // The launch warns from the same state, so the two cannot disagree.
     let config_state = repo_config::repo_config_state(project_dir);
     // The verdict describes `HEAD:.cplt.toml`; `drifted` says the working-tree
     // file is not those bytes. Only a committed file can drift: an untracked or
-    // staged-only file has no HEAD copy, and is `uncommitted` instead.
-    let drifted = matches!(
-        config_state,
-        repo_config::RepoConfigState::Drifted
-            | repo_config::RepoConfigState::CommittedButMissing
-            | repo_config::RepoConfigState::CommittedButNotAFile
-    );
+    // staged-only file has no HEAD copy, and is `uncommitted` instead. `null`
+    // when git could not say, with the reason in `drift_error`.
+    let (drifted, drift_error) = match &config_state {
+        S::Unchecked(why) => (None, Some(why.clone())),
+        st => (
+            Some(matches!(
+                st,
+                S::Drifted | S::CommittedButMissing | S::CommittedButNotAFile
+            )),
+            None,
+        ),
+    };
+    let mut value = trust_show_json_body(project_dir, &config_state);
+    value["drifted"] = serde_json::json!(drifted);
+    value["drift_error"] = serde_json::json!(drift_error);
+    value
+}
+
+fn trust_show_json_body(
+    project_dir: &std::path::Path,
+    config_state: &repo_config::RepoConfigState,
+) -> serde_json::Value {
     let bare = |state: &str, message: String| {
         let recorded = match recorded_trust(project_dir) {
             Ok(Some(r)) => {
@@ -15234,7 +15270,6 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
             "state": state,
             "project_dir": project_dir.display().to_string(),
             "content_hash": null,
-            "drifted": drifted,
             "message": message,
             "proposed": [],
             "command": null,
@@ -15243,22 +15278,17 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
     let loaded = match repo_config::load_repo_config(project_dir) {
         Ok(Some(l)) => l,
         Ok(None) => {
-            let st = config_state;
-            let state = match st {
+            let state = match config_state {
                 repo_config::RepoConfigState::Missing
                 | repo_config::RepoConfigState::NotAGitRepo { has_file: false } => "none",
+                repo_config::RepoConfigState::Unchecked(_) => "invalid",
                 _ => "uncommitted",
             };
-            return bare(state, st.explain().unwrap_or_default());
+            return bare(state, config_state.explain().unwrap_or_default());
         }
         Err(e) => return bare("invalid", format!("Failed to load .cplt.toml: {e}")),
     };
-    trust_show_json_loaded(
-        project_dir,
-        &loaded,
-        drifted,
-        trust::load_trust_checked(project_dir),
-    )
+    trust_show_json_loaded(project_dir, &loaded, trust::load_trust_checked(project_dir))
 }
 
 /// The tail of [`trust_show_json`], split out so a test can hand it a
@@ -15266,7 +15296,6 @@ fn trust_show_json(project_dir: &std::path::Path) -> serde_json::Value {
 fn trust_show_json_loaded(
     project_dir: &std::path::Path,
     loaded: &repo_config::LoadedRepoConfig,
-    drifted: bool,
     entry: Result<Option<trust::TrustEntry>, String>,
 ) -> serde_json::Value {
     let st = trust_state(
@@ -15325,7 +15354,6 @@ fn trust_show_json_loaded(
                 &loaded.targets,
                 &release,
             )),
-        "drifted": drifted,
         "message": st.message,
         "proposed": proposed,
         "recorded": recorded,
@@ -15874,7 +15902,8 @@ fn clone_command(identity: &str, dest: &Path) -> (Option<PathBuf>, Vec<String>) 
 /// so resolving `gh` itself covers only the first hop: an inherited `PATH`
 /// with a project-relative entry would hand the second hop, unsandboxed and
 /// with the user's credentials, to whatever the project put there. The git
-/// fallback goes through `git::command`, the hardened choke point.
+/// fallback goes through `git::unconfined_command`, hardened like the rest but
+/// free to start `git-remote-https` and `index-pack`.
 fn clone_process(bin: &Path, args: &[String], cwd: &Path) -> Option<std::process::Command> {
     let mut cmd = if bin.file_name().is_some_and(|n| n == "gh") {
         #[allow(clippy::disallowed_methods)] // `bin` is already a resolved trusted path
@@ -15886,7 +15915,7 @@ fn clone_process(bin: &Path, args: &[String], cwd: &Path) -> Option<std::process
         c
     } else {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut c = cplt::git::command(cwd, &args)?;
+        let mut c = cplt::git::unconfined_command(cwd, &args)?;
         // The hardened command allows no transport; the clone URL is always
         // `https://github.com/<identity>`, built by `clone_command`. Its
         // filter listing ran in `cwd`, the parent directory, before the clone
@@ -18249,6 +18278,26 @@ mod pnpm_doctor_tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
+    /// A git that did not run says nothing about whether there is a repository.
+    #[test]
+    fn a_git_that_did_not_run_is_not_reported_as_no_repository() {
+        use super::{no_project_root_warning, repo_config_not_loaded_warning};
+        let not_run = format!("{}: some reason", cplt::git::NOT_RUN);
+        for text in [
+            no_project_root_warning(Some(&not_run)),
+            repo_config_not_loaded_warning(&not_run),
+        ] {
+            assert!(
+                text.starts_with("git could not be run, so the repository was not checked"),
+                "{text}"
+            );
+            assert!(text.contains("some reason"), "{text}");
+        }
+        let other = "fatal: not a git repository";
+        assert!(no_project_root_warning(Some(other)).starts_with("No git repo detected"));
+        assert!(repo_config_not_loaded_warning(other).starts_with("Failed to load .cplt.toml"));
+    }
+
     #[test]
     fn prompt_forced_shows_the_table_unless_yes() {
         assert!(super::prompt_forced(false, true));
@@ -23271,10 +23320,10 @@ mod tests {
     #[test]
     fn trust_show_json_withholds_the_hash_for_a_moved_snapshot() {
         with_moved_target(|dir, stale| {
-            let v = trust_show_json_loaded(dir, stale, false, Ok(None));
+            let v = trust_show_json_loaded(dir, stale, Ok(None));
             assert_eq!(v["content_hash"], serde_json::Value::Null, "{v}");
             let fresh = repo_config::load_repo_config(dir).unwrap().unwrap();
-            let v = trust_show_json_loaded(dir, &fresh, false, Ok(None));
+            let v = trust_show_json_loaded(dir, &fresh, Ok(None));
             assert!(v["content_hash"].is_string(), "{v}");
         });
     }
@@ -23324,7 +23373,7 @@ mod tests {
     #[test]
     fn trust_show_json_has_resolved_targets() {
         with_moved_target(|dir, stale| {
-            let value = trust_show_json_loaded(dir, stale, false, Ok(None));
+            let value = trust_show_json_loaded(dir, stale, Ok(None));
             let read = &value["proposed"][0];
             assert_eq!(read["key"], "allow.read");
             assert_eq!(read["approved"], false);
@@ -23349,14 +23398,14 @@ mod tests {
             let snapshot = trust::load_trust_checked(dir);
             trust::revoke_trust(dir, &trust::PinnedDeny::default()).unwrap();
 
-            let report = trust_show_json_loaded(dir, &loaded, false, snapshot);
+            let report = trust_show_json_loaded(dir, &loaded, snapshot);
             assert_eq!(report["proposed"][0]["approved"], true);
             assert_eq!(
                 report["recorded"]["keys"],
                 serde_json::json!(["allow.read"])
             );
 
-            let report = trust_show_json_loaded(dir, &loaded, false, Err("unreadable".into()));
+            let report = trust_show_json_loaded(dir, &loaded, Err("unreadable".into()));
             assert_eq!(report["proposed"][0]["approved"], false);
             assert_eq!(report["recorded"]["error"], "unreadable");
         });
@@ -23567,6 +23616,23 @@ mod tests {
             (Some("uncommitted"), &false.into()),
             "{v}"
         );
+    }
+
+    /// A check git could not do is `null` plus the reason, never `true`.
+    #[test]
+    fn trust_show_json_says_when_drift_was_not_checked() {
+        let (_g, dir, loaded) = committed_repo_config("[propose]\nallow_docker = true\n");
+        assert_eq!(
+            trust_show_json(&dir)["drift_error"],
+            serde_json::Value::Null
+        );
+        std::fs::write(dir.join(".git/index"), "not an index").unwrap();
+        let v = trust_show_json(&dir);
+        assert_eq!(v["state"], "pending", "{v}");
+        assert_eq!(v["drifted"], serde_json::Value::Null, "{v}");
+        assert!(v["drift_error"].as_str().unwrap().contains("index"), "{v}");
+        assert_eq!(v["command"], serde_json::Value::Null, "{v}");
+        assert!(failed(trust_accept(&dir, &loaded, &[], true, None)));
     }
 
     #[test]

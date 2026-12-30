@@ -1119,7 +1119,9 @@ fn human_duration(d: Duration) -> String {
 /// zombie) before returning `None`.
 fn git_output(project_dir: &Path, args: &[&str]) -> Option<String> {
     let cmd = crate::git::command(project_dir, args)?;
-    let out = crate::git::output_bounded(cmd, GIT_TIMEOUT).ok()?;
+    let out = crate::git::output_bounded(cmd, GIT_TIMEOUT)
+        .map_err(|e| crate::ui::warn(&format!("skipping a git query: {e}")))
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2125,7 +2127,7 @@ fn template_dirs() -> Vec<PathBuf> {
         let mut cmd = Command::new(git);
         crate::clean_env::helper_env(&mut cmd);
         cmd.args(args).current_dir("/");
-        let out = crate::git::output_bounded(cmd, GIT_TIMEOUT).ok()?;
+        let out = crate::git::output_bounded(crate::git::confine(cmd).ok()?, GIT_TIMEOUT).ok()?;
         let s = String::from_utf8(out.stdout).ok()?;
         let s = s.trim();
         (out.status.success() && !s.is_empty()).then(|| PathBuf::from(s))
@@ -2163,12 +2165,14 @@ fn is_exec(m: &std::fs::Metadata) -> bool {
 /// `None` when git cannot be run or cannot parse it.
 #[allow(clippy::disallowed_methods)] // a resolved `trusted_git()` path, not a bare name
 fn risky_config_keys(text: &str) -> Option<Vec<String>> {
-    let mut child = Command::new(crate::git::trusted_git()?)
-        .args(["config", "--file", "-", "--no-includes", "--list", "-z"])
+    let mut cmd = Command::new(crate::git::trusted_git()?);
+    cmd.args(["config", "--file", "-", "--no-includes", "--list", "-z"])
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .current_dir("/")
+        .current_dir("/");
+    let mut child = crate::git::confine(cmd)
+        .ok()?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -4490,6 +4494,18 @@ mod tests {
             lines.len() == 1 && lines[0].contains("not a plain readable file"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn git_that_cannot_be_confined_is_not_asked() {
+        crate::with_env_lock_no_xdg(|| {
+            assert!(risky_config_keys("").is_some(), "control");
+            assert!(!template_dirs().is_empty(), "control");
+            crate::git::tests::without_confinement(|| {
+                assert!(risky_config_keys("").is_none());
+                assert_eq!(template_dirs(), Vec::<PathBuf>::new());
+            });
+        });
     }
 
     #[test]

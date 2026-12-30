@@ -6893,6 +6893,86 @@ mod tests {
         );
     }
 
+    /// The entry is there before the session starts, also for a HOME that no
+    /// earlier lookup in the launch wrote it for. Reads Apple's cache file and
+    /// runs no shim, so a failure starts no `xcodebuild` in the sandbox.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_session_starts_with_a_licence_entry_for_apples_shims() {
+        // A lookup in another process can drop the entry, so try three times,
+        // each in a new process: a supervised process starts one session.
+        let child = std::env::var_os("CPLT_SUPERVISOR_UNIT_TEST").is_some();
+        let renewed = (1..=if child { 1 } else { 3 }).any(|attempt| {
+            let result = std::panic::catch_unwind(|| {
+                crate::supervisor::test_hooks::isolated(
+                    "sandbox::tests::a_session_starts_with_a_licence_entry_for_apples_shims",
+                    session_starts_with_a_licence_entry,
+                );
+            });
+            if let Err(cause) = &result {
+                use std::io::Write;
+                let cause = cause.downcast_ref::<String>().map_or("", String::as_str);
+                // Not `eprintln!`: the harness hides that when a retry passes.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "licence entry: try {attempt} failed: {cause}"
+                );
+            }
+            result.is_ok()
+        });
+        assert!(renewed, "no session started with a licence entry");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn session_starts_with_a_licence_entry() {
+        let dir = std::process::Command::new("/usr/bin/xcode-select")
+            .arg("-p")
+            .output();
+        let dir = String::from_utf8(dir.unwrap().stdout).unwrap();
+        if !Path::new(dir.trim()).join("usr/bin/xcodebuild").exists() {
+            eprintln!("needs a full Xcode: the command line tools keep no such entry");
+            return;
+        }
+        let cache = Path::new(&profile::darwin_user_dirs().unwrap()[0]).join("xcrun_db");
+        // Looked up before HOME changes, so only the renewal sees the new one.
+        assert_ne!(crate::git::trusted_git(), Some(Path::new("/usr/bin/git")));
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("XDG_") {
+                // SAFETY: `isolated` runs this test alone in its own process.
+                unsafe { std::env::remove_var(k) };
+            }
+        }
+        // SAFETY: as above.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let mut config = test_config(home.path(), &[]);
+        config.project_dir = project.path();
+        let sandbox = prepare(&config).unwrap();
+        let entry = format!("|{}|", home.path().display());
+        let found = std::cell::Cell::new(false);
+        let code = exec_sandboxed(
+            &sandbox,
+            Path::new("/usr/bin/true"),
+            &[],
+            project.path(),
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            &crate::config::GhGuardPolicy::default(),
+            &crate::config::GitGuardPolicy::default(),
+            true,
+            &|| {
+                let db = std::fs::read(&cache).unwrap_or_default();
+                found.set(String::from_utf8_lossy(&db).contains(&entry));
+            },
+        );
+        assert_eq!(code, 0);
+        assert!(found.get(), "no licence entry for the session's HOME");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn keychain_probe_gets_only_the_helper_env() {
