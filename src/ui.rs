@@ -88,12 +88,24 @@ pub fn stdout_color(code: &str) -> &str {
 
 // ── Prefixed output helpers (always stderr) ────────────────────
 
+/// Not `eprintln!`, which panics when nobody reads stderr any more: a message
+/// must not replace the exit code of the command.
+fn print_line(prefix_color: &str, msg: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}[cplt]{} {msg}",
+        color(prefix_color),
+        color(RESET)
+    );
+}
+
 pub fn info(msg: &str) {
-    eprintln!("{}[cplt]{} {msg}", color(BLUE), color(RESET));
+    print_line(BLUE, msg);
 }
 
 pub fn ok(msg: &str) {
-    eprintln!("{}[cplt]{} {msg}", color(GREEN), color(RESET));
+    print_line(GREEN, msg);
 }
 
 /// Set while a command re-resolves config only to compare layers, so the
@@ -123,11 +135,11 @@ fn muted() -> bool {
 }
 
 fn print_warn(msg: &str) {
-    eprintln!("{}[cplt]{} {msg}", color(YELLOW), color(RESET));
+    print_line(YELLOW, msg);
 }
 
 pub fn error(msg: &str) {
-    eprintln!("{}[cplt]{} {msg}", color(RED), color(RESET));
+    print_line(RED, msg);
 }
 
 // ── Verbosity (output policy, CONTRIBUTING.md) ─────────────────

@@ -6649,6 +6649,7 @@ fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
             project_dir: &project_dir,
             home_dir: &home_dir,
             repo_paths: &repo_paths,
+            repo_hooks_dirs: &probe.repo_hooks_dirs,
             launch_dir: &launch_dir,
             worktree_root: worktree_root.as_deref(),
             scratch_guard: scratch_guard.as_ref(),
@@ -9770,6 +9771,7 @@ struct AuditedSession<'a> {
     project_dir: &'a Path,
     home_dir: &'a Path,
     repo_paths: &'a [PathBuf],
+    repo_hooks_dirs: &'a [PathBuf],
     launch_dir: &'a Path,
     worktree_root: Option<&'a Path>,
     scratch_guard: Option<&'a scratch::ScratchDir>,
@@ -9820,6 +9822,18 @@ fn run_audited_session(
     // For every agent and `cplt exec`: a write grant or the project can cover
     // the file, or the file it links to.
     let antigravity_before = agent::AntigravityCommands::read(s.home_dir);
+    let mut hook_roots = vec![s.project_dir];
+    hook_roots.extend(
+        s.repo_paths
+            .iter()
+            .chain(&resolved.allow_write)
+            .map(PathBuf::as_path),
+    );
+    let linked_hooks = cplt::linked_hooks::LinkedHooks::capture(
+        &hook_roots,
+        s.repo_hooks_dirs,
+        &s.prepared.emitted_write_roots(),
+    );
     let audit_mode = audit::AuditMode::for_run(audit_enabled, cli.observe_domains);
     let (exit_code, snapshot, settled) = audit::run(
         s.project_dir,
@@ -9867,6 +9881,9 @@ fn run_audited_session(
     }
     if let Some(line) = antigravity_before.notice(&agent::AntigravityCommands::read(s.home_dir)) {
         ui::warn_id("warn.antigravity-command", &line);
+    }
+    for line in linked_hooks.notices() {
+        ui::warn_id("warn.linked-hook-changed", &line);
     }
     agent_post(audit_mode, settled);
     if resolved.git_guard.enabled
@@ -10050,6 +10067,7 @@ fn run_exec_command(
 
     // Build the resolved Shell sandbox (discovery → proxy → prepare). Shared
     // with `cplt check`, which runs its probes under the identical policy.
+    let repo_hooks_dirs;
     #[allow(unused_mut)] // Only macOS adds the broker's final staging pins.
     let AssembledSandbox {
         mut prepared,
@@ -10071,6 +10089,7 @@ fn run_exec_command(
         let mut probe = HostProbe::probe(&mut resolved, &home_dir, &project_dir, &repo_paths);
         // `exec` never writes the managed block, so it gets no read on a root
         // AGENTS.md cplt did not write (#252).
+        repo_hooks_dirs = probe.repo_hooks_dirs.clone();
         probe.root_agents_md = None;
         assemble_sandbox(
             cli,
@@ -10215,6 +10234,7 @@ fn run_exec_command(
             project_dir: &project_dir,
             home_dir: &home_dir,
             repo_paths: &repo_paths,
+            repo_hooks_dirs: &repo_hooks_dirs,
             launch_dir: &launch_dir,
             worktree_root: worktree_root.as_deref(),
             scratch_guard: scratch_guard.as_ref(),

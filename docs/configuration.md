@@ -113,6 +113,7 @@ Ids are stable and add-only. A warning without its own id is reported as `warn.u
 | `warn.managed-unsettled` | the managed-config check could not settle at exit |
 | `warn.copilot-trusted-folder` | the session added a Copilot trustedFolders entry |
 | `warn.antigravity-command` | an Antigravity statusLine, title or editor command changed, or could not be checked |
+| `warn.linked-hook-changed` | a file that a linked git hook leads to changed during the session |
 | `warn.bubblewrap-unavailable` | bubblewrap unavailable, Landlock + seccomp only |
 | `warn.bubblewrap-overlay-link` | a read-only mount lands on a symlink's target |
 | `warn.session-summary-path-refused` | CPLT_SESSION_SUMMARY path refused |
