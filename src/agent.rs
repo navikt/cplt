@@ -5729,6 +5729,22 @@ mod tests {
         assert!(!HOST_PERSISTENCE_FILES.contains(&"conf.d"));
     }
 
+    /// A marker cplt cannot look up counts as present.
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_unreadable_marker_keeps_plugins_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join(".gemini/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".gemini/antigravity-cli/plugins/p")).unwrap();
+        std::fs::write(config.join(".migrated"), "").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let skip = antigravity_persistence_skip(tmp.path());
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(skip.is_empty(), "{skip:?}");
+    }
+
     /// The exception holds only for a folder Antigravity still has to move.
     /// Removing `.migrated` later does not bring it back.
     #[test]
