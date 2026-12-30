@@ -3309,32 +3309,44 @@ int main(int argc, char **argv) {
         );
         let (hooks, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&wt));
         let home = home_dir();
-        let opts = SandboxConfig {
-            repo_hooks_dirs: &hooks,
-            git_common_dir: Some(&common),
-            ..default_opts(&wt, &home)
-        };
-        let profile = write_real_profile(&opts);
-        let (output, _) = run_sandboxed(
-            &profile,
-            &format!(
-                "cd '{}'; c='{}'; touch h/pre-commit 2>/dev/null && echo WRITE_OK; \
+        // As the project's shared git directory, and as that of a named root.
+        let named = [common.clone()];
+        let runs =
+            [(Some(common.as_path()), &[][..]), (None, &named[..])].map(|(shared, named)| {
+                let opts = SandboxConfig {
+                    repo_hooks_dirs: &hooks,
+                    git_common_dir: shared,
+                    named_root_git_dirs: named,
+                    ..default_opts(&wt, &home)
+                };
+                let name = if shared.is_some() { "a" } else { "b" };
+                // `prepare` passes a named root's git directories like this.
+                let profile = unique_profile_path();
+                fs::write(&profile, generate_profile(&opts, named)).unwrap();
+                let (output, _) = run_sandboxed(
+                    &profile,
+                    &format!(
+                        "cd '{}'; c='{}'; touch h/pre-commit 2>/dev/null && echo WRITE_OK; \
                  ln -sfn /elsewhere \"$c/d/m1\" 2>/dev/null && echo RELINK_OK; \
                  mv \"$c/d/m1\" \"$c/d/m3\" 2>/dev/null && echo LINK_MOVE_OK; \
                  mv \"$c/d\" \"$c/d2\" 2>/dev/null && echo DIR_MOVE_OK; \
-                 echo a > f && git add f && \
+                 echo a > {name} && git add {name} && \
                  git -c user.name=e -c user.email=e@example.com commit -qm m && \
-                 git checkout -q -b topic && echo OTHER_OK",
-                wt.display(),
-                common.display()
-            ),
-        );
+                 git checkout -q -b {name} && echo OTHER_OK",
+                        wt.display(),
+                        common.display()
+                    ),
+                );
+                fs::remove_file(&profile).ok();
+                output
+            });
         fs::remove_dir_all(&tmp).ok();
-        fs::remove_file(&profile).ok();
-        for bad in ["WRITE_OK", "RELINK_OK", "LINK_MOVE_OK", "DIR_MOVE_OK"] {
-            assert!(!output.contains(bad), "{bad}: {output}");
+        for output in runs {
+            for bad in ["WRITE_OK", "RELINK_OK", "LINK_MOVE_OK", "DIR_MOVE_OK"] {
+                assert!(!output.contains(bad), "{bad}: {output}");
+            }
+            assert!(output.contains("OTHER_OK"), "{output}");
         }
-        assert!(output.contains("OTHER_OK"), "{output}");
     }
 
     /// The names on the way to a git directory outside `<project>/.git` stay
