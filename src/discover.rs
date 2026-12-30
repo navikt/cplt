@@ -2756,11 +2756,7 @@ fn find_native_modules(home_dir: &Path, module_name: &str) -> Vec<PathBuf> {
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
     fn gh_fixture(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let gh = dir.join("gh");
-        std::fs::write(&gh, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        gh
+        fake_binary(dir, "gh", body)
     }
 
     const T: std::time::Duration = std::time::Duration::from_secs(10);
