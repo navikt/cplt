@@ -1989,7 +1989,8 @@ impl Agent {
     ///   `skills/` is Copilot's entry one tree over: same "instructions for the
     ///   next session that name a script to run" argument. It also loses its
     ///   write grant in `config_dirs`, so on Linux it is read-only under plain
-    ///   Landlock rather than only under bubblewrap.
+    ///   Landlock rather than only under bubblewrap. `tools/` is where Pi kept
+    ///   its managed binaries before `bin/`; it has no write grant either.
     ///
     /// Cost: for Pi this breaks package management and every in-session
     /// setting that persists to `settings.json` — `/model` Ctrl+S,
@@ -2147,10 +2148,11 @@ impl Agent {
             // `OPENCODE_CONFIG_DIR` points — and that `AgentDir` is granted
             // `write: false`, so a skill directory there is already read-only
             // on both backends with no deny entry and no bubblewrap. The
-            // writable grants are the data, state and cache dirs, which hold
-            // sessions, logs and downloaded binaries and no skills; the one
-            // exec-bearing path among them, `~/.cache/opencode/bin`, is its own
-            // read-only `AgentDir`. A relocated `OPENCODE_CONFIG_DIR` gets
+            // writable grants are the data, state and cache dirs, which hold no
+            // skills. The cache dir does hold code: `~/.cache/opencode/bin` is
+            // its own read-only `AgentDir`, while installed plugins and provider
+            // packages in `npm/` and `packages/` stay writable (accepted, see
+            // SECURITY.md). A relocated `OPENCODE_CONFIG_DIR` gets
             // the same read-only grant (#718). (These
             // denies are joined onto writable dirs only, so an entry here would
             // be inert anyway.) The data and state dirs hold sessions, logs and
@@ -2709,9 +2711,8 @@ impl Agent {
                 //
                 // The writable set is Pi's own `~/.pi/agent/*` surface, read
                 // off @earendil-works/pi-coding-agent 0.85.1: `dist/config.js`
-                // (`getSessionsDir`, `getPromptsDir`, `getCustomThemesDir`,
-                // `getToolsDir`, `getBinDir`), `dist/core/resource-loader.js`
-                // (`skills`) and the extension staging dir `tmp/extensions`.
+                // (`getSessionsDir`, `getPromptsDir`, `getCustomThemesDir`) and
+                // the extension staging dir `tmp/extensions`.
                 // `npm/`, `git/`, `extensions/` and `skills/` are
                 // deliberately absent: they are `host_persistence_denies`
                 // entries, so read-only is what they are meant to be, and

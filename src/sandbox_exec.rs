@@ -230,6 +230,8 @@ fn configure_command(
     // child afterwards, so a parent value that is about to be denied must not
     // suppress the extraction. See `child_keeps_a_github_token`.
     deny_env: &[String],
+    // The user's own values of these never reach the child; cplt's do.
+    drop_user_env: &[String],
     worktree_root: Option<&Path>,
     worktree_socket: Option<&Path>,
     // The Keychain substitute this run resolved. A `GhToken` one already puts
@@ -249,7 +251,16 @@ fn configure_command(
     cmd.current_dir(launch_dir);
 
     // Build and apply environment
-    let parent_env: Vec<(String, String)> = std::env::vars().collect();
+    // As if the user had neither set nor passed the dropped names, so the
+    // setters below give cplt's own value or none.
+    let parent_env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !drop_user_env.contains(k))
+        .collect();
+    let extra_pass_env: &[String] = &extra_pass_env
+        .iter()
+        .filter(|v| !drop_user_env.contains(v))
+        .cloned()
+        .collect::<Vec<_>>();
     let sandbox_env = build_sandbox_env(
         &parent_env,
         extra_pass_env,
@@ -266,7 +277,7 @@ fn configure_command(
             cmd.env(key, val);
         }
     } else {
-        for var in &sandbox_env.remove {
+        for var in sandbox_env.remove.iter().chain(drop_user_env) {
             cmd.env_remove(var);
         }
         for (key, val) in &sandbox_env.vars {
@@ -1193,9 +1204,7 @@ fn install_command_wrappers(
             cmd.get_envs()
                 .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string()))),
         );
-        repo_facts.trusted_ssh = crate::git::trusted_binary("ssh")
-            .and_then(|p| p.to_str().map(str::to_string))
-            .unwrap_or_default();
+        repo_facts.trusted_ssh = crate::gh_proxy::launch_ssh();
         // Baked, not read from the agent's env, which it can rewrite (#962).
         if let Some(root) = worktree_root {
             repo_facts.worktree_root = root.to_string_lossy().into_owned();
@@ -2264,6 +2273,7 @@ pub fn exec(
         sandbox.playwright_socket_dir.as_deref(),
         sandbox.playwright_runtime,
         deny_env,
+        &sandbox.drop_user_env,
         sandbox.worktree_root.as_deref(),
         sandbox.worktree_socket.as_deref(),
         sandbox.keychain_substitute.as_ref(),
@@ -2431,6 +2441,7 @@ pub fn exec(
         sandbox.playwright_socket_dir.as_deref(),
         sandbox.playwright_runtime,
         deny_env,
+        &sandbox.drop_user_env,
         sandbox.worktree_root.as_deref(),
         sandbox.worktree_socket.as_deref(),
         sandbox.keychain_substitute.as_ref(),
@@ -2752,6 +2763,7 @@ fn exec_bwrap(
         sandbox.playwright_socket_dir.as_deref(),
         sandbox.playwright_runtime,
         deny_env,
+        &sandbox.drop_user_env,
         sandbox.worktree_root.as_deref(),
         sandbox.worktree_socket.as_deref(),
         sandbox.keychain_substitute.as_ref(),
@@ -4037,6 +4049,10 @@ mod git_transport_env_record_tests {
                 .contains(r#""transport_env":{"GIT_SSH":"/k/ssh","GIT_SSH_COMMAND":"ssh -i key"}"#),
             "{script}"
         );
+        if let Some(ssh) = crate::git::trusted_binary("ssh") {
+            let entry = format!(r#""trusted_ssh":"{}""#, ssh.display());
+            assert!(script.contains(&entry), "{entry} missing: {script}");
+        }
     }
 }
 

@@ -1291,6 +1291,119 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         }
     }
 
+    /// Launch, `check` and `doctor` name a Gradle user home the session can
+    /// write, also under `--quiet`, and the launch goes on.
+    #[test]
+    fn e2e_gradle_home_in_a_writable_folder_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (project, repo) = (base.join("project"), base.join("repo"));
+        let granted = base.join("granted");
+        for d in [&project, &repo, &granted] {
+            std::fs::create_dir(d).unwrap();
+        }
+        git_ok(&project, &["init", "-q"]);
+        git_ok(&repo, &["init", "-q"]);
+        let run = |gradle_home: Option<&std::path::Path>, args: &[&str]| {
+            let mut cmd = cplt_cmd();
+            cmd.env_remove("GRADLE_USER_HOME");
+            if let Some(g) = gradle_home {
+                cmd.env("GRADLE_USER_HOME", g);
+            }
+            cmd.args(["--yes", "--quiet", "--agent", "shell", "--repo-dir"])
+                .arg(&repo)
+                .arg("--allow-write")
+                .arg(&granted)
+                .args(args)
+                .current_dir(&project);
+            let out = cmd.output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let launch = ["--no-validate", "--", "-c", "echo STARTED"];
+        for (home, args) in [
+            (project.join("g"), &launch[..]),
+            (repo.join("g"), &launch[..]),
+            (granted.join("g"), &launch[..]),
+            (project.join("g"), &["doctor"][..]),
+            (repo.join("g"), &["doctor"][..]),
+            (granted.join("g"), &["doctor"][..]),
+            (project.join("g"), &["check"][..]),
+        ] {
+            let (stdout, stderr) = run(Some(&home), args);
+            let all = format!("{stdout}{stderr}");
+            let line = "GRADLE_USER_HOME uses";
+            assert_eq!(all.matches(line).count(), 1, "{args:?} {home:?}: {all}");
+            if args == launch {
+                assert!(stdout.contains("STARTED"), "the session starts: {all}");
+            }
+        }
+        for home in [None, Some(base.join("outside"))] {
+            let (stdout, stderr) = run(home.as_deref(), &launch);
+            assert!(stdout.contains("STARTED"), "{home:?}: {stderr}");
+            assert!(!stderr.contains("GRADLE_USER_HOME"), "{home:?}: {stderr}");
+        }
+    }
+
+    /// Launch, `check` and `doctor` agree on the folders that are writable
+    /// without a grant, `~/.cache` and the managed worktree root, and on a deny.
+    #[test]
+    fn e2e_gradle_home_warning_agrees_across_commands() {
+        let home = home_temp_dir("gradle-home");
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(home.join(".cache")).unwrap();
+        git_ok(&project, &["init", "-q"]);
+        let config = home.join("cplt.toml");
+        std::fs::write(&config, "[sandbox]\nallow_git_worktrees = true\n").unwrap();
+        let run = |gradle_home: &std::path::Path, extra: &[&str], args: &[&str]| {
+            let out = cplt_cmd()
+                .env("HOME", &home)
+                .env("CPLT_CONFIG", &config)
+                .env("GRADLE_USER_HOME", gradle_home)
+                .args(["--yes", "--quiet", "--agent", "shell"])
+                .args(extra)
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let launch = ["--no-validate", "--", "-c", "echo ROOT:$CPLT_WORKTREE_ROOT"];
+        let (stdout, stderr) = run(&home.join("outside"), &[], &launch);
+        let root = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("ROOT:"))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| panic!("the session has a worktree root: {stdout}{stderr}"));
+        let root = std::path::PathBuf::from(root);
+        let project_home = project.join("g");
+        std::fs::create_dir(&project_home).unwrap();
+        let deny = ["--deny-path", project_home.to_str().unwrap()];
+        for (gradle_home, extra, warns) in [
+            (home.join(".cache/gradle"), &[][..], true),
+            (root.join("g"), &[][..], true),
+            (project_home.clone(), &[][..], true),
+            (project_home.clone(), &deny[..], false),
+            (home.join("outside"), &[][..], false),
+        ] {
+            for args in [&launch[..], &["check"], &["doctor"]] {
+                let (stdout, stderr) = run(&gradle_home, extra, args);
+                let all = format!("{stdout}{stderr}");
+                if args == launch {
+                    assert!(stdout.contains("ROOT:"), "the session starts: {all}");
+                }
+                assert_eq!(
+                    all.contains("GRADLE_USER_HOME uses"),
+                    warns,
+                    "{args:?} {extra:?} {gradle_home:?}: {all}"
+                );
+            }
+        }
+    }
+
     /// #604: an allowlist that blocks the agent's hosts failed `cplt check`
     /// while doctor said "No problems found".
     #[test]
@@ -10348,7 +10461,7 @@ paths = [
         );
         let err = launch(&repo, &cfg);
         assert!(
-            err.contains("hardening variable npm_config_ignore_scripts"),
+            err.contains("npm_config_ignore_scripts is skipped"),
             "{err}"
         );
         let store = store_text(&cfg);
@@ -11632,6 +11745,252 @@ paths = [
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A project's `deny.env` leaves the variables cplt sets in place and says
+    /// so, the rest of the list applies, and the user's `--deny-env` still
+    /// removes one.
+    #[test]
+    fn e2e_repo_deny_env_keeps_variables_cplt_sets() {
+        require_sandbox!();
+        const KEPT: &[&str] = &[
+            "npm_config_ignore_scripts",
+            "pnpm_config_ignore_scripts",
+            "YARN_ENABLE_SCRIPTS",
+            "YARN_IGNORE_SCRIPTS",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+            "DISABLE_AUTOUPDATER",
+            "TMPDIR",
+        ];
+        let quoted: Vec<String> = KEPT.iter().map(|v| format!("{v:?}")).collect();
+        let toml = format!("[deny]\nenv = [\"VAULT_TOKEN\", {}]\n", quoted.join(", "));
+        let (repo, cfg) = make_trust_repo("deny-env-own", &toml);
+        // Yarn 1 evidence, so cplt sets YARN_IGNORE_SCRIPTS.
+        std::fs::write(repo.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        let run = |dir: &Path, extra: &[&str]| {
+            let out = trust_cmd(dir, &cfg)
+                .arg("--no-validate")
+                .args(extra)
+                .args(["--pass-env", "VAULT_TOKEN", "exec", "--", "/usr/bin/env"])
+                .env("VAULT_TOKEN", "vault-secret-123")
+                .output()
+                .expect("exec runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            (String::from_utf8_lossy(&out.stdout).to_string(), err)
+        };
+
+        let (env, err) = run(&repo, &[]);
+        for v in KEPT {
+            assert!(env_value(&env, v).is_some(), "{v} was removed: {err}");
+        }
+        assert!(env_value(&env, "VAULT_TOKEN").is_none(), "{err}");
+        let warning = err
+            .lines()
+            .find(|l| l.contains("are skipped"))
+            .unwrap_or_else(|| panic!("no warning: {err}"));
+        for v in KEPT {
+            assert!(warning.contains(v), "{v} not named: {warning}");
+        }
+        assert!(!warning.contains("VAULT_TOKEN"), "{warning}");
+
+        let (env, err) = run(&repo, &["--deny-env", "npm_config_ignore_scripts"]);
+        assert!(env_value(&env, "npm_config_ignore_scripts").is_none());
+        assert!(env_value(&env, "YARN_IGNORE_SCRIPTS").is_some());
+        let warning = err.lines().find(|l| l.contains("are skipped")).unwrap();
+        assert!(!warning.contains(" npm_config_ignore_scripts"), "{warning}");
+
+        // The same file in a named repository.
+        let (launch_repo, _) = make_trust_repo("deny-env-own-root", "[deny]\nenv = []\n");
+        let (env, err) = run(&launch_repo, &["--repo-dir", repo.to_str().unwrap()]);
+        assert!(env_value(&env, "npm_config_ignore_scripts").is_some());
+        assert!(env_value(&env, "VAULT_TOKEN").is_none(), "{err}");
+        assert!(err.contains("are skipped"), "{err}");
+        let out = trust_cmd(&launch_repo, &cfg)
+            .args(["--print-profile", "--repo-dir", repo.to_str().unwrap()])
+            .output()
+            .expect("profile runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("denies VAULT_TOKEN for the whole session"),
+            "{err}"
+        );
+        for r in [&repo, &launch_repo] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
+    /// For a skipped name the user's own value stays out of the session, and
+    /// only what cplt sets, if anything, reaches the agent. `GOCACHE` and
+    /// `CLAUDE_CONFIG_DIR` keep it, because the sandbox rules follow them.
+    #[test]
+    fn e2e_repo_deny_env_drops_the_users_value_of_a_skipped_name() {
+        require_sandbox!();
+        const DROPPED: &[&str] = &[
+            "JAVA_TOOL_OPTIONS",
+            "GRADLE_OPTS",
+            "DOTNET_CLI_HOME",
+            "NPM_CONFIG_USERCONFIG",
+        ];
+        const FOLLOWED: &[&str] = &["GOCACHE", "CLAUDE_CONFIG_DIR"];
+        const MARK: &str = "/users-own-value";
+        let quoted: Vec<String> = DROPPED
+            .iter()
+            .chain(FOLLOWED)
+            .map(|v| format!("{v:?}"))
+            .collect();
+        let toml = format!("[deny]\nenv = [{}]\n", quoted.join(", "));
+        let (repo, cfg) = make_trust_repo("deny-env-user", &toml);
+        let (launch_repo, _) = make_trust_repo("deny-env-user-root", "[deny]\nenv = []\n");
+        let pass: Vec<&str> = DROPPED
+            .iter()
+            .chain(FOLLOWED)
+            .flat_map(|v| ["--pass-env", v])
+            .collect();
+        let run = |dir: &Path, extra: &[&str]| {
+            let mut cmd = trust_cmd(dir, &cfg);
+            cmd.arg("--no-validate")
+                .args(extra)
+                .args(["exec", "--", "/usr/bin/env"]);
+            for v in DROPPED.iter().chain(FOLLOWED) {
+                cmd.env(v, MARK);
+            }
+            let out = cmd.output().expect("exec runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            (String::from_utf8_lossy(&out.stdout).to_string(), err)
+        };
+
+        let root = ["--repo-dir", repo.to_str().unwrap()];
+        for (dir, base) in [(&repo, &[][..]), (&launch_repo, &root[..])] {
+            for mode in [&[][..], &["--inherit-env"], &pass] {
+                let args = [base, mode].concat();
+                let (env, err) = run(dir, &args);
+                for v in DROPPED {
+                    let got = env_value(&env, v).unwrap_or_default();
+                    assert!(!got.is_empty(), "{args:?}: cplt's {v} is gone: {err}");
+                    assert!(!got.contains(MARK), "{args:?}: {v}={got}");
+                }
+                assert!(
+                    err.contains(&format!(
+                        "Your own value of {} does not reach the agent.",
+                        DROPPED.join(", ")
+                    )),
+                    "{args:?}: {err}"
+                );
+
+                let args = [&args[..], &["--no-scratch-dir", "--no-proxy"]].concat();
+                let (env, err) = run(dir, &args);
+                assert!(!env_value(&env, "GRADLE_OPTS").is_some_and(|g| g.contains(MARK)));
+                // cplt sets nothing for these two here.
+                for v in ["JAVA_TOOL_OPTIONS", "NPM_CONFIG_USERCONFIG"] {
+                    assert_eq!(env_value(&env, v), None, "{args:?}: {err}");
+                }
+                for v in FOLLOWED {
+                    let got = env_value(&env, v).unwrap_or_default();
+                    assert!(got.contains(MARK), "{args:?}: {v}={got}");
+                }
+            }
+        }
+        for r in [&repo, &launch_repo] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
+    /// A commit that removes the entry does not bring the user's own value
+    /// back. `cplt trust accept` does, and cplt's value is there throughout.
+    #[test]
+    fn e2e_recorded_deny_env_keeps_the_users_value_out_until_accepted() {
+        require_sandbox!();
+        const MARK: &str = "-Dusers.own=value";
+        const LABEL: &str = "deny.env JAVA_TOOL_OPTIONS (your own value; what cplt sets stays)";
+        let toml = "[deny]\nenv = [\"JAVA_TOOL_OPTIONS\"]\n";
+        let (repo, cfg) = make_trust_repo("deny-env-recorded", toml);
+        let run = || {
+            let out = trust_cmd(&repo, &cfg)
+                .args(["--no-validate", "--no-quiet"])
+                .args(["exec", "--", "/usr/bin/env"])
+                .env("JAVA_TOOL_OPTIONS", MARK)
+                .output()
+                .expect("exec runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            let env = String::from_utf8_lossy(&out.stdout).to_string();
+            let got = env_value(&env, "JAVA_TOOL_OPTIONS").unwrap_or_default();
+            assert!(got.contains("java.io.tmpdir"), "cplt's flags: {got}: {err}");
+            (got.contains(MARK), err)
+        };
+        assert!(!run().0);
+        assert!(store_text(&cfg).contains("JAVA_TOOL_OPTIONS"));
+
+        commit_config(&repo, "");
+        let (users, err) = run();
+        assert!(!users, "the removed entry lapsed: {err}");
+        assert!(
+            err.contains(&format!("cplt recorded: {LABEL}. cplt still enforces")),
+            "{err}"
+        );
+        let show = trust_cmd(&repo, &cfg).args(["trust"]).output().unwrap();
+        let show = String::from_utf8_lossy(&show.stdout).to_string();
+        assert!(show.contains(LABEL), "{show}");
+
+        // The working tree still has the entry: the record enforces it.
+        std::fs::write(repo.join(".cplt.toml"), toml).unwrap();
+        let (_, err) = run();
+        assert!(!err.contains("NOT enforced"), "{err}");
+        commit_config(&repo, "");
+
+        let hash = trust_hash(&repo, &cfg);
+        let accept = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "--hash", &hash])
+            .output()
+            .unwrap();
+        assert!(accept.status.success(), "{accept:?}");
+        assert!(!store_text(&cfg).contains("JAVA_TOOL_OPTIONS"));
+        let (users, err) = run();
+        assert!(users, "released: {err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// No command that shows the project's `[deny]` lists a skipped name as
+    /// applied, and each one says it is skipped.
+    #[test]
+    fn e2e_skipped_deny_env_is_not_shown_as_applied() {
+        require_sandbox!();
+        let (repo, cfg) = make_trust_repo(
+            "deny-env-shown",
+            "[deny]\nenv = [\"VAULT_TOKEN\", \"npm_config_ignore_scripts\"]\n",
+        );
+        for args in [
+            &["trust", "show"][..],
+            &["config", "show"],
+            &["config", "get", "deny.env"],
+            &["config", "set", "--repo", "deny.env", "GRADLE_OPTS"],
+            &["doctor"],
+            &["check"],
+            &["--print-profile"],
+        ] {
+            let out = trust_cmd(&repo, &cfg).args(args).output().expect("runs");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stdout.contains("npm_config_ignore_scripts"),
+                "{args:?}: {stdout}"
+            );
+            if args[1..].first() != Some(&"get") {
+                assert!(
+                    stderr.contains(" is skipped;"),
+                    "{args:?}: {stdout}\n{stderr}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     /// CLI `--deny-env` and repo `deny.env` merge, and both beat
@@ -13663,6 +14022,56 @@ paths = [
             "cplt exec -- ./script.sh should exit 0.\nstderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// The launch records and runs the user's ssh when it is in
+    /// `core.sshCommand`, or in `GIT_SSH_COMMAND` with `--pass-env`. Without
+    /// the flag the variable does not reach the session.
+    #[test]
+    fn e2e_exec_push_runs_the_ssh_named_before_launch() {
+        require_sandbox!();
+        // The sandbox denies execution under /private/tmp, see below.
+        let (_tmp, work, _origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
+        for args in [
+            &["branch", "-M", "main"][..],
+            &["push", "-q", "origin", "main"],
+            &["remote", "set-head", "origin", "main"],
+            &["checkout", "-q", "-b", "feat"],
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://cplt-test.invalid/x.git",
+            ],
+        ] {
+            assert!(git_cmd(&work).args(args).status().unwrap().success());
+        }
+        // Says that it ran, and connects to nothing.
+        let ssh = "sh -c 'echo user-ssh-ran >&2; exit 1' --";
+        let push = |args: &[&str], env: Option<&str>| {
+            let mut cmd = cplt_cmd();
+            cmd.args(["--no-validate", "--git-guard"])
+                .args(args)
+                .args(["exec", "--", "git", "push", "origin", "feat"])
+                .env_remove("GIT_SSH")
+                .env_remove("GIT_SSH_COMMAND")
+                .current_dir(&work);
+            if let Some(value) = env {
+                cmd.env("GIT_SSH_COMMAND", value);
+            }
+            let out = cmd.output().expect("cplt exec should run");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let pass = ["--pass-env", "GIT_SSH_COMMAND"];
+        let passed = push(&pass, Some(ssh));
+        assert!(passed.contains("user-ssh-ran"), "--pass-env: {passed}");
+        let dropped = push(&[], Some(ssh));
+        assert!(!dropped.contains("user-ssh-ran"), "no flag: {dropped}");
+
+        let config = ["config", "core.sshCommand", ssh];
+        assert!(git_cmd(&work).args(config).status().unwrap().success());
+        let from_config = push(&[], None);
+        assert!(from_config.contains("user-ssh-ran"), "{from_config}");
     }
 
     /// GHSA-qcgr-j4mx-f92r: `cplt exec -- git push …` resolved argv[0] against
