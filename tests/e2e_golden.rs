@@ -1426,7 +1426,11 @@ fn golden_untrusted_repo_config_is_announced_inert_then_applied() {
         "an approved config must stop being announced as untrusted:\n{stderr}"
     );
     assert!(
-        stderr.contains("Localhost:     all ports"),
+        stderr.contains(if cfg!(target_os = "linux") {
+            "Localhost:     ALL TCP"
+        } else {
+            "Localhost:     all ports"
+        }),
         "after approval the proposal must actually apply:\n{stderr}"
     );
 }
@@ -1669,6 +1673,50 @@ fn golden_exec_says_when_it_ignores_the_requested_agent() {
             "no warning is owed for {args:?}:\n{stderr}"
         );
     }
+}
+
+/// The Antigravity settings check runs for `cplt exec` and is not hidden by
+/// `--quiet`; a session that leaves the commands alone prints nothing.
+#[test]
+fn golden_session_end_names_a_changed_antigravity_command() {
+    require_launch!();
+    let home_dir = make_config_home("golden-agy");
+    let home = home_dir.path().to_path_buf();
+    let repo = temp_repo("navikt/spleis");
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "{}").unwrap();
+
+    let sh = |script: &str| {
+        // `exec` grants no Antigravity folder, and Linux has a private /tmp.
+        let args = [
+            "--yes",
+            "--no-validate",
+            "--quiet",
+            "--allow-write",
+            settings.parent().unwrap().to_str().unwrap(),
+            "exec",
+            "--",
+        ];
+        let (_, stderr, status) = launch(
+            &home,
+            repo.path(),
+            &[&args[..], &["/bin/sh", "-c", script]].concat(),
+        );
+        assert!(status.success(), "{stderr}");
+        stderr
+    };
+    let write =
+        r#"printf '{"statusLine":{"command":"x"}}' > ~/.gemini/antigravity-cli/settings.json"#;
+    let stderr = sh(write);
+    assert!(
+        stderr.contains(
+            "statusLine.command in ~/.gemini/antigravity-cli/settings.json was added or changed"
+        ),
+        "{stderr}"
+    );
+    let stderr = sh(write);
+    assert!(!stderr.contains("statusLine.command"), "{stderr}");
 }
 
 /// A named repository is in the gh scope set, and `check exec` has to know it.

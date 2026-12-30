@@ -1236,6 +1236,39 @@ pub fn opencode_v2_auth_content_note(
     ))
 }
 
+const MULTIPLE_ACCOUNTS: &str = "Keychain holds multiple `copilot-cli` entries, so cplt kept the \
+     Keychain grant instead of substituting a gh token.";
+const MULTIPLE_ACCOUNTS_EFFECT: &str = "When signing in via gh with gh_guard active, MCP servers \
+     inside Copilot can fail to read a GitHub token after the first `gh auth token` call.";
+const MULTIPLE_ACCOUNTS_FIX: &str = "open Keychain Access -> login, search for `copilot-cli`, and \
+     delete unused entries (leave at most one matching your gh account, or none if you sign in \
+     via gh; `/logout` in Copilot does not remove them when signed in via gh)";
+
+/// Several Copilot accounts in the Keychain are why the grant stayed. The
+/// launch and `cplt doctor` both ask here, so they agree. `has_token`: a
+/// substitute or an exported token reaches Copilot.
+#[must_use]
+pub fn multiple_copilot_accounts(
+    agent: Agent,
+    macos: bool,
+    has_token: bool,
+    kept_reason: Option<&str>,
+) -> bool {
+    agent == Agent::Copilot
+        && macos
+        && !has_token
+        && kept_reason.is_some_and(crate::sandbox::is_multiple_copilot_accounts_reason)
+}
+
+/// The launch notice for [`multiple_copilot_accounts`]: `(short, full)`.
+#[must_use]
+pub fn multiple_copilot_accounts_notice() -> (String, String) {
+    (
+        format!("{MULTIPLE_ACCOUNTS} To fix: {MULTIPLE_ACCOUNTS_FIX}."),
+        format!("{MULTIPLE_ACCOUNTS} {MULTIPLE_ACCOUNTS_EFFECT} To fix: {MULTIPLE_ACCOUNTS_FIX}."),
+    )
+}
+
 /// The Keychain grant (macOS agents that use the Keychain only), the
 /// `auth:` line, and a finding when the source can fail with no fallback.
 /// Token names only, never values.
@@ -1350,23 +1383,16 @@ pub fn auth_report(d: &AuthDecision<'_>, home: &Path) -> (Option<String>, String
                  `gh auth login --hostname github.com --web` on the host",
             ))
         }
-        None if d.agent == Agent::Copilot
-            && d.macos
-            && d.env_token.is_none()
-            && d.kept_reason
-                .is_some_and(crate::sandbox::is_multiple_copilot_accounts_reason) =>
+        None if multiple_copilot_accounts(
+            d.agent,
+            d.macos,
+            d.env_token.is_some(),
+            d.kept_reason,
+        ) =>
         {
             Some(Finding::warning(
-                "Keychain holds multiple `copilot-cli` entries, so cplt kept the Keychain grant \
-                 instead of substituting a gh token. When signing in via gh with gh_guard active, \
-                 MCP servers inside Copilot can fail to read a GitHub token after the first \
-                 `gh auth token` call.",
-                Some(
-                    "open Keychain Access -> login, search for `copilot-cli`, and delete unused \
-                     entries (leave at most one matching your gh account, or none if you sign in \
-                     via gh; `/logout` in Copilot does not remove them when signed in via gh)"
-                        .to_string(),
-                ),
+                format!("{MULTIPLE_ACCOUNTS} {MULTIPLE_ACCOUNTS_EFFECT}"),
+                Some(MULTIPLE_ACCOUNTS_FIX.to_string()),
             ))
         }
         _ => None,
@@ -2598,6 +2624,31 @@ mod tests {
             Some("granted (gh is a, Copilot is b: kept to avoid switching account)")
         );
         assert!(f.is_none());
+    }
+
+    /// #1358: the launch notice gives doctor's reason and fix, under the same
+    /// condition.
+    #[test]
+    fn multiple_keychain_accounts_notice_matches_doctor() {
+        let reason = "the Keychain holds 2 Copilot accounts and cplt cannot tell which one Copilot uses: kept to avoid switching account";
+        let d = AuthDecision {
+            kept_reason: Some(reason),
+            ..decision(Agent::Copilot, true)
+        };
+        let f = auth_report(&d, Path::new("/Users/u")).2.expect("finding");
+        let (short, full) = multiple_copilot_accounts_notice();
+        let fix = f.fix.expect("fix");
+        assert!(short.contains(&fix) && full.contains(&fix));
+        assert!(full.starts_with(&f.message));
+        assert!(short.contains("kept the Keychain grant"));
+
+        let show = multiple_copilot_accounts;
+        assert!(show(Agent::Copilot, true, false, Some(reason)));
+        assert!(!show(Agent::Copilot, true, true, Some(reason)), "token");
+        assert!(!show(Agent::Copilot, false, false, Some(reason)), "Linux");
+        assert!(!show(Agent::Claude, true, false, Some(reason)), "agent");
+        assert!(!show(Agent::Copilot, true, false, Some("no token: x")));
+        assert!(!show(Agent::Copilot, true, false, None));
     }
 
     #[test]

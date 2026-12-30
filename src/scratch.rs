@@ -1862,7 +1862,8 @@ impl Drop for ScratchDir {
 fn kept_message(wt: &Path) -> String {
     format!(
         "Kept a git worktree with uncommitted changes: {}\n  \
-         Commit or copy what you need, then delete it and run `git worktree prune` in the repository.",
+         Commit what you need on a branch, or copy it out, then run \
+         `git worktree remove <path>` in the repository.",
         crate::audit::escape_path(&wt.to_string_lossy())
     )
 }

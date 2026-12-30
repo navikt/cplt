@@ -74,6 +74,10 @@ pub const MESSAGE_IDS: &[(&str, &str)] = &[
         "the session added a Copilot trustedFolders entry",
     ),
     (
+        "warn.antigravity-command",
+        "an Antigravity statusLine, title or editor command changed, or could not be checked",
+    ),
+    (
         "warn.bubblewrap-unavailable",
         "bubblewrap unavailable, Landlock + seccomp only",
     ),

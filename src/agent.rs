@@ -2007,6 +2007,7 @@ impl Agent {
                 "npm",
                 "git",
                 "skills",
+                "tools",
             ],
             // Antigravity's grants are ~/.gemini/config and
             // ~/.gemini/antigravity-cli, not ~/.gemini itself, so Gemini's own
@@ -2696,7 +2697,9 @@ impl Agent {
                 // deliberately absent: they are `host_persistence_denies`
                 // entries, so read-only is what they are meant to be, and
                 // `bin/` is absent because it is the whole point of the
-                // narrowing. `skills/` was writable until navikt/copilot#858 —
+                // narrowing. So is `tools/`, the managed-binary directory before
+                // `bin/`: Pi 1.12.0 only moves files out of it
+                // (`dist/migrations.js`). `skills/` was writable until navikt/copilot#858 —
                 // dropping the grant, rather than relying on the tail deny
                 // alone, is what makes it read-only on a Linux host with no
                 // bubblewrap.
@@ -2768,7 +2771,6 @@ impl Agent {
                     writable(agent.join("sessions")),
                     writable(agent.join("prompts")),
                     writable(agent.join("themes")),
-                    writable(agent.join("tools")),
                     writable(agent.join("tmp")),
                     AgentDir {
                         is_file: false,
@@ -3601,6 +3603,159 @@ pub fn copilot_trusted_folders(home: &Path) -> Vec<String> {
         })
     })
     .unwrap_or_default()
+}
+
+/// A JSON object as its entries, repeated names included: which of two equal
+/// names counts is up to the program that reads the file.
+struct JsonEntries<T>(Vec<(String, T)>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for JsonEntries<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entries<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Entries<T> {
+            type Value = JsonEntries<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(JsonEntries(entries))
+            }
+        }
+        d.deserialize_map(Entries(std::marker::PhantomData))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum JsonNode {
+    Object(JsonEntries<serde_json::Value>),
+    Other(serde_json::Value),
+}
+
+const ANTIGRAVITY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+
+/// The commands Antigravity runs from its user `settings.json`
+/// (`statusLine.command`, `title.command` and a custom `editor`), read before
+/// and after a session.
+/// The file stays writable, like other agent settings (#1282), so a new or
+/// changed command is reported instead.
+pub struct AntigravityCommands {
+    /// Setting and command, or why the file could not be read.
+    commands: Result<std::collections::BTreeSet<(&'static str, String)>, &'static str>,
+    link: Option<PathBuf>,
+}
+
+impl AntigravityCommands {
+    #[must_use]
+    pub fn read(home: &Path) -> Self {
+        let path = home.join(ANTIGRAVITY_SETTINGS);
+        // Follows a link, as Antigravity does: dotfile managers link this file.
+        let commands = match crate::untrusted::read_regular_following(&path, 1 << 20) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(std::collections::BTreeSet::new())
+            }
+            Ok(Some(text)) => {
+                antigravity_commands(&text).ok_or("it does not hold the JSON cplt expects")
+            }
+            Ok(None) => Err("it is not a regular file of at most 1 MiB"),
+            Err(_) => Err("it could not be read"),
+        };
+        Self {
+            commands,
+            link: std::fs::read_link(&path).ok(),
+        }
+    }
+
+    /// What to tell the user when `after` differs from `self`, the state before
+    /// the session. Never includes text from the file.
+    #[must_use]
+    pub fn notice(&self, after: &Self) -> Option<String> {
+        let unchecked = |why: &str| {
+            Some(format!(
+                "Could not check statusLine.command, title.command and editor in \
+                 ~/{ANTIGRAVITY_SETTINGS} after this session: {why}. Antigravity runs these \
+                 commands. Check the file before you start Antigravity outside cplt."
+            ))
+        };
+        let now = match &after.commands {
+            Ok(now) => now,
+            Err(why) => return unchecked(why),
+        };
+        let before = match &self.commands {
+            Ok(before) => before,
+            Err(_) if now.is_empty() => now,
+            Err(_) => return unchecked("cplt could not read it when the session started"),
+        };
+        let mut changed: Vec<&str> = now.difference(before).map(|(key, _)| *key).collect();
+        changed.dedup();
+        if !changed.is_empty() {
+            return Some(format!(
+                "{} in ~/{ANTIGRAVITY_SETTINGS} was added or changed during this session. \
+                 Antigravity runs it as a command. Check it before you start Antigravity \
+                 outside cplt, and remove it if you did not set it.",
+                changed.join(" and ")
+            ));
+        }
+        if after.link.is_some() && after.link != self.link {
+            return unchecked("it is now a link to another file");
+        }
+        None
+    }
+}
+
+/// `None` when `text` is not JSON or a setting has an unexpected type.
+fn antigravity_commands(text: &str) -> Option<std::collections::BTreeSet<(&'static str, String)>> {
+    use serde_json::Value;
+    // Antigravity is a Go program, and Go matches JSON names in any case, with
+    // `ſ` equal to `s`. Protobuf JSON also accepts `status_line`.
+    let is = |name: &str, want: &str| name.replace('_', "").to_uppercase() == want;
+    let root: JsonEntries<JsonNode> = serde_json::from_str(text).ok()?;
+    let mut commands = std::collections::BTreeSet::new();
+    for (name, node) in root.0 {
+        let key = if is(&name, "STATUSLINE") {
+            "statusLine.command"
+        } else if is(&name, "TITLE") {
+            "title.command"
+        } else if is(&name, "EDITOR") {
+            match node {
+                JsonNode::Other(Value::Null) => {}
+                // Built-in choices, which Antigravity may write itself.
+                JsonNode::Other(Value::String(s))
+                    if matches!(s.as_str(), "" | "auto" | "vim" | "emacs") => {}
+                JsonNode::Other(Value::String(s)) => {
+                    commands.insert(("editor", s));
+                }
+                _ => return None,
+            }
+            continue;
+        } else {
+            continue;
+        };
+        let fields = match node {
+            JsonNode::Object(JsonEntries(fields)) => fields,
+            // Antigravity reads a boolean as "no command".
+            JsonNode::Other(Value::Null | Value::Bool(_)) => continue,
+            JsonNode::Other(_) => return None,
+        };
+        for (_, value) in fields.into_iter().filter(|(n, _)| is(n, "COMMAND")) {
+            match value {
+                Value::Null => {}
+                Value::String(s) if s.is_empty() => {}
+                Value::String(s) => {
+                    commands.insert((key, s));
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(commands)
 }
 
 /// `sandbox.deny_copilot_dir_exec` (#324): withdraw execve from `~/.copilot`.
@@ -5335,6 +5490,141 @@ mod tests {
         assert!(copilot_trusted_folders(tmp.path()).is_empty(), "oversized");
     }
 
+    /// The notice after `before` became `after`; `None` is a missing file.
+    fn antigravity_notice(before: Option<&str>, after: Option<&str>) -> Option<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(ANTIGRAVITY_SETTINGS);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let read = |text: Option<&str>| {
+            match text {
+                Some(t) => std::fs::write(&file, t).unwrap(),
+                None => drop(std::fs::remove_file(&file)),
+            }
+            AntigravityCommands::read(tmp.path())
+        };
+        let before = read(before);
+        before.notice(&read(after))
+    }
+
+    const AGY_BOTH: &str = r#"{"statusLine":{"command":"a"},"title":{"command":"b"}}"#;
+
+    #[test]
+    fn antigravity_added_command_is_reported() {
+        for before in [None, Some("{}"), Some(r#"{"title":{"command":"b"}}"#)] {
+            let n = antigravity_notice(before, Some(AGY_BOTH)).unwrap();
+            assert!(n.contains("statusLine.command"), "{n}");
+            assert!(n.contains("~/.gemini/antigravity-cli/settings.json"), "{n}");
+            assert!(n.contains("added or changed"), "{n}");
+        }
+        let n = antigravity_notice(Some("{}"), Some(r#"{"title":{"command":"b"}}"#)).unwrap();
+        assert!(n.starts_with("title.command in"), "{n}");
+    }
+
+    #[test]
+    fn antigravity_changed_command_is_reported() {
+        let after = r#"{"statusLine":{"command":"\u001b[2Jx"},"title":{"command":"b"}}"#;
+        let n = antigravity_notice(Some(AGY_BOTH), Some(after)).unwrap();
+        assert!(n.starts_with("statusLine.command in"), "{n}");
+        assert!(!n.contains('\u{1b}') && !n.contains("[2J"), "{n:?}");
+    }
+
+    #[test]
+    fn antigravity_unchanged_commands_are_not_reported() {
+        let after = r#"{"model":"x","title":{"command":"b"},
+                        "statusLine":{"command":"a","type":""}}"#;
+        assert_eq!(antigravity_notice(Some(AGY_BOTH), Some(after)), None);
+        assert_eq!(antigravity_notice(None, None), None);
+    }
+
+    #[test]
+    fn antigravity_removed_command_is_not_reported() {
+        let empty = r#"{"statusLine":{"command":""},"title":null}"#;
+        let off = r#"{"statusLine":false,"title":true}"#;
+        for after in [None, Some("{}"), Some(empty), Some(off)] {
+            assert_eq!(antigravity_notice(Some(AGY_BOTH), after), None);
+        }
+    }
+
+    #[test]
+    fn antigravity_custom_editor_is_reported() {
+        let mine = r#"{"editor":"nano"}"#;
+        for before in [None, Some(r#"{"editor":"auto"}"#), Some(mine)] {
+            let n = antigravity_notice(before, Some(r#"{"editor":"./x"}"#)).unwrap();
+            assert!(n.starts_with("editor in"), "{n}");
+        }
+        assert_eq!(antigravity_notice(Some(mine), Some(mine)), None);
+        for builtin in ["auto", "vim", "emacs", ""] {
+            let after = format!(r#"{{"editor":"{builtin}"}}"#);
+            assert_eq!(antigravity_notice(None, Some(&after)), None);
+        }
+    }
+
+    #[test]
+    fn antigravity_other_spellings_of_a_command_are_reported() {
+        for after in [
+            r#"{"STATUSLINE":{"Command":"x"}}"#,
+            r#"{"\u017ftatusLine":{"command":"x"}}"#,
+            r#"{"status_line":{"command":"x"}}"#,
+            r#"{"statusLine":{"command":"x"},"statusLine":{}}"#,
+            r#"{"statusLine":{"command":"x","command":null}}"#,
+        ] {
+            let n = antigravity_notice(Some("{}"), Some(after)).expect(after);
+            assert!(n.starts_with("statusLine.command in"), "{n}");
+        }
+    }
+
+    #[test]
+    fn antigravity_file_that_cannot_be_checked_is_reported() {
+        let big = format!("{AGY_BOTH}{}", " ".repeat(1 << 20));
+        for bad in [
+            "{",
+            "[]",
+            r#"{"statusLine":"x"}"#,
+            r#"{"title":{"command":["x"]}}"#,
+            r#"{"editor":["x"]}"#,
+            &big,
+        ] {
+            let n = antigravity_notice(Some(AGY_BOTH), Some(bad)).unwrap();
+            assert!(n.starts_with("Could not check"), "{n}");
+        }
+        let n = antigravity_notice(Some("{"), Some(AGY_BOTH)).unwrap();
+        assert!(n.starts_with("Could not check"), "{n}");
+        assert_eq!(antigravity_notice(Some("{"), Some("{}")), None);
+    }
+
+    #[test]
+    fn antigravity_fifo_and_links_do_not_pass_as_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(ANTIGRAVITY_SETTINGS);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let real = tmp.path().join("real.json");
+        std::fs::write(&real, AGY_BOTH).unwrap();
+        std::fs::write(&file, AGY_BOTH).unwrap();
+        let before = AntigravityCommands::read(tmp.path());
+
+        for target in [real.clone(), tmp.path().join("missing")] {
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            let n = before.notice(&AntigravityCommands::read(tmp.path()));
+            assert!(n.unwrap().contains("link to another file"));
+        }
+
+        std::fs::remove_file(&file).unwrap();
+        let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let n = before.notice(&AntigravityCommands::read(tmp.path()));
+        assert!(n.unwrap().starts_with("Could not check"));
+
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let linked = AntigravityCommands::read(tmp.path());
+        assert_eq!(linked.notice(&AntigravityCommands::read(tmp.path())), None);
+        std::fs::write(&real, r#"{"title":{"command":"c"}}"#).unwrap();
+        let n = linked.notice(&AntigravityCommands::read(tmp.path()));
+        assert!(n.unwrap().starts_with("title.command in"));
+    }
+
     /// Every entry is classified on purpose: a new file entry must be added to
     /// [`HOST_PERSISTENCE_FILES`], or Linux would mask it as a directory.
     #[test]
@@ -5354,6 +5644,7 @@ mod tests {
             "pkg",
             "plugins",
             "skills",
+            "tools",
             "vendor_completions.d",
             "vendor_conf.d",
             "vendor_functions.d",
@@ -5391,7 +5682,8 @@ mod tests {
                 "extensions",
                 "npm",
                 "git",
-                "skills"
+                "skills",
+                "tools"
             ]
         );
         assert_eq!(
@@ -5476,6 +5768,7 @@ mod tests {
                 home.join(".pi/agent/npm"),
                 home.join(".pi/agent/git"),
                 home.join(".pi/agent/skills"),
+                home.join(".pi/agent/tools"),
             ],
             "the denies belong to the ~/.pi/agent root — the nested grants \
              (sessions/, bin/, …) must contribute nothing, and the read-only \
@@ -5996,6 +6289,17 @@ mod tests {
             Agent::Pi.host_persistence_denies().contains(&"skills"),
             "the tail deny must hold too, so a user allow.write on              ~/.pi/agent cannot reopen it on macOS"
         );
+    }
+
+    /// Pi takes managed binaries from `tools/`, so it is held like `bin/`.
+    #[test]
+    fn pi_tools_dir_is_inside_no_writable_grant() {
+        let home = Path::new("/Users/test");
+        let tools = home.join(".pi/agent/tools");
+        for dir in Agent::Pi.config_dirs(home).iter().filter(|d| d.write) {
+            assert!(!tools.starts_with(&dir.path), "{}", dir.path.display());
+        }
+        assert!(Agent::Pi.host_persistence_denies().contains(&"tools"));
     }
 
     /// The load-bearing precondition for `create_dirs`: it grants `mkdir` of any
