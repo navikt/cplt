@@ -38,13 +38,11 @@ allowed() {
 \.cache/(sccache|pip|node|uv)|\
 Library/Caches/(sccache|pip|node|uv|ms-playwright)|\
 Library/Preferences/(com\.apple\.CrashReporter|com\.apple\.EscrowSecurityAlert|com\.apple\.ReportCrash|com\.google\.chrome\.for\.testing)\.plist|\
-Library/Application Support/CrashReporter/(MSBuild|xcodebuild)_[^/]*\.plist\
+Library/Application Support/CrashReporter/MSBuild_[^/]*\.plist\
 )(/|\$)"
 }
 # Library/Preferences/*.plist (CrashReporter, EscrowSecurityAlert, ...), MSBuild_*.plist: written by macOS daemons
 # and the .NET toolchain during a run, not by cplt.
-# xcodebuild_*.plist: macOS writes it when the /usr/bin/git shim, run inside the
-# sandbox by a test, starts xcodebuild there and it is blocked.
 # .cplt-test-home-<pid>: the documented scratch prefix.
 # .cargo, .rustup: cargo and rustup state (registry, toolchains).
 # sccache, pip, node, uv, ms-playwright: build/probe tool caches CI may fill.

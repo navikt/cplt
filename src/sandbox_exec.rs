@@ -2295,6 +2295,8 @@ pub fn exec(
     // Nothing the caller was holding open crosses into the agent.
     seal_inherited_fds(&mut cmd, Vec::new());
 
+    crate::git::renew_shim_lookup();
+
     // Every launch-time notice above (configure_command) is out; the
     // caller's banner now closes the pre-launch block (#666).
     on_launch();

@@ -375,6 +375,20 @@ fn past_xcrun_shim(git: PathBuf) -> PathBuf {
         .unwrap_or(git)
 }
 
+/// Renew the lookup entry that Apple's shims in `/usr/bin` (git, python3, ...)
+/// need: a session that uses one without a valid entry starts `xcodebuild`,
+/// which cannot run in the sandbox, and the shim exits 71.
+///
+/// Call it right before the session starts. cplt runs git past the shim, so
+/// [`past_xcrun_shim`] is otherwise the only thing that writes the entry, early
+/// in the launch. Skipped when no git was found behind the shim.
+#[cfg(target_os = "macos")]
+pub(crate) fn renew_shim_lookup() {
+    if trusted_git().is_some_and(|git| git != Path::new("/usr/bin/git")) {
+        let _ = printed_path("/usr/bin/xcrun", &["--find", "git"]);
+    }
+}
+
 /// The path a system tool prints, or `None` when it fails.
 #[cfg(target_os = "macos")]
 fn printed_path(tool: &str, args: &[&str]) -> Option<PathBuf> {
