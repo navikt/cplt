@@ -12535,13 +12535,6 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
     // Detector diagnostics carry their own remedy (#434); they are findings,
     // the ecosystem list itself is `cplt init`'s business.
     for diag in cplt::detect::detect_project_recursive(&project_dir).diagnostics {
-        // `init` says it for every mise repo; doctor only when mise itself
-        // reports a pinned tool missing (or cannot tell).
-        if let Some(dir) = cplt::detect::mise_diagnostic_dir(&diag)
-            && !cplt::detect::mise_reports_missing(&dir)
-        {
-            continue;
-        }
         // "allow_docker is not proposed" is false for someone who has it.
         if diag.detector == "docker" && (resolved.allow_docker || resolved.allow_rootless_docker) {
             continue;
