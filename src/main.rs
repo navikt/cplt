@@ -9318,6 +9318,10 @@ fn assemble_sandbox(
         keychain_substitute,
     );
 
+    if let Some(line) = agent::antigravity_unmoved_plugins_warning(sandbox_config.persistence_skip)
+    {
+        ui::warn(&line);
+    }
     if !opts.inspect_only {
         sandbox::ensure_runtime_state_dirs(&sandbox_config);
     } else if opts.live_probes {
@@ -9675,6 +9679,11 @@ fn build_sandbox_config<'a>(
         protect_pnpm_config: resolved.protect_pnpm_config,
         deny_copilot_dir_exec: resolved.deny_copilot_dir_exec,
         allow_copilot_host_persistence: resolved.allow_copilot_host_persistence,
+        persistence_skip: if agent == agent::Agent::Antigravity {
+            agent::antigravity_persistence_skip(&probe.home_dir)
+        } else {
+            &[]
+        },
         mask_missing_deny_paths: resolved.mask_missing_deny_paths,
         allow_jvm_attach: resolved.allow_jvm_attach,
         allow_msbuild: resolved.allow_msbuild,
@@ -10566,6 +10575,13 @@ fn run_check_command(
     warn_exec_tool_dir_shadowing(&resolved, &home_dir, agent::Agent::Shell);
     warn_write_granted_repos(&resolved, &project_dir, &repo_paths);
     warn_repo_under_no_exec_cache(&resolved, &home_dir, &project_dir, &repo_paths);
+    if active_agent == agent::Agent::Antigravity
+        && let Some(line) = agent::antigravity_unmoved_plugins_warning(
+            agent::antigravity_persistence_skip(&home_dir),
+        )
+    {
+        ui::warn(&line);
+    }
 
     // check prints its own report; never prompt.
     resolved.yes = true;
@@ -12481,6 +12497,9 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
             &repo_paths,
         ))
         .chain(unlinked_child_repos_messages(&project_dir, &repo_paths))
+        .chain(agent::antigravity_unmoved_plugins_warning(
+            sandbox_config.persistence_skip,
+        ))
         .chain(sandbox::gradle_home_writable_warning(
             &home_dir,
             std::iter::once(&project_dir)
@@ -19142,6 +19161,7 @@ mod tests {
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,

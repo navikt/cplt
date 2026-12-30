@@ -17426,9 +17426,115 @@ mod agent_stubs {
             read_only: &[
                 ".gemini/config/hooks.json",
                 ".gemini/config/mcp_config.json",
+                ".gemini/config/plugins/p/plugin.json",
+                ".gemini/config/plugins.json",
+                ".gemini/config/.migrated",
             ],
             extra_args: "",
         });
+    }
+
+    /// Antigravity's plugin folders: writable, with a warning, only until
+    /// Antigravity has moved the old folder. Launch, `check`, `doctor` and
+    /// `--print-profile` give the same answer.
+    #[test]
+    fn antigravity_plugin_folders_follow_the_move() {
+        if !sandbox_usable() {
+            return;
+        }
+        for (case, moved, marker) in [
+            ("not moved", false, false),
+            ("moved", true, true),
+            ("moved, marker gone", true, false),
+        ] {
+            let dir = tempfile::Builder::new()
+                .prefix(".cplt-e2e-stub-")
+                .tempdir_in(scratch_home())
+                .unwrap();
+            let h = std::fs::canonicalize(dir.path()).unwrap();
+            let proj = h.join("work/proj");
+            let bin = h.join("bin");
+            let old = h.join(".gemini/antigravity-cli/plugins");
+            let new = h.join(".gemini/config/plugins");
+            let real = if moved { &new } else { &old };
+            for d in [
+                &proj,
+                &bin,
+                &real.join("p"),
+                &h.join(".gemini/config"),
+                &h.join(".gemini/antigravity-cli"),
+            ] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(real.join("p/plugin.json"), "KEEP").unwrap();
+            if moved {
+                std::os::unix::fs::symlink(&new, &old).unwrap();
+            }
+            if marker {
+                std::fs::write(h.join(".gemini/config/.migrated"), "").unwrap();
+            }
+            assert!(git_ok(&proj, &["init", "-q"]));
+            let stub = bin.join("agy");
+            std::fs::write(&stub, STUB).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let run = |args: &[&str]| {
+                let mut cmd = cplt_cmd();
+                for v in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+                    cmd.env_remove(v);
+                }
+                let o = cmd
+                    .current_dir(&proj)
+                    .env("HOME", &h)
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .args(["--yes", "--quiet", "--agent", "agy"])
+                    .args(args)
+                    .output()
+                    .expect("cplt should run");
+                let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                (text(&o.stdout), text(&o.stderr))
+            };
+            let warning = "Antigravity still has to move its plugins";
+            for args in [&["check"][..], &["doctor"], &["--print-profile"]] {
+                let (out, err) = run(args);
+                let count = out.matches(warning).count() + err.matches(warning).count();
+                assert_eq!(count, usize::from(!moved), "{case} {args:?}: {out}\n{err}");
+                #[cfg(target_os = "macos")]
+                if args == ["--print-profile"] {
+                    for path in [&new, &old] {
+                        let deny = format!("(deny file-write* (subpath \"{}\"))", path.display());
+                        assert_eq!(out.contains(&deny), moved, "{case} {deny}");
+                    }
+                }
+            }
+            let script = format!(
+                "cat '{old}/p/plugin.json'; echo\n\
+                 echo x > '{old}/p/new' && echo WROTE:old\n\
+                 echo x > '{real}/q' && echo WROTE:real\n\
+                 echo x > '{home}/.gemini/config/plugins.json' && echo WROTE:json\n\
+                 echo DONE",
+                old = old.display(),
+                real = real.display(),
+                home = h.display(),
+            );
+            if cfg!(target_os = "linux") && moved {
+                // A missing file is not masked on Linux, so it has to exist.
+                std::fs::write(h.join(".gemini/config/plugins.json"), "{}").unwrap();
+            }
+            let (out, err) = run(&["--", &script]);
+            let ctx = format!("{case}: {out}\n{err}");
+            assert!(out.contains("DONE") && out.contains("KEEP"), "{ctx}");
+            assert_eq!(err.matches(warning).count(), usize::from(!moved), "{ctx}");
+            for name in ["old", "real", "json"] {
+                assert_eq!(out.contains(&format!("\nWROTE:{name}\n")), !moved, "{ctx}");
+            }
+            // The link itself: only macOS can keep it from being replaced.
+            #[cfg(target_os = "macos")]
+            if moved {
+                let (out, err) = run(&["--", &format!("rm -f '{}'; echo DONE", old.display())]);
+                assert!(out.contains("DONE"), "{case}: {out}\n{err}");
+                assert!(old.is_symlink(), "{case}: the link is kept: {err}");
+            }
+        }
     }
 
     #[test]

@@ -1195,6 +1195,7 @@ mod tests {
             protect_pnpm_config: true,
             deny_copilot_dir_exec: true,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,
