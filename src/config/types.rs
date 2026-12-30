@@ -1137,6 +1137,9 @@ pub struct Resolved {
     pub agent: Option<String>,
     /// Env vars to strip from the sandbox environment (from repo config [deny] section).
     pub deny_env: Vec<String>,
+    /// Variables a repository's `deny.env` names and cplt sets itself: the
+    /// user's own value is dropped, cplt's stays.
+    pub drop_user_env: Vec<String>,
 }
 
 /// CLI flag values to merge with the config file.

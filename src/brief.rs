@@ -1227,6 +1227,7 @@ mod tests {
             preset: None,
             agent: None,
             deny_env: Vec::new(),
+            drop_user_env: Vec::new(),
         }
     }
 

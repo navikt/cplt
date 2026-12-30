@@ -771,6 +771,7 @@ impl Config {
             preset,
             agent: self.sandbox.agent.clone(),
             deny_env: Vec::new(),
+            drop_user_env: Vec::new(),
         })
     }
 }
@@ -1896,12 +1897,21 @@ impl Resolved {
         }
         // deny.env is stored separately — the caller must use it when building
         // the sandbox environment (strip these vars). We store them on the
-        // resolved struct for that purpose. Names cplt sets itself are skipped;
-        // one the user denied with `--deny-env` is already in the list.
+        // resolved struct for that purpose. Names cplt sets itself are skipped,
+        // and only the user's own value is dropped; one the user denied with
+        // `--deny-env` is already in the list.
         self.deny_env
             .extend(crate::repo_config::applied_deny_env(&repo_config.deny));
         self.deny_env.sort_unstable();
         self.deny_env.dedup();
+        self.drop_user_env.extend(
+            repo_config
+                .deny
+                .env
+                .iter()
+                .filter(|v| crate::repo_config::drops_user_value(v))
+                .cloned(),
+        );
     }
 
     pub fn apply_repo_config(
@@ -3875,6 +3885,7 @@ validate = false
         let mut resolved = Config::default().merge(CliFlags::default()).unwrap();
         resolved.apply_repo_deny(&repo_config, dir);
         assert_eq!(resolved.deny_env, ["MY_SECRET"]);
+        assert_eq!(resolved.drop_user_env, names[..names.len() - 1]);
 
         // `--deny-env` is in the list before the repository's file applies.
         let mut resolved = Config::default().merge(CliFlags::default()).unwrap();

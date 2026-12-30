@@ -333,6 +333,22 @@ pub fn skipped_deny_env<'a>(deny: &'a DenySection, user_denied: &[String]) -> Ve
         .collect()
 }
 
+/// Whether the sandbox rules follow the user's own value of `var`. Dropping
+/// only the value would point the agent and the rules at different folders.
+fn rules_follow_user_value(var: &str) -> bool {
+    // The agent's state directory grant is this path.
+    var == "CLAUDE_CONFIG_DIR"
+        // `GOCACHE`: the rules grant the folder it names.
+        || crate::sandbox::TOOL_PATH_ENV_VARS.iter().any(|t| t.name == var)
+}
+
+/// Whether a repository's skipped `deny.env` entry still keeps the user's own
+/// value from the agent, leaving only what cplt sets.
+#[must_use]
+pub fn drops_user_value(var: &str) -> bool {
+    is_cplt_set_env(var) && !rules_follow_user_value(var)
+}
+
 /// The `deny.env` names the launch applies.
 #[must_use]
 pub fn applied_deny_env(deny: &DenySection) -> Vec<String> {
@@ -2211,6 +2227,46 @@ paths = [".env", "certs/server.pem", "~/secrets", "apps/web/.env.local"]
         for v in DENIABLE {
             assert!(!is_cplt_set_env(v), "{v} is documented as deniable");
         }
+    }
+
+    /// The names no other list holds. The test above only sees the ones set by
+    /// a literal `cmd.env("…")` or with an empty environment, on this system.
+    #[test]
+    fn every_other_variable_cplt_sets_is_kept() {
+        for v in [
+            "YARN_IGNORE_SCRIPTS",
+            "NODE_USE_ENV_PROXY",
+            "JAVA_TOOL_OPTIONS",
+            "GRADLE_OPTS",
+            "GRADLE_MACOS_SANDBOX",
+            "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER",
+            "DOTNET_CLI_HOME",
+            "NPM_CONFIG_USERCONFIG",
+            "MISE_IGNORED_CONFIG_PATHS",
+            "PLAYWRIGHT_MCP_SANDBOX",
+            "COPILOT_CLI_SANDBOX_SUPPORT_OVERRIDE",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+            "CPLT_BRIEF",
+            "CPLT_BRIEF_JSON",
+            "CPLT_WORKTREE_ROOT",
+            "CPLT_WORKTREE_SOCKET",
+        ] {
+            assert!(is_cplt_set_env(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn the_users_value_is_dropped_unless_the_sandbox_rules_follow_it() {
+        let kept: Vec<_> = OTHER_CPLT_SET_ENV
+            .iter()
+            .chain(crate::sandbox::SCRATCH_DIR_ENV_VARS)
+            .copied()
+            .chain(crate::sandbox::HARDENING_ENV_VARS.iter().map(|h| h.name))
+            .filter(|v| !drops_user_value(v))
+            .collect();
+        assert_eq!(kept, ["CLAUDE_CONFIG_DIR", "GOCACHE"]);
+        assert!(!drops_user_value("MY_SECRET"), "denied outright instead");
     }
 
     #[test]

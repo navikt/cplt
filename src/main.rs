@@ -311,7 +311,7 @@ struct Cli {
 
     /// Strip an environment variable from the sandbox, even if `--pass-env`
     /// or `--inherit-env` would let it through. Works like `deny.env` in
-    /// `.cplt.toml`, and can also remove a variable cplt sets itself, which
+    /// `.cplt.toml`, and can also remove most variables cplt sets itself, which
     /// `.cplt.toml` cannot. Launchers use it to keep provider keys from an agent,
     /// e.g. nav-pilot strips OpenCode's voice keys (#814).
     /// Can be specified multiple times.
@@ -2738,7 +2738,8 @@ fn warn_glob_like_deny_paths(globs: &[&str], label: &str) {
 }
 
 /// Warn about `deny.env` names the launch skips, from
-/// `repo_config::skipped_deny_env`.
+/// `repo_config::skipped_deny_env`, and say which of the user's own values the
+/// agent does not get.
 fn warn_skipped_deny_env(skipped: &[&str], label: &str) {
     if skipped.is_empty() {
         return;
@@ -2751,9 +2752,23 @@ fn warn_skipped_deny_env(skipped: &[&str], label: &str) {
             .collect::<Vec<_>>()
             .join(" "),
     );
+    let dropped: Vec<&str> = skipped
+        .iter()
+        .copied()
+        .filter(|v| repo_config::drops_user_value(v) && std::env::var_os(v).is_some())
+        .collect();
+    let own = if dropped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " What cplt sets stays. Your own value of {} does not reach the agent.",
+            dropped.join(", ")
+        )
+    };
     ui::warn(&format!(
         "{label}: deny.env cannot remove variables cplt sets for the agent. {} {verb} skipped; \
-         the rest of the file applies. To remove it for your own session, run cplt with {flags}.",
+         the rest of the file applies.{own} To remove it for your own session, run cplt with \
+         {flags}.",
         skipped.join(", ")
     ));
 }
@@ -9508,6 +9523,7 @@ fn assemble_sandbox(
         anyhow::bail!("{}", sandbox::worktrees_need_bwrap());
     }
     prepared.set_worktree_root(opts.repos.worktree_root);
+    prepared.set_drop_user_env(&resolved.drop_user_env);
     // The shims only where `open_url` is served (#910).
     if let Some(b) = mcp_broker.as_ref().filter(|b| b.open_url_enabled()) {
         prepared.set_mcp_socket(b.socket(), b.open_url_hosts());

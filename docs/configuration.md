@@ -1728,7 +1728,8 @@ Unlike global config, a repo path that does not exist yet is kept rather than tr
 
 Skipped names:
 
-- the install-script, git and telemetry settings, such as `npm_config_ignore_scripts`, `YARN_IGNORE_SCRIPTS`, `GIT_TERMINAL_PROMPT`, `GIT_CONFIG_*` and `DO_NOT_TRACK`
+- the install-script, git and telemetry settings, such as `npm_config_ignore_scripts`, `YARN_IGNORE_SCRIPTS`, `GIT_TERMINAL_PROMPT` and `DO_NOT_TRACK`
+- git settings passed in the environment: `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`. Other `GIT_CONFIG` names, such as `GIT_CONFIG_GLOBAL`, can be denied
 - the scratch directory variables: `TMPDIR`, `TMP`, `TEMP`, `GOCACHE`, `GOTMPDIR`
 - proxy and build tool settings: `NODE_USE_ENV_PROXY`, `JAVA_TOOL_OPTIONS`, `GRADLE_OPTS`, `GRADLE_MACOS_SANDBOX`, `DOTNET_CLI_HOME`, `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER`, `NPM_CONFIG_USERCONFIG`, `MISE_IGNORED_CONFIG_PATHS`
 - agent settings: `PLAYWRIGHT_MCP_SANDBOX`, `COPILOT_CLI_SANDBOX_SUPPORT_OVERRIDE`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`, `CPLT_BRIEF`, `CPLT_BRIEF_JSON`, `CPLT_WORKTREE_ROOT`, `CPLT_WORKTREE_SOCKET`
@@ -1737,7 +1738,11 @@ A file that names `PATH`, `HOME`, a proxy or CA variable, or a name starting wit
 
 A repository can still deny credentials, such as `GH_TOKEN`. Names are case-sensitive.
 
-If your own `JAVA_TOOL_OPTIONS` or `GRADLE_OPTS` holds a secret, a repository's `deny.env` does not remove it, because cplt adds its settings to your value. Use `--deny-env`, which removes any variable for your session.
+A skipped entry still keeps your own value from the agent, also with `--pass-env` or `--inherit-env`. Only what cplt sets is left. For example, your own `JAVA_TOOL_OPTIONS` is dropped and the agent gets cplt's flags alone. If cplt sets nothing for that name in this launch, the variable is not set. The warning names the values that were dropped.
+
+`CLAUDE_CONFIG_DIR` and `GOCACHE` are exceptions: your own value still applies as if the entry were not there, because the sandbox rules allow the folder it names.
+
+To remove both your value and cplt's, use `--deny-env`. A few variables that cplt sets last stay, such as `pnpm_config_store_dir` and `PUPPETEER_CACHE_DIR`.
 
 ### Example `.cplt.toml`
 

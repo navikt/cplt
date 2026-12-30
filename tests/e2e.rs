@@ -11713,6 +11713,83 @@ paths = [
         }
     }
 
+    /// For a skipped name the user's own value stays out of the session, and
+    /// only what cplt sets, if anything, reaches the agent. `GOCACHE` and
+    /// `CLAUDE_CONFIG_DIR` keep it, because the sandbox rules follow them.
+    #[test]
+    fn e2e_repo_deny_env_drops_the_users_value_of_a_skipped_name() {
+        require_sandbox!();
+        const DROPPED: &[&str] = &[
+            "JAVA_TOOL_OPTIONS",
+            "GRADLE_OPTS",
+            "DOTNET_CLI_HOME",
+            "NPM_CONFIG_USERCONFIG",
+        ];
+        const FOLLOWED: &[&str] = &["GOCACHE", "CLAUDE_CONFIG_DIR"];
+        const MARK: &str = "/users-own-value";
+        let quoted: Vec<String> = DROPPED
+            .iter()
+            .chain(FOLLOWED)
+            .map(|v| format!("{v:?}"))
+            .collect();
+        let toml = format!("[deny]\nenv = [{}]\n", quoted.join(", "));
+        let (repo, cfg) = make_trust_repo("deny-env-user", &toml);
+        let (launch_repo, _) = make_trust_repo("deny-env-user-root", "[deny]\nenv = []\n");
+        let pass: Vec<&str> = DROPPED
+            .iter()
+            .chain(FOLLOWED)
+            .flat_map(|v| ["--pass-env", v])
+            .collect();
+        let run = |dir: &Path, extra: &[&str]| {
+            let mut cmd = trust_cmd(dir, &cfg);
+            cmd.arg("--no-validate")
+                .args(extra)
+                .args(["exec", "--", "/usr/bin/env"]);
+            for v in DROPPED.iter().chain(FOLLOWED) {
+                cmd.env(v, MARK);
+            }
+            let out = cmd.output().expect("exec runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            (String::from_utf8_lossy(&out.stdout).to_string(), err)
+        };
+
+        let root = ["--repo-dir", repo.to_str().unwrap()];
+        for (dir, base) in [(&repo, &[][..]), (&launch_repo, &root[..])] {
+            for mode in [&[][..], &["--inherit-env"], &pass] {
+                let args = [base, mode].concat();
+                let (env, err) = run(dir, &args);
+                for v in DROPPED {
+                    let got = env_value(&env, v).unwrap_or_default();
+                    assert!(!got.is_empty(), "{args:?}: cplt's {v} is gone: {err}");
+                    assert!(!got.contains(MARK), "{args:?}: {v}={got}");
+                }
+                assert!(
+                    err.contains(&format!(
+                        "Your own value of {} does not reach the agent.",
+                        DROPPED.join(", ")
+                    )),
+                    "{args:?}: {err}"
+                );
+
+                let args = [&args[..], &["--no-scratch-dir", "--no-proxy"]].concat();
+                let (env, err) = run(dir, &args);
+                assert!(!env_value(&env, "GRADLE_OPTS").is_some_and(|g| g.contains(MARK)));
+                // cplt sets nothing for these two here.
+                for v in ["JAVA_TOOL_OPTIONS", "NPM_CONFIG_USERCONFIG"] {
+                    assert_eq!(env_value(&env, v), None, "{args:?}: {err}");
+                }
+                for v in FOLLOWED {
+                    let got = env_value(&env, v).unwrap_or_default();
+                    assert!(got.contains(MARK), "{args:?}: {v}={got}");
+                }
+            }
+        }
+        for r in [&repo, &launch_repo] {
+            let _ = std::fs::remove_dir_all(r.parent().unwrap());
+        }
+    }
+
     /// No command that shows the project's `[deny]` lists a skipped name as
     /// applied, and each one says it is skipped.
     #[test]

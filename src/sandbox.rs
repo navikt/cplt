@@ -493,6 +493,9 @@ pub struct PreparedSandbox {
     pub(crate) open_url_hosts: Vec<String>,
     /// Set on the child last, after the sandbox environment (OpenCode v2, #710).
     extra_env: Vec<(String, String)>,
+    /// Variables whose user value never reaches the child; what cplt sets
+    /// does. Set with [`Self::set_drop_user_env`].
+    drop_user_env: Vec<String>,
     /// An OpenCode v2 session (#710): no gh handover via OPENCODE_AUTH_CONTENT.
     opencode_v2: bool,
     /// The rules `precomputed` was built from, kept so an OpenCode v2 session
@@ -630,6 +633,11 @@ impl PreparedSandbox {
     /// Set `vars` on the child last, after the sandbox environment (#732).
     pub fn add_env(&mut self, vars: impl IntoIterator<Item = (String, String)>) {
         self.extra_env.extend(vars);
+    }
+
+    /// Keep the user's own value of `names` from the child.
+    pub fn set_drop_user_env(&mut self, names: &[String]) {
+        self.drop_user_env = names.to_vec();
     }
 
     /// Name the broker socket to the child as `CPLT_WORKTREE_SOCKET`. Only
@@ -4134,6 +4142,7 @@ fn prepare_impl(
         push_hint: None,
         open_url_hosts: Vec::new(),
         extra_env: Vec::new(),
+        drop_user_env: Vec::new(),
         opencode_v2: false,
     })
 }
@@ -6334,6 +6343,7 @@ fn prepare_impl(
         push_hint: None,
         open_url_hosts: Vec::new(),
         extra_env: Vec::new(),
+        drop_user_env: Vec::new(),
         opencode_v2: false,
         policy,
         precomputed,
