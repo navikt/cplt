@@ -1794,7 +1794,7 @@ fn configured_hooks_dirs(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
 
 /// The names git runs as hooks (githooks(5)). Used only where a hooks
 /// directory is too broad to deny as a whole.
-const GIT_HOOK_NAMES: &[&str] = &[
+pub(crate) const GIT_HOOK_NAMES: &[&str] = &[
     "applypatch-msg",
     "commit-msg",
     "fsmonitor-watchman",

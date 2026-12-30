@@ -1719,6 +1719,94 @@ fn golden_session_end_names_a_changed_antigravity_command() {
     assert!(!stderr.contains("statusLine.command"), "{stderr}");
 }
 
+/// A file that a linked git hook leads to stays writable, and a change to it is
+/// reported for `cplt exec` too, also with `--quiet`.
+#[test]
+fn golden_session_end_names_a_changed_file_behind_a_linked_hook() {
+    require_launch!();
+    let home_dir = make_config_home("golden-linked-hook");
+    let repo = temp_repo("navikt/spleis");
+    std::fs::write(repo.path().join("check.sh"), "one\n").unwrap();
+    let hooks = repo.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink("../../check.sh", hooks.join("pre-commit")).unwrap();
+
+    let sh = |script: &str| {
+        let args = ["--yes", "--no-validate", "--quiet", "exec", "--"];
+        let (_, stderr, status) = launch(
+            home_dir.path(),
+            repo.path(),
+            &[&args[..], &["/bin/sh", "-c", script]].concat(),
+        );
+        assert!(status.success(), "{stderr}");
+        stderr
+    };
+    let write = "echo two > check.sh";
+    let stderr = sh(write);
+    assert!(
+        stderr.contains("check.sh changed during this session")
+            && stderr.contains(".git/hooks/pre-commit"),
+        "{stderr}"
+    );
+    let stderr = sh(write);
+    assert!(!stderr.contains("pre-commit"), "{stderr}");
+}
+
+/// The same for a hook in the directory `core.hooksPath` names.
+#[test]
+fn golden_session_end_names_a_changed_file_behind_a_configured_hook() {
+    require_launch!();
+    let home_dir = make_config_home("golden-configured-hook");
+    let repo = temp_repo("navikt/spleis");
+    std::fs::write(repo.path().join("check.sh"), "one\n").unwrap();
+    let hooks = repo.path().join("githooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink("../check.sh", hooks.join("commit-msg")).unwrap();
+    let set = common::git_cmd(repo.path())
+        .args(["config", "--local", "core.hooksPath", "githooks"])
+        .status()
+        .unwrap();
+    assert!(set.success());
+
+    let args = ["--yes", "--no-validate", "--quiet", "exec", "--"];
+    let (_, stderr, status) = launch(
+        home_dir.path(),
+        repo.path(),
+        &[&args[..], &["/bin/sh", "-c", "echo two > check.sh"]].concat(),
+    );
+    assert!(status.success(), "{stderr}");
+    assert!(
+        stderr.contains("check.sh changed during this session")
+            && stderr.contains("githooks/commit-msg"),
+        "{stderr}"
+    );
+}
+
+/// Messages at launch and after the session that nobody can read leave the
+/// exit code of the command alone.
+#[test]
+fn golden_messages_without_a_reader_keep_the_exit_code() {
+    require_launch!();
+    let home_dir = make_config_home("golden-no-reader");
+    let repo = temp_repo("navikt/spleis");
+    std::fs::write(repo.path().join("check.sh"), "one\n").unwrap();
+    let hooks = repo.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink("../../check.sh", hooks.join("pre-commit")).unwrap();
+
+    let (reader, stderr) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = common::cplt_local(home_dir.path(), repo.path())
+        .args(["--yes", "--no-validate", "--quiet", "exec", "--"])
+        .args(["/bin/sh", "-c", "echo two > check.sh; exit 7"])
+        .stderr(stderr)
+        .status()
+        .expect("cplt should run");
+    assert_eq!(status.code(), Some(7));
+    let written = std::fs::read_to_string(repo.path().join("check.sh")).unwrap();
+    assert_eq!(written, "two\n");
+}
+
 /// A named repository is in the gh scope set, and `check exec` has to know it.
 ///
 /// `--repo-dir`'s entire purpose is that `gh` may target the named repository —
