@@ -2775,6 +2775,8 @@ pub fn is_private_ip(ip: &std::net::IpAddr) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local (deprecated)
                 || v6.is_multicast()         // ff00::/8
                 || embedded_v4(&v6).is_some_and(|v4| is_private_v4(&v4))
+                || isatap_v4(&v6).is_some_and(|v4| is_private_v4(&v4))
+                || local_nat64_hides_private_v4(&v6)
                 || teredo_v4(&v6).is_some_and(|(srv, cli)| is_private_v4(&srv) || is_private_v4(&cli))
         }
     }
@@ -2806,7 +2808,8 @@ fn teredo_v4(v6: &std::net::Ipv6Addr) -> Option<(std::net::Ipv4Addr, std::net::I
 }
 
 /// IPv4 address carried inside an IPv6 transition form, so the IPv4 check also
-/// applies to it: NAT64 (RFC 6052/8215), 6to4 (RFC 3056) and IPv4-compatible `::a.b.c.d` (RFC 4291).
+/// applies to it: NAT64 (RFC 6052/8215), 6to4 (RFC 3056), IPv4-compatible `::a.b.c.d` (RFC 4291)
+/// and IPv4-translated `::ffff:0:a.b.c.d` (RFC 2765).
 fn embedded_v4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     use std::net::Ipv4Addr;
     let s = v6.segments();
@@ -2815,9 +2818,38 @@ fn embedded_v4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
         [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => Some(v4(hi, lo)),
         [0x64, 0xff9b, 1, ..] => Some(v4(s[6], s[7])),
         [0x2002, hi, lo, ..] => Some(v4(hi, lo)),
-        [0, 0, 0, 0, 0, 0, hi, lo] => Some(v4(hi, lo)),
+        [0, 0, 0, 0, 0 | 0xffff, 0, hi, lo] => Some(v4(hi, lo)),
         _ => None,
     }
+}
+
+/// ISATAP (RFC 5214 §6.1): any prefix, then the interface identifier
+/// `[02]00:5efe:a.b.c.d`. The u and g bits may be set or not. Not an arm of
+/// [`embedded_v4`]: the prefix can itself carry an address, as in 6to4.
+fn isatap_v4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    (s[4] & !0x0300 == 0 && s[5] == 0x5efe)
+        .then(|| std::net::Ipv4Addr::from(u128::from(*v6) as u32))
+}
+
+/// Whether the local-use NAT64 prefix `64:ff9b:1::/48` (RFC 8215) carries a
+/// private IPv4 address in the /48, /56 or /64 layout of RFC 6052 §2.2, which
+/// skip byte 8. [`embedded_v4`] reads the /96 layout.
+///
+/// The address does not say which layout its network uses, so any private
+/// reading counts. A reading in `0/8` or `240/4` does not: no translator sends
+/// there, and it is what the zero and checksum-neutral prefix bits of a /96
+/// address look like (RFC 8215 §6).
+fn local_nat64_hides_private_v4(v6: &std::net::Ipv6Addr) -> bool {
+    let o = v6.octets();
+    v6.segments()[..3] == [0x64, 0xff9b, 1]
+        && [
+            [o[6], o[7], o[9], o[10]],
+            [o[7], o[9], o[10], o[11]],
+            [o[9], o[10], o[11], o[12]],
+        ]
+        .into_iter()
+        .any(|r| (1..240).contains(&r[0]) && is_private_v4(&r.into()))
 }
 
 /// Decide whether a target's *resolved* IP must be blocked as a private-network
@@ -3772,6 +3804,21 @@ pub(crate) mod tests {
             "2001:0:a00:1::",            // Teredo server 10.0.0.1
             "2001:0:808:808::80ff:fffe", // Teredo client 127.0.0.1 (XOR)
             "::a9fe:a9fe",               // IPv4-compatible -> 169.254.169.254
+            "::ffff:0:10.0.0.1",         // IPv4-translated
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "2001:db8::5efe:10.0.0.1", // ISATAP
+            "2001:db8:1:2:200:5efe:169.254.169.254",
+            "2001:db8:1:2:300:5efe:127.0.0.1",
+            "2002:808:808::5efe:10.0.0.1", // ISATAP under a public 6to4 prefix
+            // Local-use NAT64 in the /48, /56 and /64 layouts. The last 32
+            // bits are public, so only the layout read here can refuse them.
+            "64:ff9b:1:a00:0:100:808:808",    // /48 -> 10.0.0.1
+            "64:ff9b:1:a9fe:a9:fe00:808:808", // /48 -> 169.254.169.254
+            "64:ff9b:1:7f:0:1:808:808",       // /56 -> 127.0.0.1
+            "64:ff9b:1:a9:fe:a9fe:808:808",   // /56 -> 169.254.169.254
+            "64:ff9b:1:0:a:0:108:808",        // /64 -> 10.0.0.1
+            "64:ff9b:1:0:c0:a801:508:808",    // /64 -> 192.168.1.5
         ] {
             assert!(is_private_ip(&ip.parse().unwrap()), "{ip} must be private");
         }
@@ -3785,6 +3832,26 @@ pub(crate) mod tests {
             "2002:808:808::1",
             "2001:0:808:808::f7f7:f7f7",
             "2606:4700::1111",
+            "::ffff:0:8.8.8.8",
+            "2001:db8::5efe:8.8.8.8",
+            "2001:db8:1:2:200:5efe:8.8.8.8",
+            // Local-use NAT64 /96 prefixes: the plain one and the
+            // checksum-neutral ones listed in RFC 8215 section 6.
+            "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:fffe::8.8.8.8",
+            "64:ff9b:1:fffd:1::8.8.8.8",
+            "64:ff9b:1:fffc:2::8.8.8.8",
+            "64:ff9b:1:abcd:0:5431:8.8.8.8",
+            "64:ff9b:1:808:8:800:808:808", // public in every layout
+            // Ordinary addresses with the same bits in other places.
+            "2001:4860:4860::8888",
+            "2001:db8:0:5efe::a00:1",
+            "2001:db8::1:5efe:a00:1",
+            "2001:db8::400:5efe:a00:1",
+            "2001:db8::5eff:a00:1",
+            "2001:db8::ffff:0:a00:1",
+            "64:ff9b:2:a00:0:100::",
+            "64:ff9c:1:a00:0:100::",
         ] {
             assert!(
                 !is_private_ip(&ip.parse().unwrap()),

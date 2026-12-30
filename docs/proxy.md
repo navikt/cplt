@@ -282,7 +282,9 @@ RFC 1918 — see `is_private_ip` for the authority:
   assignment `192.0.0/24`, this-network `0.0.0.0/8`, broadcast `255.255.255.255`
 - IPv6: loopback `::1`, unspecified `::`, ULA `fc00::/7`, link-local `fe80::/10`,
   site-local `fec0::/10`, multicast `ff00::/8`, and v4-mapped, v4-compatible,
-  NAT64, 6to4 and Teredo forms that carry a private IPv4 address
+  v4-translated (`::ffff:0:a.b.c.d`), NAT64, 6to4, ISATAP and Teredo forms that
+  carry a private IPv4 address. In the local-use NAT64 prefix `64:ff9b:1::/48`
+  every RFC 6052 layout is checked, and one private reading is enough to refuse
 
 `proxy.allow_private_domains` waives that check for names you trust. Suffix
 matching, like every other list: `nav.cloud.nais.io` covers every subdomain, but

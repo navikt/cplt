@@ -1687,9 +1687,11 @@ Step 5 is the critical one. We connect to the `SocketAddr` from step 3 rather th
 | `::A.B.C.D` (private v4) | RFC 4291 | IPv4-compatible IPv6 |
 | `64:ff9b::/96`, `64:ff9b:1::/48` (private v4) | RFC 6052, RFC 8215 | NAT64 |
 | `2002::/16` (private v4) | RFC 3056 | 6to4 |
+| `::ffff:0:A.B.C.D` (private v4) | RFC 2765 | IPv4-translated IPv6 (SIIT) |
+| any prefix, then `0000:5efe:A.B.C.D` or `0200:5efe:A.B.C.D` (private v4) | RFC 5214 | ISATAP |
 | `2001::/32` (private server or client v4) | RFC 4380 | Teredo |
 
-IPv6 forms that carry an IPv4 address are classified by that address, so a transition form of a public address stays allowed.
+IPv6 forms that carry an IPv4 address are classified by that address, so a transition form of a public address stays allowed. An address in `64:ff9b:1::/48` does not say which RFC 6052 layout its network uses, so it is read as /48, /56, /64 and /96, and one private reading is enough to refuse it. A network that uses a /96 there with subnet bits that read as a private IPv4 address can waive the check for its names with `proxy.allow_private_domains`.
 
 #### Proxy-forced mode (#53)
 
