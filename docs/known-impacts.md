@@ -102,8 +102,32 @@ your own value.
 **Set `GRADLE_USER_HOME` to an absolute path.** cplt resolves a relative value,
 such as `.gradle`, from the directory you start it in, while Gradle resolves it
 from the directory Gradle runs in. When the two differ, the settings above apply
-to the wrong directory. Keep it outside the project, because the agent can write
-to everything in there.
+to the wrong directory. Keep it out of folders the agent can write to. cplt warns
+at launch, and in `cplt check` and `cplt doctor`, when it is in the project, a
+named repository, the managed worktree root, an `allow.write` folder or a home
+folder that is writable by default, such as `~/.cache`. The session still starts.
+There is no warning when `deny.paths` covers the folder.
+
+The simplest fix is to unset it. Gradle then uses `~/.gradle`, where the agent can
+write only the cache and download folders. If you need another location, create
+the folders below first, then give read access to the whole folder and write
+access only to them:
+
+```toml
+[allow]
+read = ["~/gradle-home"]
+write = [
+  "~/gradle-home/caches",
+  "~/gradle-home/wrapper",
+  "~/gradle-home/native",
+  "~/gradle-home/.tmp",
+  "~/gradle-home/notifications",
+  "~/gradle-home/workers",
+]
+```
+
+The agent can then read `gradle.properties` in that folder too. Add it to
+`deny.paths` if it holds credentials.
 
 **A daemon already running outside cplt:** with `allow_localhost_any` on,
 builds outside cplt are not fully kept apart from the sandbox. When cplt finds
@@ -131,6 +155,38 @@ readable. The warning above says so when it applies. Install bubblewrap to hide
 the directory. A host registry that you moved with
 `org.gradle.daemon.registry.base` is not covered on any platform; add that
 directory to `deny.paths`.
+
+## Antigravity plugins are read-only (behaviour change)
+
+Install, remove and upgrade Antigravity plugins outside cplt. In a session these
+are read-only:
+
+- `~/.gemini/config/plugins/` and `~/.gemini/config/plugins.json`
+- `~/.gemini/antigravity-cli/plugins`, the old plugin folder
+
+Installed plugins still load. Their data folder,
+`~/.gemini/antigravity-cli/plugin_data/`, stays writable.
+
+**Plugins that are not moved yet.** The first time a newer Antigravity starts, it
+moves the old folder to `~/.gemini/config/plugins` and leaves a link behind. It
+tries only once, so cplt keeps the plugin paths writable until that is done and
+says so at launch, and in `cplt check` and `cplt doctor`. Start `agy` once outside
+cplt. This applies only when all of these are true:
+
+- `~/.gemini/antigravity-cli/plugins` is a real folder with something in it
+- `~/.gemini/config/plugins` does not exist
+- `~/.gemini/config/.migrated` does not exist
+
+Once `.migrated` exists it is read-only too.
+
+**No plugin folders yet.** On macOS a session cannot create them. On Linux with
+bubblewrap and `sandbox.mask_missing_deny_paths` on, the session sees empty
+read-only folders, and bubblewrap leaves the empty folders on disk.
+
+**Linux limits.** Without bubblewrap nothing here is enforced. With it, a missing
+`plugins.json` can be created, and so can missing folders when
+`sandbox.mask_missing_deny_paths` is off. The link in the old location can be
+replaced, but not the folder it points to.
 
 ## Subscriptions and self-update ignore `~/.curlrc` (behaviour change)
 
@@ -1429,7 +1485,7 @@ Some git operations are blocked to prevent persistence attacks that would surviv
 | `git sparse-checkout init/set`     | ❌ Blocked on macOS | Writes `core.sparseCheckout` (and `config.worktree`) into the git config. On Linux blocked with `sandbox.allow_git_config_write = false` |
 | `gh pr checkout` (fork PR)         | ❌ Blocked on macOS | Adds a remote and branch tracking for the fork to `.git/config`. A PR from the same repository works. On Linux blocked with `sandbox.allow_git_config_write = false`. Check out fork PRs outside the sandbox |
 | `mv` / `rm -rf` of `.git`, `.github`, `.agents`, `.claude`, `.opencode`, `.pi` | ❌ Blocked   | A path deny only holds while the path still denotes what it protects. Moving one of these directories aside, writing `hooks/`, `plugins/` or `settings.json` under the new name and moving it back planted a file that runs on the host, unsandboxed, in a later session (GHSA-39xf-9j26-f82m). The directories themselves stay writable — only renaming and removing the directory is refused. macOS uses `file-write-unlink`; on Linux this needs the Bubblewrap layer, which makes each a mountpoint so `rename`/`rmdir` return `EBUSY` |
-| Writing a repository's `core.hooksPath` directory (husky's `.husky/_`, a committed `.githooks`), on macOS also the directory a symlinked `.git/hooks` leads to, or `mv` of the directory above it | ❌ Blocked   | Git runs hooks from that directory instead of `.git/hooks`, so it is protected the same way, in nested repositories too. The hooks still run. Run `npx husky` (or `npm install` with a husky `prepare` script) outside cplt to regenerate them. A hooks directory tracked in git becomes read-only, so a `git checkout`, `pull` or `rebase` that changes files in it fails inside cplt: run those outside cplt. A launch refuses when the value has surrounding whitespace or control characters, when the repository config cannot be read in time, and on Linux when the path runs through a symlink inside the project |
+| Writing a repository's `core.hooksPath` directory (husky's `.husky/_`, a committed `.githooks`), on macOS also the directory a symlinked `.git/hooks` leads to, or `mv` of the directory above it | ❌ Blocked   | Git runs hooks from that directory instead of `.git/hooks`, so it is protected the same way, in nested repositories and in the repositories around the project too. The hooks still run. Run `npx husky` (or `npm install` with a husky `prepare` script) outside cplt to regenerate them. A hooks directory tracked in git becomes read-only, so a `git checkout`, `pull` or `rebase` that changes files in it fails inside cplt: run those outside cplt. A launch refuses when the value has surrounding whitespace or control characters, when the repository config cannot be read in time, and on Linux when the path runs through a symlink inside the project |
 | Changing a file that a git hook links to (`.git/hooks/pre-commit -> ../../scripts/check.sh`) | ⚠️ Warned | The file stays writable. If its content or mode changed, or the link now leads to another file, cplt names the hook and the file when the session ends, also with `--quiet`. Check the file before you run git there |
 | `mv` / `rm -rf` of a directory above a git directory that is not `<root>/.git` (`vendor/` for `gitdir: vendor/repo/.bare`), or of a symlink on that path | ❌ Blocked   | The hooks and config of that git directory are write-protected by path, so the names leading to it stay in place. Everything else in those directories stays writable. On Linux this needs Bubblewrap and a symlink on the path is not held in place, so with `sandbox.allow_git_config_write = false` the launch refuses. Under Bubblewrap, `git mv` or a plain `rename` between such a directory and the rest of the project fails with `EXDEV`, because it is its own mount; `mv` copies instead. Run such moves outside the sandbox |
 | Linux: a `commondir` file in `.git` after a launch with `sandbox.allow_git_config_write = false` | ⚠️ Changed | Created where missing, so it can be mounted read-only. It holds `.`, the value git assumes without it. Ordinary git work gives the same results. Some paths git prints, such as `git rev-parse --git-common-dir`, `git rev-parse --git-path <name>` and `git config --show-origin`, become absolute, and `git count-objects -v` lists entries of `.git` as garbage. While the file exists, git ignores `core.bare` and `core.worktree` in the `config` beside it, and `git init --separate-git-dir` cannot move a git directory that is already separate. Delete the file before you use one of those; that is safe while no cplt session runs in the repository. It is not created where `config` already sets `core.bare = true`, `core.worktree` (every submodule git directory does) or a ref storage other than `files`, or where git cannot read `config`: the launch warns and starts without that bind. Never tracked by git |
@@ -2097,7 +2153,7 @@ Each agent's global config dir is mounted read/write, but the files in it that *
 | --- | --- | --- |
 | Pi | Write-denied: `settings.json`, `trust.json`, `extensions/`, `npm/`, `git/`, `skills/`, `tools/`. Separately, `~/.pi/agent` itself is read-only, with write granted per subdirectory (`sessions/`, `prompts/`, `themes/`, `tmp/`) so that none of `bin/`, `skills/` and `tools/` is inside a writable tree. Named lock directories `trust.json.lock/`, `auth.json.lock/` and `settings.json.lock/` may be created, timestamped and removed. Pi takes these locks when reading its trust store and settings and refreshing auth availability | ⚠️ `pi install`, `/trust`, editing or installing a skill, and every in-session setting that persists to `settings.json`: `/model` (Ctrl+S), `/thinking`, `/settings`. Because the root is read-only, Pi cannot create any other **new** top-level entry under `~/.pi/agent`: a first-ever `pi auth login` (creates `auth.json`) and the managed-binary bootstrap (Pi downloads `fd`/`rg` into `bin/` when they are not on `PATH`) have to run outside cplt. Lock grants match literal directory names: a directory-wide create/remove grant is a rename grant (`mv bin bin.old; mv tmp bin`), which is exactly the escape the read-only root closes. Residual on macOS: a writable sibling can be renamed onto a lock name (`mv tmp trust.json.lock`), which only breaks Pi's own lock. **Linux: Landlock cannot scope creation to a name and same-directory rename needs only the rights a directory-wide grant carries, so the lock grant applies only when bubblewrap is active** (every sibling and `bin/` is then a mountpoint and rename is `EBUSY`). **Without bubblewrap the root stays read-only and Pi does not start**. `cplt doctor` reports why and what to install. Auth is unaffected once `auth.json` exists. Pi uses provider API keys via `--pass-env`. `auth.json` and `models.json` stay writable, and Pi runs key values starting with `!` in them as commands: check both before you start Pi outside cplt ([SECURITY.md](../SECURITY.md#pi-key-commands)). `tmp/extensions/`, where Pi keeps packages started with `pi -e npm:` or `pi -e git:`, stays writable |
 | Claude Code | `~/.claude/settings.json`, `statusline.sh`, `plugins/` | ⚠️ Editing `settings.json` (including `hooks`) from inside a session. `commands/`, `agents/` and `skills/` stay writable — and the model can invoke them too, not just the user, so a file planted there reaches a host shell the next time the model picks it (see SECURITY.md, [#366](https://github.com/navikt/cplt/issues/366)). Auth is unaffected — the OAuth token is in the Keychain or `.credentials.json`. **Hook and status-line scripts outside `~/.claude` ([#702](https://github.com/navikt/cplt/pull/702), [#705](https://github.com/navikt/cplt/issues/705)).** cplt reads the user-level `settings.json` (never `settings.local.json` or a project's `.claude/settings*.json`, which the agent can write) and grants read + execute on the one file each hook or `statusLine` command runs: the command itself, or the script an interpreter (`python3`, `node`, `bash`, `uv run`, ...) is given. Other arguments, such as a log file, are not granted. The granted file is write-protected inside the sandbox. Files in a credential directory or under the Claude config root are skipped. A script inside the project, a `--repo-dir` root, an `allow.write` path or another writable grant gets no extra grant either: it runs under the normal rules for that tree and stays editable. A script that imports sibling files needs `allow.read` on its directory. On Linux the grant applies only when Bubblewrap is active, because only its read-only bind keeps `settings.json` out of the agent's reach. With Landlock alone the whole Claude config root is writable, so cplt drops the grant, warns, and the hook may fail. On Linux, cplt creates a missing `~/.claude/settings.json` (or its `CLAUDE_CONFIG_DIR` equivalent) as `{}` before every launch, with or without Bubblewrap, so Bubblewrap can bind it read-only; an existing file is never overwritten. cplt refuses to start when `CLAUDE_CONFIG_DIR` points at or around a credential directory such as `~/.ssh`. On hosts that run Claude without Bubblewrap (Landlock only), the agent can edit `settings.json` during that session, and a later Bubblewrap launch trusts whatever hook paths it names; only scripts outside writable trees and credential directories get read + exec. |
-| Antigravity | `~/.gemini/config/hooks.json`, `config/mcp_config.json`, `antigravity-cli/bin/` | ⚠️ Editing hooks or MCP server config from inside a session. Auth is unaffected. `antigravity-cli/settings.json` stays writable, so settings changed in a session are saved. It also holds commands Antigravity runs, `statusLine.command`, `title.command` and a custom `editor`: cplt warns at session end when one was added or changed, or when it could not check the file. A change to a script that a command points to gives no warning. Check the command and its script before you start Antigravity outside cplt ([SECURITY.md](../SECURITY.md#antigravity-settings)) |
+| Antigravity | `~/.gemini/config/hooks.json`, `config/mcp_config.json`, `config/plugins/`, `config/plugins.json`, `antigravity-cli/plugins/`, `antigravity-cli/bin/` | ⚠️ Editing hooks or MCP server config, and installing, removing or upgrading plugins, from inside a session ([details](#antigravity-plugins-are-read-only-behaviour-change)). Auth is unaffected. `antigravity-cli/settings.json` stays writable, so settings changed in a session are saved. It also holds commands Antigravity runs, `statusLine.command`, `title.command` and a custom `editor`: cplt warns at session end when one was added or changed, or when it could not check the file. A change to a script that a command points to gives no warning. Check the command and its script before you start Antigravity outside cplt ([SECURITY.md](../SECURITY.md#antigravity-settings)) |
 | goose | the whole of `~/.config/goose` is read-only, not just named files | ⚠️ `/mode` and theme changes, the first-run telemetry prompt, and persisted "always allow" tool permissions do not survive a sandboxed session. Run `goose configure` outside cplt. Ordinary sessions are unaffected — goose does not rewrite `config.yaml` while running. Auth is unaffected: secrets come from the keyring or `--pass-env` |
 | DeepSeek Harness | `$DSH_HOME/cordis.patch.yml` (the home-level overlay; `$DSH_HOME` is `~/.dsh` unless set) | ⚠️ The home-level overlay is write-denied because the Loader reads it at boot. `$DSH_HOME/profiles/` itself stays writable — DSH rewrites each profile's constant `cordis.yml` include-root on every boot — so a per-profile `cordis.patch.yml` and installed plugins remain a residual: do profile and `dsh plugin` edits outside cplt, and always launch `dsh` through cplt so any planted plugin still runs sandboxed. DSH's own per-command sandbox does not nest inside cplt's — macOS refuses nested `sandbox-exec` and cplt's seccomp filter denies the `unshare` bwrap needs — so select DSH's shipped `danger-full-access` permission preset and let cplt be the boundary; left on, tool calls fail with a sandbox runner error. Sessions, settings and cache under `$DSH_HOME` stay writable. A relocated `$DSH_HOME` is granted in place of `~/.dsh`; cplt refuses a value that resolves to a system root or your home directory, or that points at or around a credential directory such as `~/.ssh`. Auth: pass the key with `--pass-env DEEPSEEK_API_KEY`, or store it in `$DSH_HOME/.env`; a key saved through DSH's own models UI lands in `$DSH_HOME/.credentials.yaml`, inside the same writable root |
 | Copilot | `~/.copilot/permissions-config.json` (unless `sandbox.allow_copilot_host_persistence`), `hooks/`, `mcp-config.json`, `lsp-config.json`, `extensions/`, `installed-plugins/`, `pkg/`, `skills/`, `.nav-pilot-state.json`, `nav-pilot-session/` | ⚠️ `/mcp add`, `/lsp`, and editing or planting a file in `hooks/`, `extensions/`, `installed-plugins/` or `skills/` from inside a session. Per [#1282](https://github.com/navikt/cplt/issues/1282), `~/.copilot/config.json`, `~/.copilot/settings*` and `~/.copilot/agents/` (plus `instructions/`) are writable by default and disclosed in the launch summary. Auth, the session store and logs are untouched — Copilot keeps those in other files. `installed-plugins/` may cost plugin self-update at session start; whether it does is unresolved, see SECURITY.md. **Hook and MCP scripts outside `~/.copilot` (macOS only, [#704](https://github.com/navikt/cplt/issues/704)).** cplt reads `~/.copilot/hooks/*.json` and `mcp-config.json` (not `settings.json`, which is agent-writable since #1282, and never a project's hook or MCP files, which the agent can write) and grants read + execute on the one file each hook command (`bash`, `command`, or `exec` + `args`) or MCP server `command` + `args` runs: the command itself, or the script an interpreter is given. A symlinked hook file or `hooks/` directory is not read. The other rules match the Claude Code grant: no other arguments, the granted file is write-protected, and credential paths and paths under `~/.copilot` are skipped. A script inside the project or another writable grant (for example `proj/mcp/server.js`) gets no extra grant: it runs under the normal project rules and stays editable. Linux is unchanged for now. |

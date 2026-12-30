@@ -3548,6 +3548,7 @@ mod tests {
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,
@@ -7560,7 +7561,8 @@ mod tests {
                         .any(|r| r.path == copilot && r.access.write),
                     "~/.copilot must be writable in Linux policy"
                 );
-                let denied = crate::agent::Agent::Copilot.host_persistence_paths_with(&dirs, false);
+                let denied =
+                    crate::agent::Agent::Copilot.host_persistence_paths_with(&dirs, false, &[]);
                 for writable_sub in ["config.json", "settings.json", "agents"] {
                     assert!(
                         !denied.contains(&copilot.join(writable_sub)),

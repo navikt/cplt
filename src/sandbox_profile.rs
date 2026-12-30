@@ -330,6 +330,7 @@ fn profile_locked(
         config.agent,
         config.agent_dirs,
         config.allow_copilot_host_persistence,
+        config.persistence_skip,
     );
     // Same reason: keeps exec-allowed DOTNET_ROOT subtrees non-writable even
     // when a user allow.write covers them (write-then-exec).
@@ -1588,8 +1589,9 @@ fn emit_host_persistence_denies(
     agent: Agent,
     agent_dirs: &[AgentDir],
     allow_copilot_persistence: bool,
+    skip: &[&str],
 ) {
-    let paths = agent.host_persistence_paths_with(agent_dirs, allow_copilot_persistence);
+    let paths = agent.host_persistence_paths_with(agent_dirs, allow_copilot_persistence, skip);
     let exec_only: Vec<&AgentDir> = agent_dirs
         .iter()
         .filter(|d| !d.write && d.process_exec)
@@ -5698,6 +5700,7 @@ mod tests {
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,

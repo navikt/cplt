@@ -34,6 +34,7 @@ use crate::ui;
 #[cfg(target_os = "linux")]
 #[path = "sandbox_bubblewrap.rs"]
 mod bubblewrap;
+pub(crate) use policy::SCRATCH_DIR_ENV_VARS;
 /// The bounded nested-repository walk, shared with the session-end `.git`
 /// check in `audit` (#576) so both look at the same set.
 pub(crate) use policy::{NESTED_SCAN_LIMIT, WalkExtras, has_dot_git_or_is_bare, repo_walk};
@@ -169,8 +170,8 @@ pub use policy::{
     cypress_runtime_intent, dir_overlaps_credentials, ensure_split_tool_dirs, env_dir_move_fix,
     env_tool_dir_allowed, env_tool_dir_hint_ok, env_tool_path_protected,
     env_tool_path_readonly_host, env_tool_temp_roots, exec_write_conflicts,
-    first_party_read_target, gradle_loopback_hint, grant_is_refused, home_config_link_targets,
-    home_tool_dirs, host_persistence_candidates, host_persistence_grant,
+    first_party_read_target, gradle_home_writable_warning, gradle_loopback_hint, grant_is_refused,
+    home_config_link_targets, home_tool_dirs, host_persistence_candidates, host_persistence_grant,
     host_tool_ro_overlay_links, host_tool_ro_overlays, host_tool_ro_overlays_unenforced_warning,
     linux_docker_socket_paths, linux_rootless_socket_paths, linux_runtime_dirs,
     mise_ro_protect_paths, missing_split_tool_dirs, missing_wrapper_dist_hint, nested_alternation,
@@ -377,6 +378,10 @@ pub struct SandboxConfig<'a> {
     /// `sandbox.allow_copilot_host_persistence` (#906): keep
     /// [`crate::agent::COPILOT_PERSISTENCE_OPT_OUT`] writable.
     pub allow_copilot_host_persistence: bool,
+    /// The [`Agent::host_persistence_denies`] entries this launch leaves out
+    /// ([`crate::agent::antigravity_persistence_skip`]). Read once, so every
+    /// use of this config agrees.
+    pub persistence_skip: &'static [&'static str],
     /// `sandbox.mask_missing_deny_paths`: on Linux, mask a missing
     /// host-persistence directory with an empty read-only mount.
     pub mask_missing_deny_paths: bool,
@@ -498,6 +503,9 @@ pub struct PreparedSandbox {
     pub(crate) open_url_hosts: Vec<String>,
     /// Set on the child last, after the sandbox environment (OpenCode v2, #710).
     extra_env: Vec<(String, String)>,
+    /// Variables whose user value never reaches the child; what cplt sets
+    /// does. Set with [`Self::set_drop_user_env`].
+    drop_user_env: Vec<String>,
     /// An OpenCode v2 session (#710): no gh handover via OPENCODE_AUTH_CONTENT.
     opencode_v2: bool,
     /// The rules `precomputed` was built from, kept so an OpenCode v2 session
@@ -635,6 +643,11 @@ impl PreparedSandbox {
     /// Set `vars` on the child last, after the sandbox environment (#732).
     pub fn add_env(&mut self, vars: impl IntoIterator<Item = (String, String)>) {
         self.extra_env.extend(vars);
+    }
+
+    /// Keep the user's own value of `names` from the child.
+    pub fn set_drop_user_env(&mut self, names: &[String]) {
+        self.drop_user_env = names.to_vec();
     }
 
     /// Name the broker socket to the child as `CPLT_WORKTREE_SOCKET`. Only
@@ -4139,6 +4152,7 @@ fn prepare_impl(
         push_hint: None,
         open_url_hosts: Vec::new(),
         extra_env: Vec::new(),
+        drop_user_env: Vec::new(),
         opencode_v2: false,
     })
 }
@@ -5152,6 +5166,34 @@ fn host_run_paths(
     Ok(ro_protect)
 }
 
+/// The agent's [`host_persistence_paths_with`] entries to bind or mask.
+///
+/// A link to another entry is left out: that entry gets its own bind, and
+/// `check_link_target` refuses a launch when a linked overlay ends inside a
+/// writable grant. Antigravity leaves such a link, `antigravity-cli/plugins` to
+/// `config/plugins`, when it moves its plugins.
+///
+/// [`host_persistence_paths_with`]: crate::agent::Agent::host_persistence_paths_with
+#[cfg(any(target_os = "linux", test))]
+fn agent_persistence_binds(config: &SandboxConfig) -> Vec<PathBuf> {
+    let paths = config.agent.host_persistence_paths_with(
+        config.agent_dirs,
+        config.allow_copilot_host_persistence,
+        config.persistence_skip,
+    );
+    let resolve = |p: &Path| crate::config::canonicalize_deepest(p);
+    // Real entries only, so two links to one place are not both left out.
+    let real: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !p.is_symlink())
+        .map(|p| resolve(p))
+        .collect();
+    paths
+        .into_iter()
+        .filter(|p| !(p.is_symlink() && real.contains(&resolve(p))))
+        .collect()
+}
+
 /// The agent-config and tool-dir part of [`ro_protect_paths`].
 #[cfg(target_os = "linux")]
 fn agent_and_tool_ro_paths(config: &SandboxConfig, ro_protect: &mut Vec<PathBuf>) {
@@ -5178,11 +5220,7 @@ fn agent_and_tool_ro_paths(config: &SandboxConfig, ro_protect: &mut Vec<PathBuf>
     // file that the agent then reads as an empty config, and a path whose
     // parent is missing (see `is_absent_under_real_dir`; the launch warns).
     // SECURITY.md.
-    ro_protect.extend(
-        config
-            .agent
-            .host_persistence_paths_with(config.agent_dirs, config.allow_copilot_host_persistence),
-    );
+    ro_protect.extend(agent_persistence_binds(config));
 
     // H-13/H-05: an agent's exec-only grant that sits inside a writable tree.
     // macOS denies the write for exactly these dirs in
@@ -5681,9 +5719,7 @@ fn missing_dir_masks_with(
     // against are canonical: an agent root reached through `XDG_*`,
     // `CLAUDE_CONFIG_DIR` or a symlinked `~/.copilot` would otherwise never
     // match and the mask would be skipped.
-    let mut masks: Vec<PathBuf> = config
-        .agent
-        .host_persistence_paths_with(config.agent_dirs, config.allow_copilot_host_persistence)
+    let mut masks: Vec<PathBuf> = agent_persistence_binds(config)
         .into_iter()
         .filter(|p| {
             p.file_name()
@@ -6585,6 +6621,7 @@ fn prepare_impl(
         push_hint: None,
         open_url_hosts: Vec::new(),
         extra_env: Vec::new(),
+        drop_user_env: Vec::new(),
         opencode_v2: false,
         policy,
         precomputed,
@@ -7253,6 +7290,41 @@ mod tests {
         assert!(missing_dir_masks(&config, true).is_empty());
         config.mask_missing_deny_paths = false;
         assert!(missing_dir_masks(&config, false).is_empty());
+    }
+
+    /// Antigravity leaves `antigravity-cli/plugins` as a link to
+    /// `config/plugins`. Only the target is bound or masked; a link that ends
+    /// anywhere else stays in the list.
+    #[test]
+    fn a_link_to_another_persistence_path_is_not_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let new = home.join(".gemini/config/plugins");
+        let old = home.join(".gemini/antigravity-cli/plugins");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+        let dirs = Agent::Antigravity.config_dirs(&home);
+        let mut config = test_config(&home, &[]);
+        config.agent = Agent::Antigravity;
+        config.agent_dirs = &dirs;
+        config.mask_missing_deny_paths = true;
+
+        let masks = missing_dir_masks(&config, false);
+        assert_eq!(masks.iter().filter(|p| **p == new).count(), 1, "{masks:?}");
+        for missing in [true, false] {
+            if !missing {
+                std::fs::create_dir(&new).unwrap();
+            }
+            let binds = agent_persistence_binds(&config);
+            assert!(binds.contains(&new), "missing {missing}: {binds:?}");
+            assert!(!binds.contains(&old), "missing {missing}: {binds:?}");
+        }
+
+        std::fs::remove_file(&old).unwrap();
+        std::fs::create_dir(home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere"), &old).unwrap();
+        assert!(agent_persistence_binds(&config).contains(&old));
     }
 
     #[test]
@@ -8076,6 +8148,7 @@ mod tests {
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,
