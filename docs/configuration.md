@@ -1738,7 +1738,7 @@ A file that names `PATH`, `HOME`, a proxy or CA variable, or a name starting wit
 
 A repository can still deny credentials, such as `GH_TOKEN`. Names are case-sensitive.
 
-A skipped entry still keeps your own value from the agent, also with `--pass-env` or `--inherit-env`. Only what cplt sets is left. For example, your own `JAVA_TOOL_OPTIONS` is dropped and the agent gets cplt's flags alone. If cplt sets nothing for that name in this launch, the variable is not set. The warning names the values that were dropped.
+A skipped entry still keeps your own value from the agent, also with `--pass-env` or `--inherit-env`. Only what cplt sets is left. For example, your own `JAVA_TOOL_OPTIONS` is dropped and the agent gets cplt's flags alone. If cplt sets nothing for that name in this launch, the variable is not set. The warning names the values that were dropped. If a later commit removes the entry, your value stays out until you run `cplt trust accept`, except for the install-script, git and telemetry settings.
 
 `CLAUDE_CONFIG_DIR` and `GOCACHE` are exceptions: your own value still applies as if the entry were not there, because the sandbox rules allow the folder it names.
 

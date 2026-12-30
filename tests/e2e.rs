@@ -11790,6 +11790,61 @@ paths = [
         }
     }
 
+    /// A commit that removes the entry does not bring the user's own value
+    /// back. `cplt trust accept` does, and cplt's value is there throughout.
+    #[test]
+    fn e2e_recorded_deny_env_keeps_the_users_value_out_until_accepted() {
+        require_sandbox!();
+        const MARK: &str = "-Dusers.own=value";
+        const LABEL: &str = "deny.env JAVA_TOOL_OPTIONS (your own value; what cplt sets stays)";
+        let toml = "[deny]\nenv = [\"JAVA_TOOL_OPTIONS\"]\n";
+        let (repo, cfg) = make_trust_repo("deny-env-recorded", toml);
+        let run = || {
+            let out = trust_cmd(&repo, &cfg)
+                .args(["--no-validate", "--no-quiet"])
+                .args(["exec", "--", "/usr/bin/env"])
+                .env("JAVA_TOOL_OPTIONS", MARK)
+                .output()
+                .expect("exec runs");
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            let env = String::from_utf8_lossy(&out.stdout).to_string();
+            let got = env_value(&env, "JAVA_TOOL_OPTIONS").unwrap_or_default();
+            assert!(got.contains("java.io.tmpdir"), "cplt's flags: {got}: {err}");
+            (got.contains(MARK), err)
+        };
+        assert!(!run().0);
+        assert!(store_text(&cfg).contains("JAVA_TOOL_OPTIONS"));
+
+        commit_config(&repo, "");
+        let (users, err) = run();
+        assert!(!users, "the removed entry lapsed: {err}");
+        assert!(
+            err.contains(&format!("cplt recorded: {LABEL}. cplt still enforces")),
+            "{err}"
+        );
+        let show = trust_cmd(&repo, &cfg).args(["trust"]).output().unwrap();
+        let show = String::from_utf8_lossy(&show.stdout).to_string();
+        assert!(show.contains(LABEL), "{show}");
+
+        // The working tree still has the entry: the record enforces it.
+        std::fs::write(repo.join(".cplt.toml"), toml).unwrap();
+        let (_, err) = run();
+        assert!(!err.contains("NOT enforced"), "{err}");
+        commit_config(&repo, "");
+
+        let hash = trust_hash(&repo, &cfg);
+        let accept = trust_cmd(&repo, &cfg)
+            .args(["trust", "accept", "--hash", &hash])
+            .output()
+            .unwrap();
+        assert!(accept.status.success(), "{accept:?}");
+        assert!(!store_text(&cfg).contains("JAVA_TOOL_OPTIONS"));
+        let (users, err) = run();
+        assert!(users, "released: {err}");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// No command that shows the project's `[deny]` lists a skipped name as
     /// applied, and each one says it is skipped.
     #[test]

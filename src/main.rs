@@ -16562,11 +16562,7 @@ fn deny_names(d: &trust::ApprovedDeny) -> Vec<String> {
     d.paths
         .iter()
         .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
-        .chain(
-            d.env
-                .iter()
-                .map(|v| format!("deny.env {}", v.escape_debug())),
-        )
+        .chain(d.env.iter().map(|v| repo_config::deny_env_label(v)))
         .collect()
 }
 

@@ -349,6 +349,18 @@ pub fn drops_user_value(var: &str) -> bool {
     is_cplt_set_env(var) && !rules_follow_user_value(var)
 }
 
+/// How a message names the `deny.env` entry `var`: for a variable cplt sets,
+/// what is enforced is only that the user's own value stays out.
+#[must_use]
+pub fn deny_env_label(var: &str) -> String {
+    let own = if drops_user_value(var) {
+        " (your own value; what cplt sets stays)"
+    } else {
+        ""
+    };
+    format!("deny.env {}{own}", var.escape_debug())
+}
+
 /// The `deny.env` names the launch applies.
 #[must_use]
 pub fn applied_deny_env(deny: &DenySection) -> Vec<String> {
@@ -665,11 +677,7 @@ pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
         d.paths
             .iter()
             .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
-            .chain(
-                d.env
-                    .iter()
-                    .map(|v| format!("deny.env {}", v.escape_debug())),
-            )
+            .chain(d.env.iter().map(|v| deny_env_label(v)))
             .collect()
     };
     let (h, t) = (names(&head), names(&tree));
