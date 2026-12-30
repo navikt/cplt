@@ -9008,6 +9008,8 @@ fn assemble_sandbox(
         std::iter::once(&probe.project_dir)
             .chain(opts.repos.dirs)
             .chain(&resolved.allow_write),
+        &probe.existing_home_tool_dirs,
+        &resolved.deny_paths,
     ) {
         ui::warn(&line);
     }
@@ -12430,8 +12432,10 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
         .chain(sandbox::gradle_home_writable_warning(
             &home_dir,
             std::iter::once(&project_dir)
-                .chain(&repo_paths)
+                .chain(&policy_roots)
                 .chain(&resolved.allow_write),
+            &probe.existing_home_tool_dirs,
+            &resolved.deny_paths,
         ))
         .chain(
             repo_config::load_repo_config(&project_dir)

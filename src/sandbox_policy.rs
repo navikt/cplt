@@ -3223,21 +3223,32 @@ fn gradle_daemon_dirs_in(home: &Path, user_home: &Path) -> Vec<PathBuf> {
 }
 
 /// The launch warning for a `GRADLE_USER_HOME` in a folder the session can
-/// write: the project, a named root or an `allow.write` grant (`writable`).
-/// Silent for `~/.gradle`, set or not.
+/// write: the project, a named root or an `allow.write` grant (`writable`), or
+/// a home folder that is writable by default (`tool_dirs`). Silent for
+/// `~/.gradle`, set or not, and for a folder in `deny`.
 #[must_use]
 pub fn gradle_home_writable_warning<'a>(
     home: &Path,
     writable: impl IntoIterator<Item = &'a PathBuf>,
+    tool_dirs: &[ResolvedToolDir],
+    deny: &[PathBuf],
 ) -> Option<String> {
+    let tool_dirs: Vec<PathBuf> = active_tool_dirs(home, Some(tool_dirs))
+        .into_iter()
+        .filter(|d| d.dir.write)
+        .flat_map(|d| std::iter::once(d.path).chain(d.target))
+        .collect();
     let user_home = crate::gradle_init::gradle_user_home(home);
-    gradle_home_writable_warning_in(home, &user_home, writable)
+    let mut roots: Vec<&PathBuf> = writable.into_iter().collect();
+    roots.extend(&tool_dirs);
+    gradle_home_writable_warning_in(home, &user_home, roots, deny)
 }
 
 fn gradle_home_writable_warning_in<'a>(
     home: &Path,
     user_home: &Path,
     writable: impl IntoIterator<Item = &'a PathBuf>,
+    deny: &[PathBuf],
 ) -> Option<String> {
     let canon = crate::config::canonicalize_deepest;
     let location = |p: &Path| Some(canon(p.parent()?).join(p.file_name()?));
@@ -3248,16 +3259,23 @@ fn gradle_home_writable_warning_in<'a>(
     // The target, and every link on the way: a link in a writable folder counts
     // even when it points out of it.
     let mut places = vec![canon(&user_home)];
-    places.extend(
-        user_home
-            .ancestors()
-            .filter(|p| p.is_symlink())
-            .filter_map(location),
-    );
+    let mut at = user_home;
+    for _ in 0..crate::config::MAXSYMLINKS {
+        // `components` drops a trailing slash, which would hide a link.
+        at = at.components().collect();
+        let Some(link) = at.ancestors().filter(|p| p.is_symlink()).last() else {
+            break;
+        };
+        places.extend(location(link));
+        let target = link.parent()?.join(std::fs::read_link(link).ok()?);
+        at = target.join(at.strip_prefix(link).ok()?);
+    }
     let roots: Vec<PathBuf> = writable.into_iter().map(|r| canon(r)).collect();
+    let deny: Vec<PathBuf> = deny.iter().map(|d| canon(d)).collect();
+    let under = |p: &Path, dirs: &[PathBuf]| dirs.iter().any(|d| p.starts_with(d));
     let place = places
         .iter()
-        .find(|p| roots.iter().any(|r| p.starts_with(r)))?;
+        .find(|p| under(p, &roots) && !under(p, &deny))?;
     let shown: String = place
         .to_string_lossy()
         .chars()
@@ -3271,7 +3289,8 @@ fn gradle_home_writable_warning_in<'a>(
         .collect();
     Some(format!(
         "GRADLE_USER_HOME uses {shown}, which the agent can write to, and Gradle outside \
-         cplt reads the same folder. Move it outside the project and any allow.write folder."
+         cplt reads the same folder. Unset it to use ~/.gradle, where the agent can write \
+         only cache and download folders."
     ))
 }
 
@@ -7161,8 +7180,9 @@ mod tests {
         };
         link("project", "into-project");
         link("outside", "project/out");
+        link("project/out", "via-project");
         let roots = ["project", "repo", "granted"].map(|d| home.join(d));
-        let warn = |p: &Path| gradle_home_writable_warning_in(&home, p, &roots);
+        let warn = |p: &Path| gradle_home_writable_warning_in(&home, p, &roots, &[]);
         for (value, named) in [
             ("project/.gradle-home", "project/.gradle-home"),
             ("project", "project"),
@@ -7171,11 +7191,14 @@ mod tests {
             ("into-project/g", "project/g"),
             ("project/out", "project/out"),
             ("project/out/g", "project/out"),
+            ("project/out/", "project/out"),
+            ("via-project", "project/out"),
+            ("via-project/g", "project/out"),
         ] {
             let line = warn(&home.join(value)).unwrap_or_else(|| panic!("{value}: no warning"));
             let named = format!("uses {},", home.join(named).display());
             assert!(line.contains(&named), "{value}: {line}");
-            assert!(line.contains("outside the project"), "{line}");
+            assert!(line.contains("Unset it to use ~/.gradle"), "{line}");
         }
         for value in [
             "outside/g",
@@ -7188,18 +7211,74 @@ mod tests {
         // The default stays silent under a grant on it.
         let grant = [home.join(".gradle")];
         assert_eq!(
-            gradle_home_writable_warning_in(&home, &home.join(".gradle"), &grant),
+            gradle_home_writable_warning_in(&home, &home.join(".gradle"), &grant, &[]),
             None
         );
         // A linked spelling of the writable folder is the same folder.
         let linked = [home.join("into-project")];
-        assert!(gradle_home_writable_warning_in(&home, &home.join("project/g"), &linked).is_some());
+        assert!(
+            gradle_home_writable_warning_in(&home, &home.join("project/g"), &linked, &[]).is_some()
+        );
         // Control characters in a folder name do not reach the terminal.
         assert!(
             !warn(&home.join("project/\u{1b}[2J"))
                 .unwrap()
                 .contains('\u{1b}')
         );
+    }
+
+    /// A deny on the folder, or on a parent, means the agent cannot write there.
+    /// A deny inside it leaves the rest writable, and a link in the project can
+    /// be replaced whatever its target is.
+    #[test]
+    fn gradle_home_warning_is_silent_under_a_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("project/g/init.d")).unwrap();
+        std::fs::create_dir(home.join("outside")).unwrap();
+        std::os::unix::fs::symlink(home.join("outside"), home.join("project/out")).unwrap();
+        for (value, deny, warns) in [
+            ("project/g", "project/g", false),
+            ("project/g/sub", "project/g", false),
+            ("project/g", "project/g/init.d", true),
+            ("project/g", "project/other", true),
+            ("project/out", "outside", true),
+        ] {
+            let line = gradle_home_writable_warning_in(
+                &home,
+                &home.join(value),
+                &[home.join("project")],
+                &[home.join(deny)],
+            );
+            assert_eq!(line.is_some(), warns, "{value}, deny {deny}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn gradle_home_warning_covers_default_writable_home_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let tool_dirs: Vec<ResolvedToolDir> = HOME_TOOL_DIRS
+            .iter()
+            .filter(|d| [".cache", ".gradle", ".gradle/caches"].contains(&d.path))
+            .map(|d| d.resolve(&home, &[]))
+            .collect();
+        assert_eq!(tool_dirs.len(), 3);
+        crate::with_env_lock_no_xdg(|| {
+            for (value, warns) in [(".cache/gradle", true), (".gradle/other", false)] {
+                temp_env::with_var("GRADLE_USER_HOME", Some(home.join(value)), || {
+                    let line = gradle_home_writable_warning(&home, &[], &tool_dirs, &[]);
+                    assert_eq!(line.is_some(), warns, "{value}: {line:?}");
+                });
+            }
+            // The system temp dir is not one of them.
+            temp_env::with_var("GRADLE_USER_HOME", Some("/tmp/gradle-home"), || {
+                assert_eq!(
+                    gradle_home_writable_warning(&home, &[], &tool_dirs, &[]),
+                    None
+                );
+            });
+        });
     }
 
     #[test]
@@ -7214,7 +7293,7 @@ mod tests {
                 (None, false),
             ] {
                 temp_env::with_var("GRADLE_USER_HOME", value, || {
-                    let line = gradle_home_writable_warning(home.path(), &cwd);
+                    let line = gradle_home_writable_warning(home.path(), &cwd, &[], &[]);
                     assert_eq!(line.is_some(), warns, "{value:?}: {line:?}");
                 });
             }

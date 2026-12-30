@@ -1345,6 +1345,61 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         }
     }
 
+    /// Launch, `check` and `doctor` agree on the folders that are writable
+    /// without a grant, `~/.cache` and the managed worktree root, and on a deny.
+    #[test]
+    fn e2e_gradle_home_warning_agrees_across_commands() {
+        let home = home_temp_dir("gradle-home");
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(home.join(".cache")).unwrap();
+        git_ok(&project, &["init", "-q"]);
+        let config = home.join("cplt.toml");
+        std::fs::write(&config, "[sandbox]\nallow_git_worktrees = true\n").unwrap();
+        let run = |gradle_home: &std::path::Path, extra: &[&str], args: &[&str]| {
+            let out = cplt_cmd()
+                .env("HOME", &home)
+                .env("CPLT_CONFIG", &config)
+                .env("GRADLE_USER_HOME", gradle_home)
+                .args(["--yes", "--quiet", "--agent", "shell"])
+                .args(extra)
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let launch = ["--no-validate", "--", "-c", "echo ROOT:$CPLT_WORKTREE_ROOT"];
+        let (stdout, stderr) = run(&home.join("outside"), &[], &launch);
+        let root = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("ROOT:"))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| panic!("the session has a worktree root: {stdout}{stderr}"));
+        let root = std::path::PathBuf::from(root);
+        let project_home = project.join("g");
+        let deny = ["--deny-path", project_home.to_str().unwrap()];
+        for (gradle_home, extra, warns) in [
+            (home.join(".cache/gradle"), &[][..], true),
+            (root.join("g"), &[][..], true),
+            (project_home.clone(), &[][..], true),
+            (project_home.clone(), &deny[..], false),
+            (home.join("outside"), &[][..], false),
+        ] {
+            for args in [&launch[..], &["check"], &["doctor"]] {
+                let (stdout, stderr) = run(&gradle_home, extra, args);
+                let all = format!("{stdout}{stderr}");
+                assert_eq!(
+                    all.contains("GRADLE_USER_HOME uses"),
+                    warns,
+                    "{args:?} {extra:?} {gradle_home:?}: {all}"
+                );
+            }
+        }
+    }
+
     /// #604: an allowlist that blocks the agent's hosts failed `cplt check`
     /// while doctor said "No problems found".
     #[test]
