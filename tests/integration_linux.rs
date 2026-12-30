@@ -5587,7 +5587,10 @@ finally:
         let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
         let line = format!("`gitdir: {}`", project.join("r/gd").display());
         assert!(
-            code != 0 && !stdout.contains("RAN") && stderr.contains(&line),
+            code != 0
+                && !stdout.contains("RAN")
+                && stderr.contains(&line)
+                && stderr.contains("cplt config set sandbox.allow_git_config_write true"),
             "code: {code}, stdout: {stdout}, stderr: {stderr}"
         );
 
@@ -5602,6 +5605,18 @@ finally:
                 "{out}"
             );
         }
+    }
+
+    /// Bubblewrap turned off in the config: `doctor` names that key.
+    #[test]
+    fn doctor_names_use_bubblewrap_when_it_is_off() {
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        let out = doctor_git_config_denied(&project, &["--no-bubblewrap"]);
+        assert!(
+            out.contains("sandbox.use_bubblewrap true") && !out.contains("install bubblewrap"),
+            "{out}"
+        );
     }
 
     /// What `cplt doctor` prints for `project` with the git config read-only.
@@ -5773,6 +5788,77 @@ finally:
             .filter(|e| e.file_name().to_string_lossy().starts_with(".cplt"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// No `commondir` is created where it would change the repository. The
+    /// launch warns, names the git directory and starts, from a linked worktree
+    /// too, and git gives the same answers after it.
+    #[test]
+    fn commondir_is_not_created_where_it_would_change_the_repository() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let base = dir.path().canonicalize().unwrap();
+        let cfg = base.join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+        let id = ["-c", "user.name=e", "-c", "user.email=e@example.com"];
+        let answers = |at: &Path| {
+            ["--is-bare-repository", "--show-toplevel"].map(|q| {
+                let out = crate::common::git_cmd(at)
+                    .args(["rev-parse", q])
+                    .output()
+                    .unwrap();
+                (out.status.code(), out.stdout)
+            })
+        };
+        for (name, setting) in [
+            ("worktree", Some(["core.worktree", "../../elsewhere"])),
+            ("bare", Some(["core.bare", "true"])),
+            ("unreadable", None),
+        ] {
+            let main = base.join(name);
+            let linked = base.join(format!("{name}-wt"));
+            fs::create_dir_all(&main).unwrap();
+            fs::create_dir_all(base.join("elsewhere")).unwrap();
+            git_ok(&main, &["init", "--quiet"]);
+            git_ok(
+                &main,
+                &[&id[..], &["commit", "-q", "--allow-empty", "-m", "i"]].concat(),
+            );
+            git_ok(&main, &["worktree", "add", "-q", &linked.to_string_lossy()]);
+            let git_dir = main.join(".git");
+            if let Some([key, value]) = setting {
+                git_ok(&main, &["config", key, value]);
+            } else {
+                let config = fs::read_to_string(git_dir.join("config")).unwrap();
+                fs::write(git_dir.join("config"), config + "[include]\npath = bad\n").unwrap();
+                fs::write(git_dir.join("bad"), "[core\n").unwrap();
+            }
+            // git in the linked worktree cannot find its way with that config.
+            let projects = if setting.is_some() {
+                vec![&main, &linked]
+            } else {
+                vec![&main]
+            };
+            for project in projects {
+                let before = answers(project);
+                let (code, stdout, stderr) = run_sandboxed_home_with_flags_env(
+                    project,
+                    &base,
+                    &["--use-bubblewrap"],
+                    &[("CPLT_CONFIG", &cfg)],
+                    "echo RAN",
+                );
+                assert!(
+                    code == 0
+                        && stdout.contains("RAN")
+                        && stderr.contains("is not held this session")
+                        && stderr.contains(&*git_dir.to_string_lossy()),
+                    "{name}, code: {code}, stdout: {stdout}, stderr: {stderr}"
+                );
+                assert!(!git_dir.join("commondir").exists(), "{name}: {stderr}");
+                assert_eq!(answers(project), before, "{name}");
+            }
+        }
     }
 
     /// Only a launch that makes the git config read-only creates `commondir`:

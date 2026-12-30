@@ -4862,15 +4862,15 @@ fn git_dir_link_refusal(config: &SandboxConfig) -> Option<String> {
         format!(
             "Change the .git file (or the commondir file in the git directory) to name \
              the real path, which goes through {}, or replace the link with that \
-             directory. To start without this protection, run `cplt config set \
-             sandbox.allow_git_config_write true`.",
+             directory.",
             shown(&crate::config::canonicalize_deepest(&link))
         )
     };
     Some(format!(
         "{} is a symbolic link on the way to a git directory. Bubblewrap cannot keep a \
          link in place, so it cannot make the git config behind it read-only as \
-         sandbox.allow_git_config_write = false asks. {fix}",
+         sandbox.allow_git_config_write = false asks. {fix} To start without this \
+         protection, run `cplt config set sandbox.allow_git_config_write true`.",
         shown(&link)
     ))
 }
@@ -4888,6 +4888,47 @@ fn open_below_root(dir: &Path, roots: &[&Path]) -> std::io::Result<std::os::fd::
     landlock_mod::open_no_symlinks_walk(&root.canonicalize()?.join(below))
 }
 
+/// Why a new `commondir` in `git_dir`, a repository's main git directory, would
+/// change how git treats that repository, or `None` when it would not.
+///
+/// While the file exists git ignores `core.bare` and `core.worktree` in the
+/// `config` beside it, and the reftable ref storage takes the directory for a
+/// linked worktree and cannot commit. git reads the values here, included files
+/// too. It exits 1 for a missing key and also for a file it cannot open, where
+/// only the message on stderr tells them apart. It runs from `/`, so that git
+/// does not open the repository itself and stop at a setting it has.
+#[cfg(any(target_os = "linux", test))]
+fn commondir_changes_git(git_dir: &Path) -> Option<&'static str> {
+    const UNREADABLE: &str = "git could not read its config";
+    let config = git_dir.join("config");
+    let Some(config) = config.to_str() else {
+        return Some(UNREADABLE);
+    };
+    let get = |ty: &str, key: &str| {
+        let args = ["config", "--file", config, "--includes", ty, "--get", key];
+        match crate::git::try_output(Path::new("/"), &args) {
+            Ok(out) if out.stderr.is_empty() && matches!(out.status.code(), Some(0 | 1)) => {
+                let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+                Ok(out.status.success().then_some(value))
+            }
+            _ => Err(UNREADABLE),
+        }
+    };
+    let reason = || {
+        if get("--type=bool", "core.bare")?.is_some_and(|v| v != "false") {
+            return Ok(Some("its config sets core.bare = true"));
+        }
+        if get("--no-type", "core.worktree")?.is_some() {
+            return Ok(Some("its config sets core.worktree"));
+        }
+        if get("--no-type", "extensions.refStorage")?.is_some_and(|v| v != "files") {
+            return Ok(Some("its config sets extensions.refStorage"));
+        }
+        Ok(None)
+    };
+    reason().unwrap_or_else(Some)
+}
+
 /// Create the missing `commondir` of every git directory this launch protects,
 /// and return what was made, or with `inspect_only`, what a launch would make.
 ///
@@ -4895,7 +4936,9 @@ fn open_below_root(dir: &Path, roots: &[&Path]) -> std::io::Result<std::os::fd::
 /// `sandbox.allow_git_config_write = false` it is bound read-only like them,
 /// and a bind needs a file. The content is what git assumes without one: `.`,
 /// the directory itself, or `../..` for a linked worktree. An empty file or a
-/// `/dev/null` mask would make every git command fail.
+/// `/dev/null` mask would make every git command fail. Where the file would
+/// change the repository ([`commondir_changes_git`]) none is made: the launch
+/// warns and goes on without that bind.
 ///
 /// The file stays: another session may have it mounted, and removing it on the
 /// host would drop that session's bind.
@@ -4909,7 +4952,7 @@ fn create_missing_commondir(
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let mut made = Vec::new();
+    let (mut made, mut left_out) = (Vec::new(), Vec::new());
     if config.allow_git_config_write {
         return Ok(made);
     }
@@ -4930,7 +4973,22 @@ fn create_missing_commondir(
         let Ok(meta) = dir.symlink_metadata() else {
             continue;
         };
-        if !meta.is_dir() || made.contains(&file) || file.symlink_metadata().is_ok() {
+        if !meta.is_dir()
+            || made.contains(&file)
+            || left_out.contains(&file)
+            || file.symlink_metadata().is_ok()
+        {
+            continue;
+        }
+        if let Some(why) = (!is_linked).then(|| commondir_changes_git(&dir)).flatten() {
+            ui::warn(&format!(
+                "commondir in the git directory {} is not held this session: {why}, and \
+                 creating the file could change how git treats the repository. The agent \
+                 can create it, and git then takes hooks and config from the directory it \
+                 names.",
+                crate::audit::escape_path(&dir.to_string_lossy())
+            ));
+            left_out.push(file);
             continue;
         }
         if inspect_only {
@@ -4975,8 +5033,10 @@ fn create_missing_commondir(
             .map(|p| crate::audit::escape_path(&p.to_string_lossy()))
             .collect();
         ui::info(&format!(
-            "Created {} so Bubblewrap can bind it read-only. It tells git to use the \
-             directories it already uses; leave it in place.",
+            "Created {} so Bubblewrap can bind it read-only. It names the directory git \
+             already uses. While the file exists, git ignores core.bare and core.worktree \
+             in the config beside it. Delete it before you set one of those, when no cplt \
+             session runs.",
             list.join(", ")
         ));
     }
@@ -7846,6 +7906,102 @@ mod tests {
         let got = linked_worktree_dirs(&git);
         std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(got.unwrap_err().contains("could not list"));
+    }
+
+    /// A git directory made with `git init`, with `more` added to its config.
+    fn git_dir_with_config(base: &Path, more: &str) -> PathBuf {
+        use std::io::Write as _;
+        std::fs::create_dir_all(base).unwrap();
+        let out = crate::git::try_output(base, &["init", "--quiet"]);
+        let init = out.unwrap_or_else(|_| panic!("git init"));
+        assert!(init.status.success(), "{init:?}");
+        let git_dir = base.join(".git");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"))
+            .unwrap();
+        write!(config, "{more}").unwrap();
+        git_dir
+    }
+
+    /// What `git init` writes, `core.bare = false` included, and a directory
+    /// with no config, read the same with a `commondir`.
+    #[test]
+    fn commondir_changes_nothing_in_an_ordinary_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, more) in [
+            ("plain", ""),
+            ("files", "[extensions]\n\trefStorage = files\n"),
+            ("missing-include", "[include]\n\tpath = nowhere\n"),
+        ] {
+            let git_dir = git_dir_with_config(&dir.path().join(name), more);
+            let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
+            assert!(config.contains("bare = false"), "{config}");
+            assert_eq!(commondir_changes_git(&git_dir), None, "{name}");
+        }
+        assert_eq!(commondir_changes_git(dir.path()), None);
+    }
+
+    #[test]
+    fn commondir_changes_a_repository_with_core_bare() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, more) in [
+            "[core]\n\tbare = true\n",
+            "[CORE]\n\tBare\n",
+            "[core]\nbare=1\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let git_dir = git_dir_with_config(&dir.path().join(i.to_string()), more);
+            let got = commondir_changes_git(&git_dir);
+            assert!(
+                got.is_some_and(|w| w.contains("core.bare")),
+                "{more}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commondir_changes_a_repository_with_core_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir_with_config(dir.path(), "[core]\n\tworktree = ../../other\n");
+        let got = commondir_changes_git(&git_dir);
+        assert!(got.is_some_and(|w| w.contains("core.worktree")), "{got:?}");
+    }
+
+    #[test]
+    fn commondir_changes_a_repository_with_another_ref_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir_with_config(dir.path(), "[extensions]\n\trefStorage = reftable\n");
+        let got = commondir_changes_git(&git_dir);
+        assert!(got.is_some_and(|w| w.contains("refStorage")), "{got:?}");
+    }
+
+    #[test]
+    fn commondir_reads_the_included_config_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir_with_config(dir.path(), "[include]\n\tpath = more\n");
+        std::fs::write(git_dir.join("more"), "[core]\n\tworktree = ../../other\n").unwrap();
+        let got = commondir_changes_git(&git_dir);
+        assert!(got.is_some_and(|w| w.contains("core.worktree")), "{got:?}");
+    }
+
+    /// A config git fails on, and one it cannot open, which git reports with
+    /// the same exit code as a missing key.
+    #[test]
+    fn commondir_is_left_out_when_the_config_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = git_dir_with_config(&dir.path().join("broken"), "[core\n");
+        let unopened = dir.path().join("unopened");
+        std::fs::create_dir_all(unopened.join("config")).unwrap();
+        for git_dir in [broken, unopened] {
+            let got = commondir_changes_git(&git_dir);
+            assert!(
+                got.is_some_and(|w| w.contains("could not read")),
+                "{git_dir:?}: {got:?}"
+            );
+        }
     }
 
     /// `commondir` is created only in the git directory itself, never through

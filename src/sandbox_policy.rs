@@ -5907,7 +5907,8 @@ pub const PROTECTED_IN_GITDIR: &[Protected] = &[
         linux: LinuxCoverage::Gap(
             "opt-in like `config`, not in this table: with \
              `sandbox.allow_git_config_write = false`, `host_run_paths` binds it \
-             read-only and `create_missing_commondir` creates a missing one first. \
+             read-only and `create_missing_commondir` creates a missing one first, \
+             except where the file would change the repository. \
              Otherwise it is writable, as `config` is. `discover::git_common_dir` \
              rejects a steered value at the source on every platform.",
         ),

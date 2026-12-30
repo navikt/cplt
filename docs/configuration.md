@@ -573,7 +573,9 @@ directories), as for `.git/hooks`. A hard link to `.git/config` from the
 writable tree fails with `EXDEV`, because the bound file is its own mount.
 `commondir`, which names the directory git takes hooks and config from, is bound
 the same way. cplt creates a missing one with the value git already assumes and
-leaves it in the git directory. A symbolic link on the path to the git directory
+leaves it in the git directory. Where the file would change the repository
+(`core.bare = true`, `core.worktree` or reftable ref storage in `config`), or git
+cannot read `config`, cplt creates none, warns and starts without that bind. A symbolic link on the path to the git directory
 refuses the launch, and the message says which path to write instead.
 With `extensions.worktreeConfig` on, a `config.worktree` that does not exist at
 launch is masked with `/dev/null` when `sandbox.mask_missing_deny_paths` is true.

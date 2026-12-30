@@ -558,6 +558,11 @@ pub fn disable_userns_finding(servers: &[String], supported: Option<bool>) -> Op
 #[must_use]
 pub fn needed_bubblewrap_fix(state: &Bubblewrap) -> &'static str {
     match state {
+        Bubblewrap::Disabled => {
+            "run `cplt config set sandbox.use_bubblewrap true` (or drop --no-bubblewrap), or \
+             `cplt config set sandbox.allow_git_config_write true` to start without this \
+             protection"
+        }
         Bubblewrap::Unusable { reason, .. }
             if !["bwrap", "Failed to spawn bwrap"]
                 .iter()
@@ -2324,6 +2329,11 @@ mod tests {
         }
         let fix = needed_bubblewrap_fix(&unusable("could not list ~/namespace/.git/worktrees"));
         assert!(!fix.contains("bubblewrap"), "{fix}");
+        let fix = needed_bubblewrap_fix(&Bubblewrap::Disabled);
+        assert!(
+            fix.contains("sandbox.use_bubblewrap true") && !fix.contains("install"),
+            "{fix}"
+        );
     }
 
     #[test]
