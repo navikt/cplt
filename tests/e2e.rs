@@ -1291,6 +1291,60 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         }
     }
 
+    /// Launch, `check` and `doctor` name a Gradle user home the session can
+    /// write, also under `--quiet`, and the launch goes on.
+    #[test]
+    fn e2e_gradle_home_in_a_writable_folder_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (project, repo) = (base.join("project"), base.join("repo"));
+        let granted = base.join("granted");
+        for d in [&project, &repo, &granted] {
+            std::fs::create_dir(d).unwrap();
+        }
+        git_ok(&project, &["init", "-q"]);
+        git_ok(&repo, &["init", "-q"]);
+        let run = |gradle_home: Option<&std::path::Path>, args: &[&str]| {
+            let mut cmd = cplt_cmd();
+            cmd.env_remove("GRADLE_USER_HOME");
+            if let Some(g) = gradle_home {
+                cmd.env("GRADLE_USER_HOME", g);
+            }
+            cmd.args(["--yes", "--quiet", "--agent", "shell", "--repo-dir"])
+                .arg(&repo)
+                .arg("--allow-write")
+                .arg(&granted)
+                .args(args)
+                .current_dir(&project);
+            let out = cmd.output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let launch = ["--no-validate", "--", "-c", "echo STARTED"];
+        for (home, args) in [
+            (project.join("g"), &launch[..]),
+            (repo.join("g"), &launch[..]),
+            (granted.join("g"), &launch[..]),
+            (project.join("g"), &["doctor"][..]),
+            (repo.join("g"), &["doctor"][..]),
+            (granted.join("g"), &["doctor"][..]),
+            (project.join("g"), &["check"][..]),
+        ] {
+            let (stdout, stderr) = run(Some(&home), args);
+            let all = format!("{stdout}{stderr}");
+            let line = "GRADLE_USER_HOME uses";
+            assert_eq!(all.matches(line).count(), 1, "{args:?} {home:?}: {all}");
+            if args == launch {
+                assert!(stdout.contains("STARTED"), "the session starts: {all}");
+            }
+        }
+        for home in [None, Some(base.join("outside"))] {
+            let (stdout, stderr) = run(home.as_deref(), &launch);
+            assert!(stdout.contains("STARTED"), "{home:?}: {stderr}");
+            assert!(!stderr.contains("GRADLE_USER_HOME"), "{home:?}: {stderr}");
+        }
+    }
+
     /// #604: an allowlist that blocks the agent's hosts failed `cplt check`
     /// while doctor said "No problems found".
     #[test]

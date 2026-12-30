@@ -103,7 +103,9 @@ your own value.
 such as `.gradle`, from the directory you start it in, while Gradle resolves it
 from the directory Gradle runs in. When the two differ, the settings above apply
 to the wrong directory. Keep it outside the project, because the agent can write
-to everything in there.
+to everything in there. cplt warns at launch, and in `cplt check` and
+`cplt doctor`, when it is in the project, a named repository or an `allow.write`
+folder. The session still starts.
 
 **A daemon already running outside cplt:** with `allow_localhost_any` on,
 builds outside cplt are not fully kept apart from the sandbox. When cplt finds

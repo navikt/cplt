@@ -3222,6 +3222,59 @@ fn gradle_daemon_dirs_in(home: &Path, user_home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// The launch warning for a `GRADLE_USER_HOME` in a folder the session can
+/// write: the project, a named root or an `allow.write` grant (`writable`).
+/// Silent for `~/.gradle`, set or not.
+#[must_use]
+pub fn gradle_home_writable_warning<'a>(
+    home: &Path,
+    writable: impl IntoIterator<Item = &'a PathBuf>,
+) -> Option<String> {
+    let user_home = crate::gradle_init::gradle_user_home(home);
+    gradle_home_writable_warning_in(home, &user_home, writable)
+}
+
+fn gradle_home_writable_warning_in<'a>(
+    home: &Path,
+    user_home: &Path,
+    writable: impl IntoIterator<Item = &'a PathBuf>,
+) -> Option<String> {
+    let canon = crate::config::canonicalize_deepest;
+    let location = |p: &Path| Some(canon(p.parent()?).join(p.file_name()?));
+    let user_home = std::path::absolute(user_home).ok()?;
+    if location(&user_home) == location(&home.join(".gradle")) {
+        return None;
+    }
+    // The target, and every link on the way: a link in a writable folder counts
+    // even when it points out of it.
+    let mut places = vec![canon(&user_home)];
+    places.extend(
+        user_home
+            .ancestors()
+            .filter(|p| p.is_symlink())
+            .filter_map(location),
+    );
+    let roots: Vec<PathBuf> = writable.into_iter().map(|r| canon(r)).collect();
+    let place = places
+        .iter()
+        .find(|p| roots.iter().any(|r| p.starts_with(r)))?;
+    let shown: String = place
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if crate::config::is_display_unsafe(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Some(format!(
+        "GRADLE_USER_HOME uses {shown}, which the agent can write to, and Gradle outside \
+         cplt reads the same folder. Move it outside the project and any allow.write folder."
+    ))
+}
+
 /// The dirs [`ensure_split_tool_dirs`] would create, without creating any.
 /// `cplt check` reports them: it must not write the host, and a launch
 /// grants them only once they exist (#1227).
@@ -7094,6 +7147,78 @@ mod tests {
             gradle_daemon_dirs_in(&home, &home.join("other")),
             [default, home.join("other/daemon")]
         );
+    }
+
+    #[test]
+    fn gradle_home_warning_covers_every_writable_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        for d in ["project", "repo", "granted", "outside", ".gradle"] {
+            std::fs::create_dir(home.join(d)).unwrap();
+        }
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(home.join(to), home.join(at)).unwrap();
+        };
+        link("project", "into-project");
+        link("outside", "project/out");
+        let roots = ["project", "repo", "granted"].map(|d| home.join(d));
+        let warn = |p: &Path| gradle_home_writable_warning_in(&home, p, &roots);
+        for (value, named) in [
+            ("project/.gradle-home", "project/.gradle-home"),
+            ("project", "project"),
+            ("repo/g", "repo/g"),
+            ("granted/g", "granted/g"),
+            ("into-project/g", "project/g"),
+            ("project/out", "project/out"),
+            ("project/out/g", "project/out"),
+        ] {
+            let line = warn(&home.join(value)).unwrap_or_else(|| panic!("{value}: no warning"));
+            let named = format!("uses {},", home.join(named).display());
+            assert!(line.contains(&named), "{value}: {line}");
+            assert!(line.contains("outside the project"), "{line}");
+        }
+        for value in [
+            "outside/g",
+            "project/../outside/g",
+            "project-2/g",
+            ".gradle",
+        ] {
+            assert_eq!(warn(&home.join(value)), None, "{value}");
+        }
+        // The default stays silent under a grant on it.
+        let grant = [home.join(".gradle")];
+        assert_eq!(
+            gradle_home_writable_warning_in(&home, &home.join(".gradle"), &grant),
+            None
+        );
+        // A linked spelling of the writable folder is the same folder.
+        let linked = [home.join("into-project")];
+        assert!(gradle_home_writable_warning_in(&home, &home.join("project/g"), &linked).is_some());
+        // Control characters in a folder name do not reach the terminal.
+        assert!(
+            !warn(&home.join("project/\u{1b}[2J"))
+                .unwrap()
+                .contains('\u{1b}')
+        );
+    }
+
+    #[test]
+    fn gradle_home_warning_reads_the_environment() {
+        let home = tempfile::tempdir().unwrap();
+        // A relative value counts from the launch directory.
+        let cwd = [std::env::current_dir().unwrap()];
+        crate::with_env_lock_no_xdg(|| {
+            for (value, warns) in [
+                (Some("gradle-home"), true),
+                (Some(""), false),
+                (None, false),
+            ] {
+                temp_env::with_var("GRADLE_USER_HOME", value, || {
+                    let line = gradle_home_writable_warning(home.path(), &cwd);
+                    assert_eq!(line.is_some(), warns, "{value:?}: {line:?}");
+                });
+            }
+        });
     }
 
     /// Bubblewrap masks only what exists, so a launch makes the directory, but

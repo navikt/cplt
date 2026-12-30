@@ -9003,6 +9003,15 @@ fn assemble_sandbox(
         ui::warn(&line);
     }
 
+    if let Some(line) = sandbox::gradle_home_writable_warning(
+        home_dir,
+        std::iter::once(&probe.project_dir)
+            .chain(opts.repos.dirs)
+            .chain(&resolved.allow_write),
+    ) {
+        ui::warn(&line);
+    }
+
     // With wrapper dists read-only, a missing pinned distribution cannot be
     // downloaded in the sandbox: say how to fetch it before the build fails.
     if resolved.readonly_host_tool_paths {
@@ -12418,6 +12427,12 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
             &repo_paths,
         ))
         .chain(unlinked_child_repos_messages(&project_dir, &repo_paths))
+        .chain(sandbox::gradle_home_writable_warning(
+            &home_dir,
+            std::iter::once(&project_dir)
+                .chain(&repo_paths)
+                .chain(&resolved.allow_write),
+        ))
         .chain(
             repo_config::load_repo_config(&project_dir)
                 .ok()
