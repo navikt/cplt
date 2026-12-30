@@ -7702,9 +7702,11 @@ fn repo_hooks_dirs_reads_every_surrounding_repository() {
     }
 }
 
-/// A surrounding repository never stops a launch: a value cplt refuses in the
-/// project's own repository is no problem there, and a hooks directory that is
-/// the project itself does not make the project read-only.
+/// A repository further out than the project's own never stops a launch: a
+/// value cplt refuses in the project's own repository is no problem there, and
+/// a hooks directory that is the project itself does not make the project
+/// read-only. Without a repository of its own, the project uses the outer one,
+/// so there the value is refused.
 #[test]
 fn repo_hooks_dirs_does_not_let_a_surrounding_repository_stop_a_launch() {
     let repo = common::temp_repo("navikt/cplt-hooks-outer-warn");
@@ -7722,6 +7724,10 @@ fn repo_hooks_dirs_does_not_let_a_surrounding_repository_stop_a_launch() {
             "{value:?}: {dirs:?}"
         );
     }
+    std::fs::remove_dir_all(project.join(".git")).unwrap();
+    set_hooks_path(&outer, " project/h");
+    let (_, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&project));
+    assert_eq!(problems.len(), 1, "{problems:?}");
 }
 
 /// A tree too large for the nested walk is reported, so the launch warns
@@ -8546,6 +8552,42 @@ fn env_scratch_dir_appends_to_existing_java_tool_options() {
     );
 }
 
+/// `--inherit-env` keeps the user's own JVM flags too, before cplt's: the JVM
+/// uses the last value of a repeated property.
+#[test]
+fn env_inherit_appends_to_existing_java_tool_options() {
+    let jto = |own: &str, inherit: bool| {
+        let env = build_sandbox_env(
+            &make_env(&[("HOME", "/Users/test"), ("JAVA_TOOL_OPTIONS", own)]),
+            &[],
+            inherit,
+            &[],
+            Some(std::path::Path::new("/scratch/s1")),
+            Some(18080),
+            cplt::agent::Agent::Shell,
+        );
+        let found: Vec<String> = env
+            .vars
+            .into_iter()
+            .filter(|(k, _)| k == "JAVA_TOOL_OPTIONS")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].clone()
+    };
+    let own = "-Xmx512m -Dhttp.proxyHost=192.0.2.1";
+    let value = jto(own, true);
+    assert_eq!(value, jto(own, false));
+    assert!(
+        value.starts_with(&format!("{own} -Djava.io.tmpdir=/scratch/s1 ")),
+        "{value}"
+    );
+    assert!(
+        value.rfind("-Dhttp.proxyHost=127.0.0.1") > value.find("-Dhttp.proxyHost=192.0.2.1"),
+        "{value}"
+    );
+}
+
 #[test]
 fn env_scratch_dir_java_tool_options_respects_pass_env() {
     let parent = make_env(&[("HOME", "/Users/test"), ("JAVA_TOOL_OPTIONS", "-Xmx1g")]);
@@ -8574,25 +8616,29 @@ fn env_scratch_dir_java_tool_options_respects_pass_env() {
 #[test]
 fn env_gives_gradle_its_own_daemon_registry() {
     const PROP: &str = "-Dorg.gradle.daemon.registry.base=";
-    let run = |parent: &[(&str, &str)], pass: &[&str], scratch: Option<&str>| {
-        let pass: Vec<String> = pass.iter().map(ToString::to_string).collect();
-        let env = build_sandbox_env(
-            &make_env(parent),
-            &pass,
-            false,
-            &[],
-            scratch.map(std::path::Path::new),
-            None,
-            cplt::agent::Agent::Shell,
-        );
-        let get = |name: &str| {
-            env.vars
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
+    let run_with =
+        |inherit: bool, parent: &[(&str, &str)], pass: &[&str], scratch: Option<&str>| {
+            let pass: Vec<String> = pass.iter().map(ToString::to_string).collect();
+            let env = build_sandbox_env(
+                &make_env(parent),
+                &pass,
+                inherit,
+                &[],
+                scratch.map(std::path::Path::new),
+                None,
+                cplt::agent::Agent::Shell,
+            );
+            let get = |name: &str| {
+                env.vars
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            (get("JAVA_TOOL_OPTIONS"), get("GRADLE_OPTS"))
         };
-        (get("JAVA_TOOL_OPTIONS"), get("GRADLE_OPTS"))
+    let run = |parent: &[(&str, &str)], pass: &[&str], scratch: Option<&str>| {
+        run_with(false, parent, pass, scratch)
     };
     let home = ("HOME", "/Users/test");
     let scratch_flag = format!("{PROP}/scratch/s1/gradle-daemon");
@@ -8623,6 +8669,15 @@ fn env_gives_gradle_its_own_daemon_registry() {
         Some("/scratch/s1"),
     );
     assert_eq!(gradle, own, "the user's own registry is kept");
+
+    for (value, want) in [
+        ("-Xmx2g", format!("-Xmx2g {scratch_flag}")),
+        (&own, own.clone()),
+    ] {
+        let parent = [home, ("GRADLE_OPTS", value)];
+        let (_, gradle) = run_with(true, &parent, &[], Some("/scratch/s1"));
+        assert_eq!(gradle, want, "--inherit-env");
+    }
 
     let (_, gradle) = run(&[home], &[], Some("/scratch dir/s1"));
     assert_eq!(gradle, format!("\"{PROP}/scratch dir/s1/gradle-daemon\""));

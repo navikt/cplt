@@ -302,7 +302,8 @@ while `prevent_push` is active:
 - **Transport environment variables:** `GIT_SSH_COMMAND`, `GIT_SSH`,
   `GIT_SSH_VARIANT`, `GIT_PROXY_COMMAND`, and `GIT_EXEC_PATH` are recorded at
   launch. A push under a changed value is refused. **Recovery:** restore the
-  original value, or start a new session with the value you need.
+  original value, or unset the variable if it was not set at launch. You can also
+  start a new session with the value you need.
 - **Transport git config:** `core.sshCommand`, `core.gitProxy`, `ssh.*`,
   `http.proxy`, `http.<url>.proxy`, and `remote.<name>.proxy` are recorded at
   launch. Under `protect_default_branch_only` or `allow_push`, a push is refused
@@ -372,6 +373,7 @@ allowed. Force pushes, `git send-pack`, unrecognized subcommands, injected confi
 |-----|-------------|------------|
 | **Agent commits on main locally** | Local commit is allowed | Push guard prevents remote effect; human reviews before push |
 | **Wrapper bypass via real binary** | Agent can read wrapper script to find real git path | Wrapper is in scratch dir; kernel blocks writes there but path is readable |
+| **Git commands that git starts itself** | The guard checks the `git` command the agent runs. `git submodule` is allowed without a check of its arguments. Git puts its own program folder first in `PATH`, so a `git` inside `git submodule foreach '<command>'` is the real git and is not checked | Server-side branch protection |
 | **SSH push (if creds available)** | Agent could use raw SSH if keys were accessible | Kernel sandbox blocks `~/.ssh/` access entirely |
 | **Agent modifies `.git/hooks`** | Post-push hooks or other persistence | Kernel sandbox blocks writes to `.git/hooks/` and a configured `core.hooksPath` directory on macOS and, under Bubblewrap, on Linux. It blocks `.git/config` on macOS, and on Linux under Bubblewrap when `sandbox.allow_git_config_write = false` (set in new configs). Where `.git/config` stays writable, `core.hooksPath` can still redirect hooks. |
 | **Git credential helper** | Could theoretically extract tokens | `GIT_TERMINAL_PROMPT=0` disables interactive prompts; credential files blocked |

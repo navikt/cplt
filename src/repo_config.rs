@@ -697,8 +697,9 @@ fn compare_with_head(project_dir: &Path) -> RepoConfigState {
 
 /// For a [`RepoConfigState::Drifted`] file, the `[deny]` entries only the
 /// working-tree copy has (not enforced) and only the committed copy has
-/// (enforced), so the drift warning can say which way the change runs. Empty
-/// when either side cannot be read or parsed.
+/// (enforced), so the drift warning can say which way the change runs. A
+/// `deny.env` name that does nothing in either copy is left out. Empty when
+/// either side cannot be read or parsed.
 #[must_use]
 pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
     let parse = |c: &str| parse_repo_config(c).ok().map(|c| c.deny);
@@ -719,7 +720,12 @@ pub fn deny_drift(project_dir: &Path) -> (Vec<String>, Vec<String>) {
         d.paths
             .iter()
             .map(|p| format!("deny.paths {:?}", p.escape_debug().to_string()))
-            .chain(d.env.iter().map(|v| deny_env_label(v)))
+            .chain(
+                d.env
+                    .iter()
+                    .filter(|v| !is_cplt_set_env(v) || drops_user_value(v))
+                    .map(|v| deny_env_label(v)),
+            )
             .collect()
     };
     let (h, t) = (names(&head), names(&tree));
@@ -1429,6 +1435,33 @@ preset = \"full-trust\"\n",
             (
                 vec!["deny.paths \"secrets\"".to_string()],
                 vec!["deny.paths \"keep\"".to_string()]
+            )
+        );
+    }
+
+    /// A `deny.env` entry for a variable the sandbox rules follow does nothing,
+    /// so the drift warning must not call it enforced.
+    #[test]
+    fn deny_drift_leaves_out_env_names_that_are_never_enforced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().expect("canonical");
+        let write = |env: &str| {
+            std::fs::write(
+                path.join(REPO_CONFIG_FILE),
+                format!("[deny]\nenv = [{env}]\n"),
+            )
+            .unwrap();
+        };
+        git_in(&path, &["init", "-q"]);
+        write(r#""CLAUDE_CONFIG_DIR", "GRADLE_OPTS""#);
+        git_in(&path, &["add", REPO_CONFIG_FILE]);
+        git_in(&path, &["commit", "-qm", "init"]);
+        write(r#""GOCACHE", "MY_SECRET""#);
+        assert_eq!(
+            deny_drift(&path),
+            (
+                vec![deny_env_label("MY_SECRET")],
+                vec![deny_env_label("GRADLE_OPTS")]
             )
         );
     }
