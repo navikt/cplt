@@ -1946,7 +1946,12 @@ impl Agent {
     /// - Antigravity: its own grants carry the same class. `config/hooks.json`
     ///   names host commands, `config/mcp_config.json` holds `mcpServers` that
     ///   auto-start, and `antigravity-cli/bin/` holds binaries (`agentapi`,
-    ///   `webm_encoder`) Antigravity runs on the host.
+    ///   `webm_encoder`) Antigravity runs on the host. `config/plugins/` holds
+    ///   installed plugins, with their own hooks and MCP servers, and
+    ///   `config/plugins.json` registers more of them. The old location
+    ///   `antigravity-cli/plugins/` is a link to `config/plugins/` once
+    ///   Antigravity has moved it. [`antigravity_persistence_skip`] says when
+    ///   the move is still to come.
     /// - Copilot: `settings.json` and `hooks/*.json` hold `hooks.<event>[]`
     ///   commands, `mcp-config.json` and `lsp-config.json` name host processes
     ///   the CLI spawns, `extensions/` runs Node modules, and `pkg` holds the
@@ -2014,7 +2019,19 @@ impl Agent {
             // entries would not match; these are its equivalents. Each name is
             // joined onto BOTH grants, and the join that does not correspond to
             // a real path is inert (same as ~/.claude.json/statusline.sh).
-            Agent::Antigravity => &["hooks.json", "mcp_config.json", "bin"],
+            //
+            // `plugins/` holds installed plugins and `plugins.json` names more
+            // plugin directories. `config/.migrated` records that Antigravity
+            // has moved its plugins out of the old folder, which
+            // [`antigravity_persistence_skip`] reads at the next launch.
+            Agent::Antigravity => &[
+                "hooks.json",
+                "mcp_config.json",
+                "bin",
+                "plugins",
+                "plugins.json",
+                ".migrated",
+            ],
             // Copilot: `settings.json` carries `hooks.<event>[]` entries with
             // `bash` / `command` / `exec`+`args` that fire at lifecycle points;
             // it is writable by owner decision (#1282), so its hooks earn no
@@ -2206,12 +2223,13 @@ impl Agent {
     /// so joining them onto a subdirectory only produces paths that never
     /// exist (`~/.pi/agent/sessions/npm`).
     pub fn host_persistence_paths(&self, dirs: &[AgentDir]) -> Vec<PathBuf> {
-        self.host_persistence_paths_with(dirs, false)
+        self.host_persistence_paths_with(dirs, false, &[])
     }
 
     /// [`Agent::host_persistence_paths`], minus [`COPILOT_PERSISTENCE_OPT_OUT`]
-    /// when `sandbox.allow_copilot_host_persistence` is on (#906). This is what
-    /// both backends call.
+    /// when `sandbox.allow_copilot_host_persistence` is on (#906), and minus
+    /// `skip` (`SandboxConfig::persistence_skip`). This is what both backends
+    /// call.
     /// The grants [`Agent::host_persistence_denies`] are joined onto: every
     /// top-level dir, meaning one not nested inside another of the agent's
     /// grants.
@@ -2230,8 +2248,9 @@ impl Agent {
         &self,
         dirs: &[AgentDir],
         allow_copilot_persistence: bool,
+        skip: &[&str],
     ) -> Vec<PathBuf> {
-        let skip: &[&str] = if allow_copilot_persistence && *self == Agent::Copilot {
+        let opt_out: &[&str] = if allow_copilot_persistence && *self == Agent::Copilot {
             COPILOT_PERSISTENCE_OPT_OUT
         } else {
             &[]
@@ -2240,7 +2259,7 @@ impl Agent {
             .flat_map(|d| {
                 self.host_persistence_denies()
                     .iter()
-                    .filter(|sub| !skip.contains(sub))
+                    .filter(|sub| !opt_out.contains(sub) && !skip.contains(sub))
                     .map(|sub| d.path.join(sub))
             })
             .collect()
@@ -3568,6 +3587,7 @@ pub const COPILOT_PERSISTENCE_OPT_OUT: &[&str] = &["permissions-config.json"];
 /// empty read-only mount on Linux when it is missing. A name is not enough to
 /// tell: fish's `conf.d` is a directory.
 pub const HOST_PERSISTENCE_FILES: &[&str] = &[
+    ".migrated",
     ".nav-pilot-state.json",
     "config.fish",
     "cordis.patch.yml",
@@ -3576,10 +3596,58 @@ pub const HOST_PERSISTENCE_FILES: &[&str] = &[
     "mcp-config.json",
     "mcp_config.json",
     "permissions-config.json",
+    "plugins.json",
     "settings.json",
     "statusline.sh",
     "trust.json",
 ];
+
+/// The Antigravity [`Agent::host_persistence_denies`] entries this launch
+/// leaves out.
+///
+/// On its first start, Antigravity (seen in 1.6.6) moves
+/// `antigravity-cli/plugins` to `config/plugins`, leaves a link behind and
+/// writes `config/.migrated`. It writes `.migrated` even when the move fails
+/// and never tries again, so read-only folders at that start would lose the
+/// user's plugins. They stay writable while all three hold: the old folder is
+/// a real directory with an entry, `.migrated` is missing and `config/plugins`
+/// does not exist.
+///
+/// `.migrated` alone is left out while it is missing, so Antigravity can write
+/// it. Once it exists it is read-only: with an old folder and no
+/// `config/plugins`, removing it would bring the exception back.
+///
+/// Only "not found" counts as missing. Any other error keeps the entry.
+#[must_use]
+pub fn antigravity_persistence_skip(home: &Path) -> &'static [&'static str] {
+    let missing = |rel: &str| {
+        std::fs::symlink_metadata(home.join(rel))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let old = home.join(".gemini/antigravity-cli/plugins");
+    if !missing(".gemini/config/.migrated") {
+        &[]
+    } else if missing(".gemini/config/plugins")
+        && old.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(&old).is_ok_and(|mut entries| entries.next().is_some())
+    {
+        &["plugins", "plugins.json", ".migrated"]
+    } else {
+        &[".migrated"]
+    }
+}
+
+/// Said at launch, and by `check` and `doctor`, while
+/// [`antigravity_persistence_skip`] leaves the plugin folders writable.
+#[must_use]
+pub fn antigravity_unmoved_plugins_warning(skip: &[&str]) -> Option<String> {
+    skip.contains(&"plugins").then(|| {
+        "Antigravity still has to move its plugins to ~/.gemini/config/plugins, so its \
+         plugin folders are writable in this session. Start `agy` once outside cplt to \
+         move them. They are read-only from the first launch after the move."
+            .to_string()
+    })
+}
 
 /// The `trustedFolders` entries of Copilot's `config.json`, or empty when the
 /// file is missing or not JSON. The launch reads it before and after a session
@@ -5440,8 +5508,8 @@ mod tests {
     fn copilot_persistence_opt_out_drops_only_its_two_entries() {
         let home = Path::new("/home/u");
         let dirs = Agent::Copilot.config_dirs(home);
-        let strict = Agent::Copilot.host_persistence_paths_with(&dirs, false);
-        let kept = Agent::Copilot.host_persistence_paths_with(&dirs, true);
+        let strict = Agent::Copilot.host_persistence_paths_with(&dirs, false, &[]);
+        let kept = Agent::Copilot.host_persistence_paths_with(&dirs, true, &[]);
         let root = home.join(".copilot");
         for sub in COPILOT_PERSISTENCE_OPT_OUT {
             assert!(strict.contains(&root.join(sub)), "{sub} denied by default");
@@ -5661,6 +5729,92 @@ mod tests {
         assert!(!HOST_PERSISTENCE_FILES.contains(&"conf.d"));
     }
 
+    /// The exception holds only for a folder Antigravity still has to move.
+    /// Removing `.migrated` later does not bring it back.
+    #[test]
+    fn antigravity_skip_only_before_the_plugin_move() {
+        const UNMOVED: &[&str] = &["plugins", "plugins.json", ".migrated"];
+        const NO_MARKER: &[&str] = &[".migrated"];
+        const OLD: &str = "antigravity-cli/plugins";
+        const NEW: &str = "config/plugins";
+        const MARKER: &str = "config/.migrated";
+        let link = |from: &str, to: &str| Some((from.to_string(), to.to_string()));
+        for (case, dirs, files, link, want) in [
+            (
+                "not moved",
+                &["antigravity-cli/plugins/p"][..],
+                &[][..],
+                None,
+                UNMOVED,
+            ),
+            ("no folders", &[], &[], None, NO_MARKER),
+            ("old is empty", &[OLD], &[], None, NO_MARKER),
+            ("old is a file", &[], &[OLD], None, NO_MARKER),
+            (
+                "old is a link to a filled folder",
+                &["antigravity-cli", "elsewhere/p"],
+                &[],
+                link(OLD, "elsewhere"),
+                NO_MARKER,
+            ),
+            (
+                "new exists",
+                &["antigravity-cli/plugins/p", NEW],
+                &[],
+                None,
+                NO_MARKER,
+            ),
+            (
+                "new is a dangling link",
+                &["antigravity-cli/plugins/p", "config"],
+                &[],
+                link(NEW, "gone"),
+                NO_MARKER,
+            ),
+            (
+                "moved",
+                &["antigravity-cli", "config/plugins/p"],
+                &[MARKER],
+                link(OLD, NEW),
+                &[],
+            ),
+            (
+                "moved, then only the marker is gone",
+                &["antigravity-cli", "config/plugins/p"],
+                &[],
+                link(OLD, NEW),
+                NO_MARKER,
+            ),
+            (
+                "marker without a move",
+                &["antigravity-cli/plugins/p"],
+                &[MARKER],
+                None,
+                &[],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let gemini = tmp.path().join(".gemini");
+            for d in dirs {
+                std::fs::create_dir_all(gemini.join(d)).unwrap();
+            }
+            for f in files {
+                std::fs::create_dir_all(gemini.join(f).parent().unwrap()).unwrap();
+                std::fs::write(gemini.join(f), "").unwrap();
+            }
+            if let Some((from, to)) = link {
+                std::os::unix::fs::symlink(gemini.join(to), gemini.join(from)).unwrap();
+            }
+            let skip = antigravity_persistence_skip(tmp.path());
+            assert_eq!(skip, want, "{case}");
+            assert_eq!(
+                antigravity_unmoved_plugins_warning(skip).is_some(),
+                want == UNMOVED,
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn host_persistence_denies_per_agent() {
         assert_eq!(
@@ -5688,7 +5842,14 @@ mod tests {
         );
         assert_eq!(
             Agent::Antigravity.host_persistence_denies(),
-            ["hooks.json", "mcp_config.json", "bin"]
+            [
+                "hooks.json",
+                "mcp_config.json",
+                "bin",
+                "plugins",
+                "plugins.json",
+                ".migrated"
+            ]
         );
         // No writable dir that hosts auto-executing config for these. goose's
         // one auto-exec vector, config.yaml's `extensions:`, lives in a config
@@ -5782,6 +5943,9 @@ mod tests {
         assert!(paths.contains(&home.join(".gemini/config/hooks.json")));
         assert!(paths.contains(&home.join(".gemini/config/mcp_config.json")));
         assert!(paths.contains(&home.join(".gemini/antigravity-cli/bin")));
+        assert!(paths.contains(&home.join(".gemini/config/plugins")));
+        assert!(paths.contains(&home.join(".gemini/config/plugins.json")));
+        assert!(paths.contains(&home.join(".gemini/antigravity-cli/plugins")));
 
         // No denies declared → nothing joined, whatever the grants look like.
         let dirs = Agent::OpenCode.config_dirs(home);
