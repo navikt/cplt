@@ -11699,6 +11699,15 @@ paths = [
         assert!(env_value(&env, "npm_config_ignore_scripts").is_some());
         assert!(env_value(&env, "VAULT_TOKEN").is_none(), "{err}");
         assert!(err.contains("are skipped"), "{err}");
+        let out = trust_cmd(&launch_repo, &cfg)
+            .args(["--print-profile", "--repo-dir", repo.to_str().unwrap()])
+            .output()
+            .expect("profile runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("denies VAULT_TOKEN for the whole session"),
+            "{err}"
+        );
         for r in [&repo, &launch_repo] {
             let _ = std::fs::remove_dir_all(r.parent().unwrap());
         }
