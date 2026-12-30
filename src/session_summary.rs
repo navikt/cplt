@@ -78,6 +78,10 @@ pub const MESSAGE_IDS: &[(&str, &str)] = &[
         "an Antigravity statusLine, title or editor command changed, or could not be checked",
     ),
     (
+        "warn.linked-hook-changed",
+        "a file that a linked git hook leads to changed during the session",
+    ),
+    (
         "warn.bubblewrap-unavailable",
         "bubblewrap unavailable, Landlock + seccomp only",
     ),

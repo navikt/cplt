@@ -22,6 +22,7 @@ pub mod host_fix;
 pub mod init;
 pub mod launch_state;
 pub mod link;
+pub mod linked_hooks;
 pub mod mcp_broker;
 pub mod opencode_v2;
 pub mod proxy;

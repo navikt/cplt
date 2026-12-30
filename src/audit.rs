@@ -2507,7 +2507,7 @@ type Small = (u64, Vec<u8>, Option<(u64, i64, i64)>);
 /// Opened non-blocking and checked after opening: the session chose these
 /// paths, and a FIFO named `config` would otherwise hang the parent at the
 /// end of every session.
-fn read_small(path: &Path) -> Option<Small> {
+pub(crate) fn read_small(path: &Path) -> Option<Small> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     const LIMIT: u64 = 1 << 20;
     let f = std::fs::OpenOptions::new()

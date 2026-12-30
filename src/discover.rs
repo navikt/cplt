@@ -1720,7 +1720,7 @@ pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
 
 /// The names git runs as hooks (githooks(5)). Used only where a hooks
 /// directory is too broad to deny as a whole.
-const GIT_HOOK_NAMES: &[&str] = &[
+pub(crate) const GIT_HOOK_NAMES: &[&str] = &[
     "applypatch-msg",
     "commit-msg",
     "fsmonitor-watchman",

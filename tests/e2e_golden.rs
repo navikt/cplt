@@ -1719,6 +1719,39 @@ fn golden_session_end_names_a_changed_antigravity_command() {
     assert!(!stderr.contains("statusLine.command"), "{stderr}");
 }
 
+/// A file that a linked git hook leads to stays writable, and a change to it is
+/// reported for `cplt exec` too, also with `--quiet`.
+#[test]
+fn golden_session_end_names_a_changed_file_behind_a_linked_hook() {
+    require_launch!();
+    let home_dir = make_config_home("golden-linked-hook");
+    let repo = temp_repo("navikt/spleis");
+    std::fs::write(repo.path().join("check.sh"), "one\n").unwrap();
+    let hooks = repo.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink("../../check.sh", hooks.join("pre-commit")).unwrap();
+
+    let sh = |script: &str| {
+        let args = ["--yes", "--no-validate", "--quiet", "exec", "--"];
+        let (_, stderr, status) = launch(
+            home_dir.path(),
+            repo.path(),
+            &[&args[..], &["/bin/sh", "-c", script]].concat(),
+        );
+        assert!(status.success(), "{stderr}");
+        stderr
+    };
+    let write = "echo two > check.sh";
+    let stderr = sh(write);
+    assert!(
+        stderr.contains("check.sh changed during this session")
+            && stderr.contains(".git/hooks/pre-commit"),
+        "{stderr}"
+    );
+    let stderr = sh(write);
+    assert!(!stderr.contains("pre-commit"), "{stderr}");
+}
+
 /// A named repository is in the gh scope set, and `check exec` has to know it.
 ///
 /// `--repo-dir`'s entire purpose is that `gh` may target the named repository —
