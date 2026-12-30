@@ -7667,6 +7667,59 @@ fn repo_hooks_dirs_probes_nested_repositories() {
     assert!(dirs.contains(&inner.join(".githooks")), "{dirs:?}");
 }
 
+/// The hooks directory of every repository above the project counts, with and
+/// without a repository in the project folder itself.
+#[test]
+fn repo_hooks_dirs_reads_every_surrounding_repository() {
+    let repo = common::temp_repo("navikt/cplt-hooks-outer");
+    let outer = std::fs::canonicalize(repo.path()).unwrap();
+    let middle = outer.join("middle");
+    let project = middle.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let init = |dir: &std::path::Path| {
+        let done = git_cmd(dir).args(["init", "--quiet"]).status().unwrap();
+        assert!(done.success());
+    };
+    init(&middle);
+    set_hooks_path(&outer, "middle/project/outer-hooks");
+    set_hooks_path(&middle, project.join("middle-hooks").to_str().unwrap());
+    let wanted = [project.join("outer-hooks"), project.join("middle-hooks")];
+    for own_repository in [false, true] {
+        if own_repository {
+            init(&project);
+            set_hooks_path(&project, "own-hooks");
+        }
+        let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&project));
+        assert!(problems.is_empty(), "{problems:?}");
+        for dir in &wanted {
+            assert!(dirs.contains(dir), "own: {own_repository}: {dirs:?}");
+        }
+        assert_eq!(dirs.contains(&project.join("own-hooks")), own_repository);
+    }
+}
+
+/// A surrounding repository never stops a launch: a value cplt refuses in the
+/// project's own repository is no problem there, and a hooks directory that is
+/// the project itself does not make the project read-only.
+#[test]
+fn repo_hooks_dirs_does_not_let_a_surrounding_repository_stop_a_launch() {
+    let repo = common::temp_repo("navikt/cplt-hooks-outer-warn");
+    let outer = std::fs::canonicalize(repo.path()).unwrap();
+    let project = outer.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let init = git_cmd(&project).args(["init", "--quiet"]).status();
+    assert!(init.unwrap().success());
+    for value in [" project/h", "project", "."] {
+        set_hooks_path(&outer, value);
+        let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&project));
+        assert!(problems.is_empty(), "{value:?}: {problems:?}");
+        assert!(
+            !dirs.iter().any(|d| project.starts_with(d)),
+            "{value:?}: {dirs:?}"
+        );
+    }
+}
+
 /// A tree too large for the nested walk is reported, so the launch warns
 /// that a repository below the cap may not have been probed.
 #[test]
