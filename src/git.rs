@@ -369,9 +369,10 @@ fn past_xcrun_shim(git: PathBuf) -> PathBuf {
     if git != Path::new("/usr/bin/git") {
         return git;
     }
-    printed_path("/usr/bin/xcrun", &["--find", "git"])
+    printed_path(FIND_GIT)
+        .ok()
         .and_then(|target| shim_target(&target))
-        .or_else(|| developer_dir_git(&printed_path("/usr/bin/xcode-select", &["-p"])?))
+        .or_else(|| developer_dir_git(&printed_path(DEVELOPER_DIR).ok()?))
         .unwrap_or(git)
 }
 
@@ -386,19 +387,49 @@ fn past_xcrun_shim(git: PathBuf) -> PathBuf {
 #[cfg(target_os = "macos")]
 pub(crate) fn renew_shim_lookup() {
     if trusted_git().is_some_and(|git| git != Path::new("/usr/bin/git")) {
-        let _ = printed_path("/usr/bin/xcrun", &["--find", "git"]);
+        renew_with(FIND_GIT);
     }
 }
 
-/// The path a system tool prints, or `None` when it fails or hangs.
+/// Only a timeout warns: without a full Xcode there is no entry to renew, so
+/// any other failure says nothing about the session.
 #[cfg(target_os = "macos")]
-fn printed_path(tool: &str, args: &[&str]) -> Option<PathBuf> {
+fn renew_with(lookup: Lookup) {
+    if printed_path(lookup).is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) {
+        crate::ui::warn(&format!(
+            "Xcode's git lookup did not finish within {} s, so git may not work in this session. \
+             Run `/usr/bin/xcrun --find git` in a terminal outside cplt and let it finish.",
+            lookup.2.as_secs()
+        ));
+    }
+}
+
+/// A system tool that prints a path: program, arguments and time limit.
+#[cfg(target_os = "macos")]
+type Lookup = (&'static str, &'static [&'static str], std::time::Duration);
+
+/// Without a valid licence entry this runs `xcodebuild`, which can take long
+/// after an Xcode update, and the entry is written only when it finishes.
+#[cfg(target_os = "macos")]
+const FIND_GIT: Lookup = (
+    "/usr/bin/xcrun",
+    &["--find", "git"],
+    std::time::Duration::from_secs(60),
+);
+
+#[cfg(target_os = "macos")]
+const DEVELOPER_DIR: Lookup = ("/usr/bin/xcode-select", &["-p"], GIT_TIMEOUT);
+
+/// The path a system tool prints, or an error when it fails or hangs.
+#[cfg(target_os = "macos")]
+fn printed_path((tool, args, limit): Lookup) -> std::io::Result<PathBuf> {
     let mut cmd = crate::clean_env::helper_command(tool);
     cmd.args(args).env("PATH", "/usr/bin:/bin");
-    let out = output_bounded(cmd, GIT_TIMEOUT).ok()?;
-    out.status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+    let out = output_bounded(cmd, limit)?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!("{tool}: {}", out.status)));
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
 /// The git in developer directory `dir`, symlinks resolved. It may belong to
@@ -1916,12 +1947,43 @@ pub(crate) mod tests {
         assert!(command(dir.path(), &["status"]).is_none());
     }
 
-    /// It runs right before the session, so a hung tool must not stop the launch.
+    /// The lookup may have to wait for `xcodebuild`, so it gets longer than git.
     #[cfg(target_os = "macos")]
     #[test]
-    fn printed_path_gives_up_on_a_hung_tool() {
-        // `sleep` exits 0 after 8 s, which would be a (empty) path.
-        assert_eq!(printed_path("/bin/sleep", &["8"]), None);
+    fn the_xcrun_lookup_gets_longer_than_a_git_call() {
+        assert_eq!(FIND_GIT.2, std::time::Duration::from_secs(60));
+        assert!(FIND_GIT.2 > GIT_TIMEOUT);
+    }
+
+    /// It runs right before the session, so a hung tool must not stop the
+    /// launch, and only a hung tool warns.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // re-runs this test binary
+    fn a_lookup_that_times_out_warns_and_a_failed_one_does_not() {
+        const CHILD: &str = "CPLT_LOOKUP_WARNING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            renew_with(("/usr/bin/false", &[], std::time::Duration::from_secs(30)));
+            renew_with(("/bin/sleep", &["30"], std::time::Duration::from_millis(300)));
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git::tests::a_lookup_that_times_out_warns_and_a_failed_one_does_not",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(
+            err.matches("git may not work in this session").count(),
+            1,
+            "{err}"
+        );
+        assert!(err.contains("/usr/bin/xcrun --find git"), "{err}");
     }
 
     /// `output_bounded` kills and reaps a child that outlives the deadline.
@@ -2181,7 +2243,7 @@ pub(crate) mod tests {
     fn macos_resolves_past_the_xcrun_shim() {
         let shim = Path::new("/usr/bin/git");
         let Some(git) = trusted_git() else { return };
-        let Some(dir) = printed_path("/usr/bin/xcode-select", &["-p"]) else {
+        let Ok(dir) = printed_path(DEVELOPER_DIR) else {
             return;
         };
         if trusted_binary("git").as_deref() != Some(shim) || developer_dir_git(&dir).is_none() {

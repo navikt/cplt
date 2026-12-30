@@ -6902,14 +6902,23 @@ mod tests {
         // A lookup in another process can drop the entry, so try three times,
         // each in a new process: a supervised process starts one session.
         let child = std::env::var_os("CPLT_SUPERVISOR_UNIT_TEST").is_some();
-        let renewed = (0..if child { 1 } else { 3 }).any(|_| {
-            std::panic::catch_unwind(|| {
+        let renewed = (1..=if child { 1 } else { 3 }).any(|attempt| {
+            let result = std::panic::catch_unwind(|| {
                 crate::supervisor::test_hooks::isolated(
                     "sandbox::tests::a_session_starts_with_a_licence_entry_for_apples_shims",
                     session_starts_with_a_licence_entry,
                 );
-            })
-            .is_ok()
+            });
+            if let Err(cause) = &result {
+                use std::io::Write;
+                let cause = cause.downcast_ref::<String>().map_or("", String::as_str);
+                // Not `eprintln!`: the harness hides that when a retry passes.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "licence entry: try {attempt} failed: {cause}"
+                );
+            }
+            result.is_ok()
         });
         assert!(renewed, "no session started with a licence entry");
     }
