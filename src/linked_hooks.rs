@@ -74,18 +74,17 @@ impl LinkedHooks {
             .map(|git_dir| git_dir.join("hooks"))
             .collect();
         let folders: Vec<&PathBuf> = own.iter().chain(hooks_dirs).collect();
-        // Each entry itself, not what it leads to: a linked hooks directory can
-        // lead to the project root, which stays writable. Where the directory
-        // at the end is protected, `hooks_dirs` lists it too.
-        let protected: Vec<PathBuf> = folders.iter().filter_map(|f| entry_of(f)).collect();
         let writable: Vec<PathBuf> = write_roots.iter().flat_map(|r| spellings(r)).collect();
+        // A folder protects itself, not what it leads to: a linked hooks
+        // directory can lead to the project root, which stays writable. Where
+        // the directory at the end is protected, `hooks_dirs` lists it too.
         let can_write = |entry: &Path| {
             writable.iter().any(|r| entry.starts_with(r))
-                && !protected.iter().any(|p| entry.starts_with(p))
+                && !folders.iter().any(|f| entry.starts_with(f))
         };
 
         let mut before = BTreeMap::new();
-        for folder in folders {
+        for &folder in &folders {
             // `repo_hooks_dirs` lists single hook files in a directory that is
             // too broad to protect as a whole.
             let itself = is_hook_name(folder).then(|| folder.clone());
@@ -93,9 +92,10 @@ impl LinkedHooks {
                 if !hook.is_symlink() {
                     continue;
                 }
-                let Some(hook) = entry_of(&hook) else {
+                let (Some(parent), Some(name)) = (hook.parent(), hook.file_name()) else {
                     continue;
                 };
+                let hook = crate::config::canonicalize_deepest(parent).join(name);
                 if before.contains_key(&hook)
                     || !crate::sandbox::resolution_entries(&hook)
                         .iter()
@@ -153,11 +153,6 @@ impl LinkedHooks {
 fn is_hook_name(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| GIT_HOOK_NAMES.iter().any(|hook| n == *hook))
-}
-
-/// The directory entry `path` names: its last component is not followed.
-fn entry_of(path: &Path) -> Option<PathBuf> {
-    Some(crate::config::canonicalize_deepest(path.parent()?).join(path.file_name()?))
 }
 
 /// `path` as written and as it resolves.
