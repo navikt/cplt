@@ -12115,20 +12115,24 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
             };
             println!("             {line}");
         }
-        if resolved.use_bubblewrap == Some(true) && !bubblewrap.active() {
+        // Either key stops a launch that bubblewrap does not wrap.
+        let needs_bwrap = if resolved.use_bubblewrap == Some(true) {
+            Some("use_bubblewrap = true")
+        } else {
+            (!resolved.allow_git_config_write).then_some("allow_git_config_write = false")
+        };
+        if let Some(key) = needs_bwrap.filter(|_| !bubblewrap.active()) {
             findings.push(Finding::blocking(
                 format!(
-                    "use_bubblewrap = true but {}: the launch refuses to start.",
-                    bubblewrap.describe()
+                    "{key} but {}: the launch refuses to start.",
+                    bubblewrap.describe().trim_end_matches('.')
                 ),
-                "install bubblewrap into a trusted system directory such as /usr/bin or \
-                 /usr/local/bin, enable user namespaces \
-                 (sysctl kernel.unprivileged_userns_clone=1), or drop use_bubblewrap",
+                doctor::needed_bubblewrap_fix(&bubblewrap),
             ));
         }
         findings.extend(doctor::bubblewrap_finding(
             &bubblewrap,
-            resolved.use_bubblewrap,
+            needs_bwrap.map(|_| true).or(resolved.use_bubblewrap),
             doctor::apparmor_fix(),
         ));
     }

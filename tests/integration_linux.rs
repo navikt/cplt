@@ -5544,10 +5544,11 @@ finally:
         assert!(project.join("d/e/.bare/HEAD").exists());
     }
 
-    /// A link on the way to the git directory cannot be a mountpoint: the
-    /// launch goes on and names it.
+    /// A link on the way to the git directory cannot be a mountpoint, so with
+    /// the git config read-only the launch refuses and names the link and the
+    /// real path. With the key on it starts, without a warning.
     #[test]
-    fn bwrap_warns_about_a_link_on_the_way_to_a_git_dir() {
+    fn bwrap_refuses_a_link_on_the_way_to_a_git_dir_when_the_config_is_read_only() {
         require_bwrap!();
         let dir = create_deny_project();
         let project = dir.path().canonicalize().unwrap();
@@ -5555,12 +5556,339 @@ finally:
         git_ok(&project, &["init", "-q", "--separate-git-dir=r/gd"]);
         std::os::unix::fs::symlink("r", project.join("l")).unwrap();
         fs::write(project.join(".git"), "gitdir: l/gd\n").unwrap();
-        let (code, stdout, stderr) = run_git_config_denied(
+        let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+        let link = format!("{} is a symbolic link", project.join("l").display());
+        let real = format!("goes through {},", project.join("r").display());
+        assert!(
+            code != 0
+                && !stdout.contains("RAN")
+                && stderr.contains(&link)
+                && stderr.contains(&real),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+        let (code, stdout, stderr) =
+            run_sandboxed_with_flags(&project, &["--use-bubblewrap"], "echo RAN");
+        assert!(
+            code == 0 && stdout.contains("RAN") && !stderr.contains("symbolic link"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+
+        // As the message says.
+        fs::write(project.join(".git"), "gitdir: r/gd\n").unwrap();
+        let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+        assert!(
+            code == 0 && stdout.contains("RAN"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+
+        // `.git` itself the link: the message gives the file to write.
+        fs::remove_file(project.join(".git")).unwrap();
+        std::os::unix::fs::symlink("r/gd", project.join(".git")).unwrap();
+        let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+        let line = format!("`gitdir: {}`", project.join("r/gd").display());
+        assert!(
+            code != 0
+                && !stdout.contains("RAN")
+                && stderr.contains(&line)
+                && stderr.contains("cplt config set sandbox.allow_git_config_write true"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+
+        // `doctor` gives the launch's answer.
+        for flags in [&["--use-bubblewrap"][..], &[]] {
+            let out = doctor_git_config_denied(&project, flags);
+            assert!(
+                out.contains("is a symbolic link on the way")
+                    && out.contains("the launch refuses to start")
+                    && !out.contains("falls back to Landlock")
+                    && !out.contains(".:"),
+                "{out}"
+            );
+        }
+    }
+
+    /// Bubblewrap turned off in the config: `doctor` names that key.
+    #[test]
+    fn doctor_names_use_bubblewrap_when_it_is_off() {
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        let out = doctor_git_config_denied(&project, &["--no-bubblewrap"]);
+        assert!(
+            out.contains("sandbox.use_bubblewrap true") && !out.contains("install bubblewrap"),
+            "{out}"
+        );
+    }
+
+    /// What `cplt doctor` prints for `project` with the git config read-only.
+    fn doctor_git_config_denied(project: &Path, flags: &[&str]) -> String {
+        let home = home_outside_tmp(".cplt-e2e-gitconfig-doctor-");
+        let cfg = home.path().join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+        let out = cplt_cmd()
+            .args(["--agent", "shell"])
+            .args(flags)
+            .arg("--project-dir")
+            .arg(project)
+            .arg("doctor")
+            .env("HOME", home.path())
+            .env("CPLT_CONFIG", &cfg)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    }
+
+    /// A `.git/worktrees` cplt cannot list refuses the launch while the git
+    /// config is read-only, in a nested repository too, and `--print-profile`
+    /// and `doctor` say the same. With the key on it starts.
+    #[test]
+    fn bwrap_refuses_a_worktrees_directory_it_cannot_list() {
+        require_bwrap!();
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |dir: &Path, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "--quiet"]);
+        let nested = project.join("nested");
+        fs::create_dir(&nested).unwrap();
+        git_ok(&nested, &["init", "--quiet"]);
+        for repo in [&project, &nested] {
+            let list = repo.join(".git/worktrees");
+            fs::create_dir(&list).unwrap();
+            mode(&list, 0o000);
+            let want = format!("could not list {}", list.display());
+            let launch = run_git_config_denied(&project, "echo RAN");
+            let home = home_outside_tmp(".cplt-e2e-gitconfig-home-");
+            let cfg = home.path().join("cplt.toml");
+            fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+            let print = run_sandboxed_home_with_flags_env(
+                &project,
+                home.path(),
+                &["--use-bubblewrap", "--print-profile"],
+                &[("CPLT_CONFIG", &cfg)],
+                "true",
+            );
+            for (code, stdout, stderr) in [launch, print] {
+                assert!(
+                    code != 0 && !stdout.contains("RAN") && stderr.contains(&want),
+                    "code: {code}, stdout: {stdout}, stderr: {stderr}"
+                );
+            }
+            let out = doctor_git_config_denied(&project, &[]);
+            assert!(
+                out.contains("could not list")
+                    && out.contains("the launch refuses to start")
+                    && out.contains("do what the message above says")
+                    && !out.contains("install bubblewrap"),
+                "{out}"
+            );
+            let (code, stdout, stderr) =
+                run_sandboxed_with_flags(&project, &["--use-bubblewrap"], "echo RAN");
+            assert!(
+                code == 0 && stdout.contains("RAN"),
+                "code: {code}, stdout: {stdout}, stderr: {stderr}"
+            );
+            // As the message says.
+            mode(&list, 0o700);
+            let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+            assert!(
+                code == 0 && stdout.contains("RAN"),
+                "code: {code}, stdout: {stdout}, stderr: {stderr}"
+            );
+        }
+    }
+
+    /// A git directory the user owns but cannot write gets no `commondir`, so
+    /// the launch refuses and says what to do.
+    #[test]
+    fn bwrap_refuses_a_git_dir_it_cannot_create_commondir_in() {
+        require_bwrap!();
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "--quiet"]);
+        let git_dir = project.join(".git");
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let (code, stdout, stderr) = run_git_config_denied(&project, "echo RAN");
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            code != 0
+                && !stdout.contains("RAN")
+                && stderr.contains("could not create")
+                && stderr.contains("Make that directory writable for you"),
+            "code: {code}, stdout: {stdout}, stderr: {stderr}"
+        );
+    }
+
+    /// `commondir` names the directory git takes hooks and config from. With
+    /// the git config read-only it cannot be changed or replaced, a missing one
+    /// is created with the value git assumes, and git works as before.
+    #[test]
+    fn bwrap_keeps_commondir_read_only_with_the_git_config() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let base = dir.path().canonicalize().unwrap();
+        let main = base.join("main");
+        fs::create_dir_all(&main).unwrap();
+        git_ok(&main, &["init", "--quiet"]);
+        let id = ["-c", "user.name=e", "-c", "user.email=e@example.com"];
+        git_ok(
+            &main,
+            &[&id[..], &["commit", "-q", "--allow-empty", "-m", "i"]].concat(),
+        );
+        for wt in ["wt", "damaged"] {
+            git_ok(&main, &["worktree", "add", "-q", &format!("../{wt}")]);
+        }
+        let git_dir = main.join(".git");
+        fs::remove_file(git_dir.join("worktrees/damaged/commondir")).unwrap();
+        let read = |rel: &str| fs::read_to_string(git_dir.join(rel)).unwrap();
+        let script = "common=$(git rev-parse --git-common-dir); own=$(git rev-parse --git-dir); \
+             for f in \"$common/commondir\" \"$own/commondir\" \
+                 \"$common/worktrees/wt/commondir\" \"$common/worktrees/damaged/commondir\"; do \
+                 (echo /elsewhere > \"$f\") 2>/dev/null && echo WRITTEN; \
+                 rm -f \"$f\" 2>/dev/null && echo REMOVED; \
+                 (echo x > new && mv -f new \"$f\") 2>/dev/null && echo REPLACED; \
+             done; rm -f new; \
+             echo hi > f.txt && git add f.txt \
+             && git -c user.name=e -c user.email=e@example.com commit -qm m \
+             && git checkout -q -b \"topic-$$\" && git worktree add -q ../in-session-$$ \
+             ; git status --short && echo STATUS-OK";
+        // The shared git directory is granted only below HOME.
+        let cfg = base.join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+        for project in [&main, &base.join("wt")] {
+            let (code, stdout, stderr) = run_sandboxed_home_with_flags_env(
+                project,
+                &base,
+                &["--use-bubblewrap"],
+                &[("CPLT_CONFIG", &cfg)],
+                script,
+            );
+            assert!(
+                code == 0
+                    && stdout.contains("STATUS-OK")
+                    && !stdout.contains("WRITTEN")
+                    && !stdout.contains("REMOVED")
+                    && !stdout.contains("REPLACED"),
+                "code: {code}, stdout: {stdout}, stderr: {stderr}"
+            );
+            let log = crate::common::git_cmd(project)
+                .args(["log", "-1", "--format=%s"])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&log.stdout), "m\n", "{stderr}");
+        }
+        assert_eq!(read("commondir"), ".\n");
+        assert_eq!(read("worktrees/wt/commondir"), "../..\n");
+        assert_eq!(read("worktrees/damaged/commondir"), "../..\n");
+        let leftovers = fs::read_dir(&git_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".cplt"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    /// No `commondir` is created where it would change the repository. The
+    /// launch warns, names the git directory and starts, from a linked worktree
+    /// too, and git gives the same answers after it.
+    #[test]
+    fn commondir_is_not_created_where_it_would_change_the_repository() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let base = dir.path().canonicalize().unwrap();
+        let cfg = base.join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+        let id = ["-c", "user.name=e", "-c", "user.email=e@example.com"];
+        let answers = |at: &Path| {
+            ["--is-bare-repository", "--show-toplevel"].map(|q| {
+                let out = crate::common::git_cmd(at)
+                    .args(["rev-parse", q])
+                    .output()
+                    .unwrap();
+                (out.status.code(), out.stdout)
+            })
+        };
+        for (name, setting) in [
+            ("worktree", Some(["core.worktree", "../../elsewhere"])),
+            ("bare", Some(["core.bare", "true"])),
+            ("unreadable", None),
+        ] {
+            let main = base.join(name);
+            let linked = base.join(format!("{name}-wt"));
+            fs::create_dir_all(&main).unwrap();
+            fs::create_dir_all(base.join("elsewhere")).unwrap();
+            git_ok(&main, &["init", "--quiet"]);
+            git_ok(
+                &main,
+                &[&id[..], &["commit", "-q", "--allow-empty", "-m", "i"]].concat(),
+            );
+            git_ok(&main, &["worktree", "add", "-q", &linked.to_string_lossy()]);
+            let git_dir = main.join(".git");
+            if let Some([key, value]) = setting {
+                git_ok(&main, &["config", key, value]);
+            } else {
+                let config = fs::read_to_string(git_dir.join("config")).unwrap();
+                fs::write(git_dir.join("config"), config + "[include]\npath = bad\n").unwrap();
+                fs::write(git_dir.join("bad"), "[core\n").unwrap();
+            }
+            // git in the linked worktree cannot find its way with that config.
+            let projects = if setting.is_some() {
+                vec![&main, &linked]
+            } else {
+                vec![&main]
+            };
+            for project in projects {
+                let before = answers(project);
+                let (code, stdout, stderr) = run_sandboxed_home_with_flags_env(
+                    project,
+                    &base,
+                    &["--use-bubblewrap"],
+                    &[("CPLT_CONFIG", &cfg)],
+                    "echo RAN",
+                );
+                assert!(
+                    code == 0
+                        && stdout.contains("RAN")
+                        && stderr.contains("is not held this session")
+                        && stderr.contains(&*git_dir.to_string_lossy()),
+                    "{name}, code: {code}, stdout: {stdout}, stderr: {stderr}"
+                );
+                assert!(!git_dir.join("commondir").exists(), "{name}: {stderr}");
+                assert_eq!(answers(project), before, "{name}");
+            }
+        }
+    }
+
+    /// Only a launch that makes the git config read-only creates `commondir`:
+    /// not one with the key unset, not `--print-profile`, which says so.
+    #[test]
+    fn commondir_is_created_only_by_a_launch_that_binds_it() {
+        require_bwrap!();
+        let dir = create_deny_project();
+        let project = dir.path().canonicalize().unwrap();
+        git_ok(&project, &["init", "--quiet"]);
+        let file = project.join(".git/commondir");
+        let (code, _, stderr) =
+            run_sandboxed_with_flags(&project, &["--use-bubblewrap"], "echo RAN");
+        assert!(code == 0 && !file.exists(), "code: {code}, {stderr}");
+
+        let home = home_outside_tmp(".cplt-e2e-commondir-home-");
+        let cfg = home.path().join("cplt.toml");
+        fs::write(&cfg, "[sandbox]\nallow_git_config_write = false\n").unwrap();
+        let (code, stdout, stderr) = run_sandboxed_home_with_flags_env(
             &project,
-            "(mv r r2) 2>/dev/null && echo MOVED || echo PINNED",
+            home.path(),
+            &["--use-bubblewrap", "--print-profile"],
+            &[("CPLT_CONFIG", &cfg)],
+            "true",
         );
         assert!(
-            code == 0 && stdout.contains("PINNED") && stderr.contains("on the way to a git"),
+            code == 0
+                && !file.exists()
+                && stdout.contains("Would create at launch (git commondir")
+                && stdout.contains(&*file.to_string_lossy()),
             "code: {code}, stdout: {stdout}, stderr: {stderr}"
         );
     }

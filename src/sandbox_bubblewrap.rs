@@ -5036,8 +5036,8 @@ mod tests {
         config.allow_git_config_write = false;
         config.mask_missing_deny_paths = false;
 
-        let ro = crate::sandbox::ro_protect_paths(&config, &[], &[]);
-        let pins = crate::sandbox::pin_paths(&config, &[], &[]);
+        let ro = crate::sandbox::ro_protect_paths(&config, &[], &[]).unwrap();
+        let pins = crate::sandbox::pin_paths(&config, &[], &[]).unwrap();
         let masks = crate::sandbox::missing_dir_masks(&config, false);
         assert!(masks.is_empty());
 
@@ -5122,8 +5122,8 @@ mod tests {
         config.allow_git_config_write = false;
         config.mask_missing_deny_paths = true;
 
-        let ro = crate::sandbox::ro_protect_paths(&config, &[], &[]);
-        let pins = crate::sandbox::pin_paths(&config, &[], &[]);
+        let ro = crate::sandbox::ro_protect_paths(&config, &[], &[]).unwrap();
+        let pins = crate::sandbox::pin_paths(&config, &[], &[]).unwrap();
         let mut masks = crate::sandbox::missing_dir_masks(&config, false);
         masks.push(orphan_cw.clone());
 
@@ -5180,8 +5180,8 @@ mod tests {
         config.allow_git_config_write = false;
         config.mask_missing_deny_paths = true;
 
-        let ro = crate::sandbox::ro_protect_paths(&config, &[], &[]);
-        let pins = crate::sandbox::pin_paths(&config, &[], &[]);
+        let ro = crate::sandbox::ro_protect_paths(&config, &[], &[]).unwrap();
+        let pins = crate::sandbox::pin_paths(&config, &[], &[]).unwrap();
         let masks = crate::sandbox::missing_dir_masks(&config, false);
         let rules = [writable_rule(&repo.to_string_lossy())];
         let args = build_bwrap_args(

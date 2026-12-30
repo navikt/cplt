@@ -7485,10 +7485,154 @@ fn repo_hooks_dirs_returns_the_configured_and_resolved_spelling() {
     set_hooks_path(&root, ".husky/_");
     let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(
-        dirs,
-        vec![root.join(".husky/_"), root.join("tools/husky/_")]
+    let mut want = vec![root.join(".husky/_"), root.join("tools/husky/_")];
+    if cfg!(target_os = "macos") {
+        want.push(root.join(".husky"));
+    }
+    assert_eq!(dirs, want);
+}
+
+/// Fixture for a linked `.git/hooks`: the repository root and what
+/// `repo_hooks_dirs` finds with `<root>/.git/hooks -> link`.
+#[cfg(target_os = "macos")]
+fn linked_hooks(link: &str, setup: impl Fn(&std::path::Path)) -> (PathBuf, Vec<PathBuf>) {
+    let repo = common::temp_repo("navikt/cplt-hooks-dir-link");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    std::fs::remove_dir_all(root.join(".git/hooks")).ok();
+    setup(&root);
+    let link = link.replace("ROOT", root.to_str().unwrap());
+    std::os::unix::fs::symlink(link, root.join(".git/hooks")).unwrap();
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(problems.is_empty(), "{problems:?}");
+    (root, dirs)
+}
+
+/// The directory a linked `.git/hooks` leads to is listed, through every link
+/// on the way, whether or not it exists.
+#[cfg(target_os = "macos")]
+#[test]
+fn repo_hooks_dirs_follows_a_linked_hooks_directory() {
+    use std::os::unix::fs::symlink;
+    let (root, dirs) = linked_hooks("../tools/hooks", |r| {
+        std::fs::create_dir_all(r.join("tools/hooks")).unwrap();
+    });
+    assert!(dirs.contains(&root.join("tools/hooks")), "{dirs:?}");
+
+    // Not there yet, in the spelling only the data volume uses.
+    let (root, dirs) = linked_hooks("/System/Volumes/DataROOT/later/hooks", |_| {});
+    assert!(dirs.contains(&root.join("later/hooks")), "{dirs:?}");
+
+    // `one -> d/two -> real`, with `d` itself a link.
+    let (root, dirs) = linked_hooks("../one", |r| {
+        std::fs::create_dir_all(r.join("real/hooks")).unwrap();
+        std::fs::create_dir_all(r.join("e")).unwrap();
+        symlink("e", r.join("d")).unwrap();
+        symlink("../real/hooks", r.join("e/two")).unwrap();
+        symlink("d/two", r.join("one")).unwrap();
+    });
+    for path in ["one", "d", "e/two", "real/hooks"] {
+        assert!(dirs.contains(&root.join(path)), "{path}: {dirs:?}");
+    }
+}
+
+/// A link to the project itself must not make the project read-only.
+#[cfg(target_os = "macos")]
+#[test]
+fn repo_hooks_dirs_names_hook_files_when_the_link_leads_to_a_root() {
+    let (root, dirs) = linked_hooks("../..", |_| {});
+    assert!(
+        dirs.iter().all(|d| d.starts_with(&root) && *d != root),
+        "{dirs:?}"
     );
+
+    let (root, dirs) = linked_hooks("..", |_| {});
+    assert!(!dirs.contains(&root), "{dirs:?}");
+    assert!(dirs.contains(&root.join("pre-commit")), "{dirs:?}");
+}
+
+/// A target the profile cannot name does not stop the launch.
+#[cfg(target_os = "macos")]
+#[test]
+fn repo_hooks_dirs_leaves_out_a_linked_directory_it_cannot_name() {
+    let (_, dirs) = linked_hooks("../a(b)", |r| {
+        std::fs::create_dir(r.join("a(b)")).unwrap();
+    });
+    assert!(
+        dirs.iter().all(|d| !d.to_string_lossy().contains('(')),
+        "{dirs:?}"
+    );
+}
+
+/// The hooks of the repository around a project that is one of its folders,
+/// of a nested repository, and of a linked worktree.
+#[cfg(target_os = "macos")]
+#[test]
+fn repo_hooks_dirs_follows_linked_hooks_of_every_repository() {
+    use std::os::unix::fs::symlink;
+    let repo = common::temp_repo("navikt/cplt-hooks-around");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        assert!(git_cmd(dir).args(args).status().unwrap().success());
+    };
+    let relink = |git_dir: &std::path::Path, target: PathBuf| {
+        std::fs::remove_dir_all(git_dir.join("hooks")).ok();
+        symlink(target, git_dir.join("hooks")).unwrap();
+    };
+    let sub = root.join("sub");
+    std::fs::create_dir_all(sub.join("inner")).unwrap();
+    relink(&root.join(".git"), sub.join("outer-hooks"));
+    run(
+        &sub.join("inner"),
+        &["init", "-q", "--separate-git-dir=../inner.git"],
+    );
+    relink(&sub.join("inner.git"), sub.join("inner-hooks"));
+    let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&sub));
+    for name in ["outer-hooks", "inner-hooks"] {
+        assert!(dirs.contains(&sub.join(name)), "{name}: {dirs:?}");
+    }
+
+    // git does not take an empty `.git` for a repository.
+    std::fs::create_dir(sub.join(".git")).unwrap();
+    let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&sub));
+    assert!(dirs.contains(&sub.join("outer-hooks")), "{dirs:?}");
+    std::fs::remove_dir(sub.join(".git")).unwrap();
+
+    let id = ["-c", "user.name=e", "-c", "user.email=e@example.com"];
+    run(
+        &root,
+        &[&id[..], &["commit", "-q", "--allow-empty", "-m", "i"]].concat(),
+    );
+    run(&root, &["worktree", "add", "-q", "wt"]);
+    let wt = root.join("wt");
+    let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&wt));
+    assert!(dirs.contains(&sub.join("outer-hooks")), "{dirs:?}");
+
+    // `core.hooksPath` through links in the shared git directory.
+    symlink(wt.join("h"), root.join(".git/m1")).unwrap();
+    symlink("m1", root.join(".git/m2")).unwrap();
+    set_hooks_path(&wt, root.join(".git/m2").to_str().unwrap());
+    let (dirs, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&wt));
+    for path in [".git/m1", ".git/m2", "wt/h"] {
+        assert!(dirs.contains(&root.join(path)), "{path}: {dirs:?}");
+    }
+}
+
+/// Every link in a `core.hooksPath` chain is listed, not only the first.
+#[cfg(target_os = "macos")]
+#[test]
+fn repo_hooks_dirs_lists_each_link_of_a_core_hooks_path_chain() {
+    use std::os::unix::fs::symlink;
+    let repo = common::temp_repo("navikt/cplt-hooks-chain");
+    let root = std::fs::canonicalize(repo.path()).unwrap();
+    std::fs::create_dir_all(root.join("real")).unwrap();
+    symlink("real", root.join("mid")).unwrap();
+    symlink("mid", root.join("first")).unwrap();
+    set_hooks_path(&root, "first");
+    let (dirs, problems, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&root));
+    assert!(problems.is_empty(), "{problems:?}");
+    for name in ["first", "mid", "real"] {
+        assert!(dirs.contains(&root.join(name)), "{name}: {dirs:?}");
+    }
 }
 
 /// A value git would use with surrounding whitespace is refused, not trimmed.

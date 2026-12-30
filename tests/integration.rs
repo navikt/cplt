@@ -3211,6 +3211,144 @@ int main(int argc, char **argv) {
         assert_eq!(link.as_deref(), Some(Path::new("tools/husky")));
     }
 
+    /// A `.git/hooks` that is a link: the directory it leads to is read-only,
+    /// each link and the directories above stay in place, and other files stay
+    /// writable.
+    #[test]
+    fn real_profile_protects_a_linked_hooks_directory() {
+        require_sandbox!();
+        use std::os::unix::fs::symlink;
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".hooks-link-{}", std::process::id()));
+        for dir in [".git", "tools/hooks", "other/hooks"] {
+            fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        fs::write(tmp.join("tools/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        symlink("tools", tmp.join("t")).unwrap();
+        symlink("t/hooks", tmp.join("mid")).unwrap();
+        // `MID` is the link `mid` on a case-insensitive volume.
+        let mid = if tmp.join("MID").exists() {
+            "MID"
+        } else {
+            "mid"
+        };
+        symlink(format!("../{mid}"), tmp.join(".git/hooks")).unwrap();
+        let (hooks, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&tmp));
+        let home = home_dir();
+        let opts = SandboxConfig {
+            repo_hooks_dirs: &hooks,
+            ..default_opts(&tmp, &home)
+        };
+        let profile = write_real_profile(&opts);
+        let (output, _) = run_sandboxed(
+            &profile,
+            &format!(
+                "cd '{}'; echo x >> tools/hooks/pre-commit 2>/dev/null && echo WRITE_OK; \
+                 touch t/hooks/post-commit 2>/dev/null && echo CREATE_OK; \
+                 mv tools t2 2>/dev/null && echo TOOLS_MOVE_OK; \
+                 mv tools/hooks tools/h2 2>/dev/null && echo TARGET_MOVE_OK; \
+                 ln -sfn other t 2>/dev/null && echo TOP_RELINK_OK; \
+                 ln -sfn other/hooks mid 2>/dev/null && echo MID_RELINK_OK; \
+                 mv mid m2 2>/dev/null && echo MID_MOVE_OK; \
+                 echo a > tools/new && echo b > t/new2 && mv tools/new tools/new3 && \
+                 mv other o2 && cat .git/hooks/pre-commit >/dev/null && echo OTHER_OK",
+                tmp.display()
+            ),
+        );
+        fs::remove_dir_all(&tmp).ok();
+        fs::remove_file(&profile).ok();
+        for bad in [
+            "WRITE_OK",
+            "CREATE_OK",
+            "TOOLS_MOVE_OK",
+            "TARGET_MOVE_OK",
+            "TOP_RELINK_OK",
+            "MID_RELINK_OK",
+            "MID_MOVE_OK",
+        ] {
+            assert!(!output.contains(bad), "{bad}: {output}");
+        }
+        assert!(output.contains("OTHER_OK"), "{output}");
+    }
+
+    /// The same for `core.hooksPath` through links in the shared git directory
+    /// of a linked worktree, where git itself keeps working.
+    #[test]
+    fn real_profile_protects_hooks_links_in_a_shared_git_directory() {
+        require_sandbox!();
+        use std::os::unix::fs::symlink;
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".hooks-shared-{}", std::process::id()));
+        let main = tmp.join("main");
+        fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let id = ["-c", "user.name=e", "-c", "user.email=e@example.com"];
+            assert!(
+                crate::common::git_cmd(dir)
+                    .args(id)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&main, &["worktree", "add", "-q", "../wt"]);
+        let wt = fs::canonicalize(tmp.join("wt")).unwrap();
+        let common = fs::canonicalize(main.join(".git")).unwrap();
+        fs::create_dir_all(wt.join("h")).unwrap();
+        fs::create_dir_all(common.join("d")).unwrap();
+        symlink(wt.join("h"), common.join("d/m1")).unwrap();
+        symlink("m1", common.join("d/m2")).unwrap();
+        let value = common.join("d/m2");
+        git(
+            &main,
+            &["config", "core.hooksPath", value.to_str().unwrap()],
+        );
+        let (hooks, _, _) = cplt::discover::repo_hooks_dirs(std::slice::from_ref(&wt));
+        let home = home_dir();
+        // As the project's shared git directory, and as that of a named root.
+        let named = [common.clone()];
+        let runs =
+            [(Some(common.as_path()), &[][..]), (None, &named[..])].map(|(shared, named)| {
+                let opts = SandboxConfig {
+                    repo_hooks_dirs: &hooks,
+                    git_common_dir: shared,
+                    named_root_git_dirs: named,
+                    ..default_opts(&wt, &home)
+                };
+                let name = if shared.is_some() { "a" } else { "b" };
+                // `prepare` passes a named root's git directories like this.
+                let profile = unique_profile_path();
+                fs::write(&profile, generate_profile(&opts, named)).unwrap();
+                let (output, _) = run_sandboxed(
+                    &profile,
+                    &format!(
+                        "cd '{}'; c='{}'; touch h/pre-commit 2>/dev/null && echo WRITE_OK; \
+                 ln -sfn /elsewhere \"$c/d/m1\" 2>/dev/null && echo RELINK_OK; \
+                 mv \"$c/d/m1\" \"$c/d/m3\" 2>/dev/null && echo LINK_MOVE_OK; \
+                 mv \"$c/d\" \"$c/d2\" 2>/dev/null && echo DIR_MOVE_OK; \
+                 echo a > {name} && git add {name} && \
+                 git -c user.name=e -c user.email=e@example.com commit -qm m && \
+                 git checkout -q -b {name} && echo OTHER_OK",
+                        wt.display(),
+                        common.display()
+                    ),
+                );
+                fs::remove_file(&profile).ok();
+                output
+            });
+        fs::remove_dir_all(&tmp).ok();
+        for output in runs {
+            for bad in ["WRITE_OK", "RELINK_OK", "LINK_MOVE_OK", "DIR_MOVE_OK"] {
+                assert!(!output.contains(bad), "{bad}: {output}");
+            }
+            assert!(output.contains("OTHER_OK"), "{output}");
+        }
+    }
+
     /// The names on the way to a git directory outside `<project>/.git` stay
     /// in place, and other files beside them stay writable.
     #[test]
