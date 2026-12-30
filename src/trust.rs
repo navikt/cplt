@@ -180,15 +180,20 @@ pub struct PinnedDeny {
     pub pins: DenyPins,
 }
 
-/// Whether `deny.env` may name `var` in a record. A cplt-injected hardening
-/// variable is refused: denying it would remove a protection, and a record
-/// would keep that removal after the commit that asked for it is reverted.
+/// Whether `deny.env` may name `var` in a record. A variable cplt sets is
+/// recorded only to keep the user's own value out ([`RecordedDeny::apply`]).
+/// The hardening variables are refused, and so are the ones the sandbox rules
+/// follow. An older cplt may have recorded one, so every reader of a record
+/// filters with this too.
 #[must_use]
 pub fn deny_env_recordable(var: &str) -> bool {
-    !crate::sandbox::HARDENING_ENV_VARS
-        .iter()
-        .any(|h| h.name == var)
-        && !var.starts_with("__CPLT_")
+    use crate::repo_config::{drops_user_value, is_cplt_set_env};
+    !is_cplt_set_env(var)
+        || drops_user_value(var)
+            // yarn 1's counterpart of the hardening variables.
+            && var != "YARN_IGNORE_SCRIPTS"
+            && !var.starts_with("__CPLT_")
+            && !crate::sandbox::HARDENING_ENV_VARS.iter().any(|h| h.name == var)
 }
 
 /// The pin [`AcceptedProposals::deny_targets`] stores for a deny path that
@@ -402,10 +407,12 @@ impl RecordedDeny {
     }
 
     /// Compare against the actual policy and apply the same targets we checked.
+    /// For a variable cplt sets, only the user's own value is dropped.
     pub fn apply(&self, resolved: &mut crate::config::Resolved) -> ApprovedDeny {
-        let missing = self
-            .targets
-            .missing(&resolved.deny_paths, &resolved.deny_env);
+        let missing = self.targets.missing(
+            &resolved.deny_paths,
+            &[&resolved.deny_env[..], &resolved.drop_user_env].concat(),
+        );
         let lapsed = ApprovedDeny {
             paths: missing.spellings(),
             env: missing.env.clone(),
@@ -414,7 +421,12 @@ impl RecordedDeny {
             resolved
                 .deny_paths
                 .extend(missing.paths.into_iter().map(|(_, target)| target));
-            resolved.deny_env.extend(lapsed.env.iter().cloned());
+            let (own, denied): (Vec<_>, Vec<_>) = missing
+                .env
+                .into_iter()
+                .partition(|v| crate::repo_config::is_cplt_set_env(v));
+            resolved.drop_user_env.extend(own);
+            resolved.deny_env.extend(denied);
             resolved.deny_env.sort_unstable();
             resolved.deny_env.dedup();
         }
@@ -1056,8 +1068,6 @@ pub struct Recorded {
     /// The entry for this origin belongs to the checkout at this path, so
     /// nothing was written and its restrictions do not apply here.
     pub foreign: Option<String>,
-    /// `deny.env` names not recorded because they clear cplt's hardening.
-    pub refused_env: Vec<String>,
     /// Entries not recorded because the record is full.
     pub over_limit: usize,
 }
@@ -1077,13 +1087,7 @@ pub fn record_deny(
 ) -> Result<Recorded, String> {
     let mut out = Recorded::default();
     let mut add = ApprovedDeny::of(deny);
-    add.env.retain(|v| {
-        let ok = deny_env_recordable(v);
-        if !ok {
-            out.refused_env.push(v.clone());
-        }
-        ok
-    });
+    add.env.retain(|v| deny_env_recordable(v));
     // Union with nothing changes nothing: no lock, no write.
     if add.is_empty() {
         return Ok(out);
@@ -2101,7 +2105,23 @@ mod tests {
             Some(PathBuf::from("/w/a"))
         );
         assert!(!deny_env_recordable("npm_config_ignore_scripts"));
+        assert!(!deny_env_recordable("YARN_IGNORE_SCRIPTS"));
         assert!(deny_env_recordable("MY_SECRET"));
+    }
+
+    /// A variable cplt sets is recorded only where the launch would drop the
+    /// user's own value of it, and never when it is a hardening variable.
+    #[test]
+    fn a_record_holds_the_cplt_variables_whose_user_value_is_dropped() {
+        for v in ["JAVA_TOOL_OPTIONS", "GRADLE_OPTS", "TMPDIR"] {
+            assert!(deny_env_recordable(v), "{v}");
+        }
+        for v in ["CLAUDE_CONFIG_DIR", "GOCACHE", "__CPLT_X"] {
+            assert!(!deny_env_recordable(v), "{v}");
+        }
+        for h in crate::sandbox::HARDENING_ENV_VARS {
+            assert!(!deny_env_recordable(h.name), "{}", h.name);
+        }
     }
 
     /// #977: a sibling checkout is found by name; the project is not its own.

@@ -1621,6 +1621,9 @@ pub fn git_hooks_path(home_dir: &Path) -> Option<PathBuf> {
 /// a repository below it may not have been probed; the caller warns.
 /// The second list names each root whose config could not be read in time;
 /// the caller warns with it rather than launching unannounced.
+///
+/// The repositories above a root count too, whether or not the root has its
+/// own. Those only ever warn: a launch must not depend on them.
 pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
     let mut dirs = Vec::new();
     let mut problems = Vec::new();
@@ -1630,68 +1633,19 @@ pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
         crate::sandbox::repo_walk(&top, 3, crate::sandbox::has_dot_git_or_is_bare, None);
     let mut all: Vec<PathBuf> = roots.to_vec();
     all.extend(nested.into_iter().filter(|n| !roots.contains(n)));
-    for root in all.iter().filter(|r| r.is_dir()) {
-        let shown = crate::audit::escape_path(&root.to_string_lossy());
-        let args = [
-            "config",
-            "-z",
-            "--show-scope",
-            "--includes",
-            "--path",
-            "--get-all",
-            "core.hooksPath",
-        ];
-        let out = match crate::git::try_output(root, &args) {
-            Ok(out) => out,
-            Err(crate::git::GitOutputError::Io(e)) => {
-                problems.push(format!("{shown}: {e}"));
-                continue;
-            }
-            Err(_) => continue,
-        };
-        // `-z`: scope NUL value NUL, repeated. Not trimmed: the value is used
-        // exactly as git will use it, or refused.
-        let text = String::from_utf8_lossy(&out.stdout);
-        let fields: Vec<&str> = text.split('\0').collect();
-        let scoped: Vec<&[&str]> = fields
-            .chunks_exact(2)
-            .filter(|kv| kv[0] != "command")
-            .collect();
-        let mut values: Vec<String> = scoped.last().map(|kv| kv[1].into()).into_iter().collect();
-        // git skips the repository's own config, without an error, when it
-        // cannot read the repository.
-        if !scoped
-            .iter()
-            .any(|kv| matches!(kv[0], "local" | "worktree"))
-        {
-            match hooks_paths_on_disk(root) {
-                Ok((found, warnings)) => {
-                    values.extend(found);
-                    for w in &warnings {
-                        crate::ui::warn(w);
-                    }
-                }
-                Err(e) => problems.push(format!("{shown}: {e}")),
-            }
+    // Linux refuses a linked hooks directory itself (`symlinked_overlays`).
+    let follow_links = cfg!(target_os = "macos");
+    if follow_links {
+        for (hooks, git_dir) in linked_git_hooks(&all) {
+            let mut within = top.clone();
+            within.push(&git_dir);
+            push_linked_hooks(&mut dirs, &hooks, &within);
         }
-        for raw in values.iter().filter(|raw| !raw.is_empty()) {
-            if raw.trim() != raw || raw.chars().any(char::is_control) {
-                problems.push(format!(
-                    "{shown}: the value has surrounding whitespace or control characters"
-                ));
-                continue;
-            }
-            let raw = Path::new(raw);
-            let dir = if raw.is_absolute() {
-                raw.to_path_buf()
-            } else if root.join(".git").symlink_metadata().is_ok() {
-                root.join(raw)
-            } else {
-                match crate::git::project_root(root) {
-                    Ok(top) => top.join(raw),
-                    Err(_) => root.join(raw),
-                }
-            };
+    }
+    for root in all.iter().filter(|r| r.is_dir()) {
+        let (configured, unread) = configured_hooks_dirs(root);
+        problems.extend(unread);
+        for dir in configured {
             // Both spellings: the configured path, so a symlink on it cannot be
             // swapped, and the directory it resolves to.
             let lexical = lexical_normalize(&dir);
@@ -1701,9 +1655,233 @@ pub fn repo_hooks_dirs(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>, bool) {
                     dirs.push(d);
                 }
             }
+            if follow_links {
+                push_linked_hooks(&mut dirs, &dir, &top);
+            }
+        }
+    }
+    for root in surrounding_repositories(&all) {
+        let (configured, unread) = configured_hooks_dirs(root);
+        for problem in unread {
+            crate::ui::warn(&format!(
+                "could not read core.hooksPath in {problem}, so the hooks directory that \
+                 surrounding repository uses is not write-protected this session"
+            ));
+        }
+        for dir in configured {
+            if follow_links {
+                push_linked_hooks(&mut dirs, &dir, &top);
+            } else if let Some(w) = push_mountable_hooks(&mut dirs, &dir, &top) {
+                crate::ui::warn(&w);
+            }
         }
     }
     (dirs, problems, truncated)
+}
+
+/// The repositories in the directories above `roots`. git only answers for
+/// the nearest repository, but hooks also run when the user works in one
+/// further out. Up to the filesystem root, as [`linked_git_hooks`]: without a
+/// repository a directory costs a few `lstat` calls. A home directory that is
+/// a repository counts. `GIT_CEILING_DIRECTORIES` does not: it limits where git
+/// searches from here, not which repositories the user works in.
+fn surrounding_repositories(roots: &[PathBuf]) -> Vec<&Path> {
+    let mut seen: std::collections::HashSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    roots
+        .iter()
+        .flat_map(|r| r.ancestors().skip(1))
+        .filter(|d| seen.insert(d) && crate::sandbox::has_dot_git_or_is_bare(d))
+        .collect()
+}
+
+/// Add the hooks directory of a surrounding repository where protection is a
+/// bind mount (Linux). Returns a warning for what a mount cannot hold, since
+/// the launch works without it.
+fn push_mountable_hooks(dirs: &mut Vec<PathBuf>, hooks: &Path, within: &[&Path]) -> Option<String> {
+    let inside = |p: &Path| within.iter().any(|r| p.starts_with(r) && p != *r);
+    let target = crate::config::canonicalize_deepest(&lexical_normalize(hooks));
+    let holds_root = within.iter().any(|r| r.starts_with(&target));
+    let named = crate::sandbox::validate_sbpl_path(&target).is_ok();
+    let shown = crate::audit::escape_path(&hooks.to_string_lossy());
+    if named && !holds_root && !dirs.contains(&target) {
+        dirs.push(target.clone());
+    }
+    if within.contains(&target.as_path()) || (inside(&target) && !named) {
+        return Some(format!(
+            "the git hooks directory {shown} of a surrounding repository is not write-protected \
+             this session: it is a whole writable directory, or its path has ( ) \" ; or \\. \
+             Point core.hooksPath at a separate directory."
+        ));
+    }
+    crate::sandbox::resolution_entries(hooks)
+        .iter()
+        .any(|entry| entry.is_symlink() && inside(entry))
+        .then(|| {
+            format!(
+                "the git hooks directory {shown} of a surrounding repository is reached through \
+                 a symlink the session can replace. Point core.hooksPath at the real directory."
+            )
+        })
+}
+
+/// Each `core.hooksPath` directory in effect for the repository `root` is in,
+/// as configured, and why a value could not be read or used.
+fn configured_hooks_dirs(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut dirs, mut problems) = (Vec::new(), Vec::new());
+    let shown = crate::audit::escape_path(&root.to_string_lossy());
+    let args = [
+        "config",
+        "-z",
+        "--show-scope",
+        "--includes",
+        "--path",
+        "--get-all",
+        "core.hooksPath",
+    ];
+    let out = match crate::git::try_output(root, &args) {
+        Ok(out) => out,
+        Err(crate::git::GitOutputError::Io(e)) => {
+            return (dirs, vec![format!("{shown}: {e}")]);
+        }
+        Err(_) => return (dirs, problems),
+    };
+    // `-z`: scope NUL value NUL, repeated. Not trimmed: the value is used
+    // exactly as git will use it, or refused.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<&str> = text.split('\0').collect();
+    let scoped: Vec<&[&str]> = fields
+        .chunks_exact(2)
+        .filter(|kv| kv[0] != "command")
+        .collect();
+    let mut values: Vec<String> = scoped.last().map(|kv| kv[1].into()).into_iter().collect();
+    // git skips the repository's own config, without an error, when it
+    // cannot read the repository.
+    if !scoped
+        .iter()
+        .any(|kv| matches!(kv[0], "local" | "worktree"))
+    {
+        match hooks_paths_on_disk(root) {
+            Ok((found, warnings)) => {
+                values.extend(found);
+                for w in &warnings {
+                    crate::ui::warn(w);
+                }
+            }
+            Err(e) => problems.push(format!("{shown}: {e}")),
+        }
+    }
+    for raw in values.iter().filter(|raw| !raw.is_empty()) {
+        if raw.trim() != raw || raw.chars().any(char::is_control) {
+            problems.push(format!(
+                "{shown}: the value has surrounding whitespace or control characters"
+            ));
+            continue;
+        }
+        let raw = Path::new(raw);
+        dirs.push(if raw.is_absolute() {
+            raw.to_path_buf()
+        } else if root.join(".git").symlink_metadata().is_ok() {
+            root.join(raw)
+        } else {
+            match crate::git::project_root(root) {
+                Ok(top) => top.join(raw),
+                Err(_) => root.join(raw),
+            }
+        });
+    }
+    (dirs, problems)
+}
+
+/// The names git runs as hooks (githooks(5)). Used only where a hooks
+/// directory is too broad to deny as a whole.
+const GIT_HOOK_NAMES: &[&str] = &[
+    "applypatch-msg",
+    "commit-msg",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "p4-prepare-changelist",
+    "post-applypatch",
+    "post-checkout",
+    "post-commit",
+    "post-index-change",
+    "post-merge",
+    "post-receive",
+    "post-rewrite",
+    "post-update",
+    "pre-applypatch",
+    "pre-auto-gc",
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "pre-rebase",
+    "pre-receive",
+    "prepare-commit-msg",
+    "proc-receive",
+    "push-to-checkout",
+    "reference-transaction",
+    "sendemail-validate",
+    "update",
+];
+
+/// Each `<gitdir>/hooks` that is a symlink, with its git directory, for every
+/// root and every directory above one. Not only the nearest: git skips a `.git`
+/// it does not accept as a repository and searches on.
+fn linked_git_hooks(roots: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let above = roots.iter().flat_map(|r| r.ancestors());
+    for git_dir in above.filter(|d| seen.insert(*d)).flat_map(git_dirs_on_disk) {
+        let hooks = git_dir.join("hooks");
+        if hooks.is_symlink() && !found.iter().any(|(h, _)| *h == hooks) {
+            found.push((hooks, git_dir));
+        }
+    }
+    found
+}
+
+/// Add what the hooks directory `hooks` leads to: each symlink on the way,
+/// wherever it is, so none can be re-pointed, and the directory at the end,
+/// which may not exist yet. A directory that holds one of `within` cannot be
+/// denied as a whole without stopping all work there, so its hook files are.
+/// A path no rule can name is left out with a warning: the launch works
+/// without it today.
+fn push_linked_hooks(dirs: &mut Vec<PathBuf>, hooks: &Path, within: &[&Path]) {
+    let inside = |p: &Path| within.iter().any(|r| p.starts_with(r) && p != *r);
+    let mut wanted: Vec<PathBuf> = crate::sandbox::resolution_entries(hooks)
+        .iter()
+        .filter(|entry| entry.is_symlink())
+        .filter_map(|link| {
+            let parent = crate::config::canonicalize_deepest(link.parent()?);
+            Some(parent.join(link.file_name()?))
+        })
+        .collect();
+    let target = crate::config::canonicalize_deepest(hooks);
+    if within.iter().any(|r| r.starts_with(&target)) {
+        wanted.extend(
+            GIT_HOOK_NAMES
+                .iter()
+                .map(|name| target.join(name))
+                .filter(|file| inside(file)),
+        );
+    } else {
+        wanted.push(target);
+    }
+    for path in wanted {
+        if dirs.contains(&path) {
+            continue;
+        }
+        if crate::sandbox::validate_sbpl_path(&path).is_err() {
+            crate::ui::warn(&format!(
+                "the git hooks directory {} is not write-protected this session: the sandbox \
+                 profile cannot name that path. Rename it to a path without ( ) \" ; or \\.",
+                crate::audit::escape_path(&path.to_string_lossy())
+            ));
+            continue;
+        }
+        dirs.push(path);
+    }
 }
 
 /// `core.hooksPath` as the config files of `root`'s own git directories set
@@ -1977,7 +2155,7 @@ pub fn git_dir_spellings(root: &Path) -> Vec<PathBuf> {
 }
 
 /// `<main>` when `git_dir` is `<main>/worktrees/<name>`.
-fn worktree_main(git_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn worktree_main(git_dir: &Path) -> Option<PathBuf> {
     let main = git_dir.parent().filter(|p| p.ends_with("worktrees"))?;
     main.parent()
         .filter(|m| has_git_dir_layout(m))
@@ -4222,6 +4400,34 @@ mod wsl_tool_report_tests {
                 assert_eq!(git_dirs_on_disk(&plain), Vec::<PathBuf>::new());
             }
         });
+    }
+
+    /// A mount holds the directory a link leads to, not the link, so only the
+    /// directory is listed: a listed link would refuse the launch.
+    #[test]
+    fn mountable_hooks_leave_out_what_a_mount_cannot_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("real/hooks")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+        let push = |hooks: PathBuf| {
+            let mut dirs = Vec::new();
+            let warning = push_mountable_hooks(&mut dirs, &hooks, &[&root]);
+            (dirs, warning.unwrap_or_default())
+        };
+        let hooks = root.join("real/hooks");
+        assert_eq!(push(hooks.clone()), (vec![hooks.clone()], String::new()));
+        let (dirs, warning) = push(root.join("link/hooks"));
+        assert_eq!(dirs, [hooks]);
+        assert!(warning.contains("symlink"), "{warning}");
+        for whole_or_unnameable in [root.clone(), root.join("a(b)")] {
+            let (dirs, warning) = push(whole_or_unnameable);
+            assert!(dirs.is_empty(), "{dirs:?}");
+            assert!(warning.contains("not write-protected"), "{warning}");
+        }
+        // Above the root nothing is writable, so there is nothing to say.
+        let above = root.parent().unwrap().to_path_buf();
+        assert_eq!(push(above), (vec![], String::new()));
     }
 
     /// git ignores the config of a repository it cannot read, so the hooks

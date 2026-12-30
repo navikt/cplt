@@ -34,6 +34,7 @@ use crate::ui;
 #[cfg(target_os = "linux")]
 #[path = "sandbox_bubblewrap.rs"]
 mod bubblewrap;
+pub(crate) use policy::SCRATCH_DIR_ENV_VARS;
 /// The bounded nested-repository walk, shared with the session-end `.git`
 /// check in `audit` (#576) so both look at the same set.
 pub(crate) use policy::{NESTED_SCAN_LIMIT, WalkExtras, has_dot_git_or_is_bare, repo_walk};
@@ -64,7 +65,13 @@ pub(crate) mod bubblewrap_probe {
         grants: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> Result<(), String> {
         let git_dirs = super::launch_git_dirs(config)?;
+        if let Some(e) = super::git_dir_link_refusal(config) {
+            return Err(e);
+        }
         let plan = super::bwrap_plan(config, &git_dirs, grants, &std::cell::OnceCell::new(), true);
+        if let Some(e) = plan.refusal {
+            return Err(e);
+        }
         super::bubblewrap::build_wrapper(
             &plan.policy,
             super::bubblewrap::Overlays {
@@ -163,8 +170,8 @@ pub use policy::{
     cypress_runtime_intent, dir_overlaps_credentials, ensure_split_tool_dirs, env_dir_move_fix,
     env_tool_dir_allowed, env_tool_dir_hint_ok, env_tool_path_protected,
     env_tool_path_readonly_host, env_tool_temp_roots, exec_write_conflicts,
-    first_party_read_target, gradle_loopback_hint, grant_is_refused, home_config_link_targets,
-    home_tool_dirs, host_persistence_candidates, host_persistence_grant,
+    first_party_read_target, gradle_home_writable_warning, gradle_loopback_hint, grant_is_refused,
+    home_config_link_targets, home_tool_dirs, host_persistence_candidates, host_persistence_grant,
     host_tool_ro_overlay_links, host_tool_ro_overlays, host_tool_ro_overlays_unenforced_warning,
     linux_docker_socket_paths, linux_rootless_socket_paths, linux_runtime_dirs,
     mise_ro_protect_paths, missing_split_tool_dirs, missing_wrapper_dist_hint, nested_alternation,
@@ -371,6 +378,10 @@ pub struct SandboxConfig<'a> {
     /// `sandbox.allow_copilot_host_persistence` (#906): keep
     /// [`crate::agent::COPILOT_PERSISTENCE_OPT_OUT`] writable.
     pub allow_copilot_host_persistence: bool,
+    /// The [`Agent::host_persistence_denies`] entries this launch leaves out
+    /// ([`crate::agent::antigravity_persistence_skip`]). Read once, so every
+    /// use of this config agrees.
+    pub persistence_skip: &'static [&'static str],
     /// `sandbox.mask_missing_deny_paths`: on Linux, mask a missing
     /// host-persistence directory with an empty read-only mount.
     pub mask_missing_deny_paths: bool,
@@ -492,6 +503,9 @@ pub struct PreparedSandbox {
     pub(crate) open_url_hosts: Vec<String>,
     /// Set on the child last, after the sandbox environment (OpenCode v2, #710).
     extra_env: Vec<(String, String)>,
+    /// Variables whose user value never reaches the child; what cplt sets
+    /// does. Set with [`Self::set_drop_user_env`].
+    drop_user_env: Vec<String>,
     /// An OpenCode v2 session (#710): no gh handover via OPENCODE_AUTH_CONTENT.
     opencode_v2: bool,
     /// The rules `precomputed` was built from, kept so an OpenCode v2 session
@@ -629,6 +643,11 @@ impl PreparedSandbox {
     /// Set `vars` on the child last, after the sandbox environment (#732).
     pub fn add_env(&mut self, vars: impl IntoIterator<Item = (String, String)>) {
         self.extra_env.extend(vars);
+    }
+
+    /// Keep the user's own value of `names` from the child.
+    pub fn set_drop_user_env(&mut self, names: &[String]) {
+        self.drop_user_env = names.to_vec();
     }
 
     /// Name the broker socket to the child as `CPLT_WORKTREE_SOCKET`. Only
@@ -4133,6 +4152,7 @@ fn prepare_impl(
         push_hint: None,
         open_url_hosts: Vec::new(),
         extra_env: Vec::new(),
+        drop_user_env: Vec::new(),
         opencode_v2: false,
     })
 }
@@ -4303,6 +4323,8 @@ fn mcp_wrapper(
     let plan = bwrap_plan(config, &git_dirs, &grants, &base, create_mask_placeholder);
     let wrapper = if config.use_bubblewrap == Some(false) {
         Err("it is turned off".to_string())
+    } else if let Some(e) = &plan.refusal {
+        Err(e.clone())
     } else {
         bubblewrap::build_wrapper(
             &plan.policy,
@@ -4712,16 +4734,19 @@ fn all_git_dirs<'a>(write_roots: &'a [&'a Path], git_dirs: &'a [&'a Path]) -> Ve
 /// directory (`<gitdir>/worktrees/<name>`) under `write_roots` and `git_dirs`
 /// that must be rename-pinned when `allow_git_config_write` is false (#386).
 #[cfg(any(target_os = "linux", test))]
-fn linked_worktree_pin_paths(write_roots: &[&Path], git_dirs: &[&Path]) -> Vec<PathBuf> {
+fn linked_worktree_pin_paths(
+    write_roots: &[&Path],
+    git_dirs: &[&Path],
+) -> Result<Vec<PathBuf>, String> {
     let mut pins = Vec::new();
     for dir in all_git_dirs(write_roots, git_dirs) {
-        let linked = linked_worktree_dirs(&dir);
+        let linked = linked_worktree_dirs(&dir)?;
         if !linked.is_empty() {
             pins.push(dir.join("worktrees"));
         }
         pins.extend(linked);
     }
-    pins
+    Ok(pins)
 }
 
 /// Paths bind-mounted read-write onto themselves so they become mountpoints and
@@ -4731,7 +4756,7 @@ fn pin_paths(
     config: &SandboxConfig,
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     let (mut write_roots, git_dirs) = git_roots(config, extra_git_dirs);
     // A nested repository is pinned exactly as a root is. Without this the
     // read-only binds on its `.git/hooks` and `.claude/settings.json` are
@@ -4744,7 +4769,7 @@ fn pin_paths(
     // in `ro_protect_paths` (`.husky` above `.husky/_`).
     pins.extend(repo_hooks_ancestors(config.repo_hooks_dirs, &write_roots));
     // The directories a git directory is reached through. A mount cannot pin a
-    // symlink, so only real directories; `prepare_impl` warns about the rest.
+    // symlink, so only real directories; see `git_dir_link_refusal`.
     pins.extend(
         git_dir_path_pins(config, extra_git_dirs)
             .into_iter()
@@ -4752,7 +4777,7 @@ fn pin_paths(
     );
     // #386: the ancestors of the `config.worktree` binds in `ro_protect_paths`.
     if !config.allow_git_config_write {
-        pins.extend(linked_worktree_pin_paths(&write_roots, &git_dirs));
+        pins.extend(linked_worktree_pin_paths(&write_roots, &git_dirs)?);
     }
     // GHSA-8qmv-wxp3-526v, Linux half. A read-only bind pins a path's content,
     // not its name: `~/.cache/copilot` sits inside the writable `~/.cache`
@@ -4813,7 +4838,7 @@ fn pin_paths(
     ));
     pins.sort();
     pins.dedup();
-    pins
+    Ok(pins)
 }
 
 /// The refusal when `.git/config` must be read-only but bubblewrap does not
@@ -4824,16 +4849,238 @@ const GIT_CONFIG_NEEDS_BWRAP: &str = "sandbox.allow_git_config_write = false nee
      `cplt doctor` to see why, or run `cplt config set sandbox.allow_git_config_write \
      true` to let the agent write .git/config.";
 
+/// The refusal when `.git/config` must be read-only and a symlink below a
+/// writable root is on the way to the git directory: a mount cannot hold a
+/// link in place, so the binds would protect a directory git no longer uses
+/// once the link is replaced. With the key on, `.git/config` is writable
+/// anyway and the launch goes on.
+#[cfg(target_os = "linux")]
+fn git_dir_link_refusal(config: &SandboxConfig) -> Option<String> {
+    if config.allow_git_config_write || config.use_bubblewrap == Some(false) {
+        return None;
+    }
+    let mut roots: Vec<&Path> = placeholder_roots(config);
+    let entries = git_dir_entries(&roots);
+    roots.extend(config.git_common_dir);
+    let link = entries
+        .into_iter()
+        .find(|e| e.is_symlink() && roots.iter().any(|r| e.starts_with(r) && e != r))?;
+    let shown = |p: &Path| crate::audit::escape_path(&p.to_string_lossy());
+    let fix = if link.ends_with(".git") {
+        format!(
+            "Replace the link with a regular file named .git that holds the line \
+             `gitdir: {}`.",
+            shown(&crate::config::canonicalize_deepest(&link))
+        )
+    } else {
+        format!(
+            "Change the .git file (or the commondir file in the git directory) to name \
+             the real path, which goes through {}, or replace the link with that \
+             directory.",
+            shown(&crate::config::canonicalize_deepest(&link))
+        )
+    };
+    Some(format!(
+        "{} is a symbolic link on the way to a git directory. Bubblewrap cannot keep a \
+         link in place, so it cannot make the git config behind it read-only as \
+         sandbox.allow_git_config_write = false asks. {fix} To start without this \
+         protection, run `cplt config set sandbox.allow_git_config_write true`.",
+        shown(&link)
+    ))
+}
+
+/// Open `dir` with no symlink followed below the outermost of `roots` that
+/// holds it. The way to that root is outside what a session can write.
+#[cfg(target_os = "linux")]
+fn open_below_root(dir: &Path, roots: &[&Path]) -> std::io::Result<std::os::fd::OwnedFd> {
+    let root = roots
+        .iter()
+        .filter(|r| dir.starts_with(r))
+        .min_by_key(|r| r.components().count())
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let below = dir.strip_prefix(root).unwrap_or(Path::new(""));
+    landlock_mod::open_no_symlinks_walk(&root.canonicalize()?.join(below))
+}
+
+/// Why a new `commondir` in `git_dir`, a repository's main git directory, would
+/// change how git treats that repository, or `None` when it would not.
+///
+/// While the file exists git ignores `core.bare` and `core.worktree` in the
+/// `config` beside it, and the reftable ref storage takes the directory for a
+/// linked worktree and cannot commit. git reads the values here, included files
+/// too. It exits 1 for a missing key and also for a file it cannot open, where
+/// only the message on stderr tells them apart. It runs from `/`, so that git
+/// does not open the repository itself and stop at a setting it has.
+#[cfg(any(target_os = "linux", test))]
+fn commondir_changes_git(git_dir: &Path) -> Option<&'static str> {
+    const UNREADABLE: &str = "git could not read its config";
+    let config = git_dir.join("config");
+    let Some(config) = config.to_str() else {
+        return Some(UNREADABLE);
+    };
+    let get = |ty: &str, key: &str| {
+        let args = ["config", "--file", config, "--includes", ty, "--get", key];
+        match crate::git::try_output(Path::new("/"), &args) {
+            Ok(out) if out.stderr.is_empty() && matches!(out.status.code(), Some(0 | 1)) => {
+                let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+                Ok(out.status.success().then_some(value))
+            }
+            _ => Err(UNREADABLE),
+        }
+    };
+    let reason = || {
+        if get("--type=bool", "core.bare")?.is_some_and(|v| v != "false") {
+            return Ok(Some("its config sets core.bare = true"));
+        }
+        if get("--no-type", "core.worktree")?.is_some() {
+            return Ok(Some("its config sets core.worktree"));
+        }
+        if get("--no-type", "extensions.refStorage")?.is_some_and(|v| v != "files") {
+            return Ok(Some("its config sets extensions.refStorage"));
+        }
+        Ok(None)
+    };
+    reason().unwrap_or_else(Some)
+}
+
+/// Create the missing `commondir` of every git directory this launch protects,
+/// and return what was made, or with `inspect_only`, what a launch would make.
+///
+/// git takes `hooks` and `config` from the directory `commondir` names, so with
+/// `sandbox.allow_git_config_write = false` it is bound read-only like them,
+/// and a bind needs a file. The content is what git assumes without one: `.`,
+/// the directory itself, or `../..` for a linked worktree. An empty file or a
+/// `/dev/null` mask would make every git command fail. Where the file would
+/// change the repository ([`commondir_changes_git`]) none is made: the launch
+/// warns and goes on without that bind.
+///
+/// The file stays: another session may have it mounted, and removing it on the
+/// host would drop that session's bind.
+#[cfg(target_os = "linux")]
+fn create_missing_commondir(
+    config: &SandboxConfig,
+    extra_git_dirs: &[PathBuf],
+    nested_repos: &[PathBuf],
+    inspect_only: bool,
+) -> Result<Vec<PathBuf>, String> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (mut made, mut left_out) = (Vec::new(), Vec::new());
+    if config.allow_git_config_write {
+        return Ok(made);
+    }
+    let (mut write_roots, git_dirs) = git_roots(config, extra_git_dirs);
+    write_roots.extend(nested_repos.iter().map(PathBuf::as_path));
+    let main = all_git_dirs(&write_roots, &git_dirs);
+    let mut linked = Vec::new();
+    for dir in &main {
+        linked.extend(linked_worktree_dirs(dir)?);
+    }
+    let roots: Vec<&Path> = write_roots.iter().chain(&git_dirs).copied().collect();
+    for (dir, is_linked) in main
+        .iter()
+        .map(|d| (d.clone(), crate::discover::worktree_main(d).is_some()))
+        .chain(linked.into_iter().map(|d| (d, true)))
+    {
+        let file = dir.join("commondir");
+        let Ok(meta) = dir.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_dir()
+            || made.contains(&file)
+            || left_out.contains(&file)
+            || file.symlink_metadata().is_ok()
+        {
+            continue;
+        }
+        if let Some(why) = (!is_linked).then(|| commondir_changes_git(&dir)).flatten() {
+            ui::warn(&format!(
+                "commondir in the git directory {} is not held this session: {why}, and \
+                 creating the file could change how git treats the repository. The agent \
+                 can create it, and git then takes hooks and config from the directory it \
+                 names.",
+                crate::audit::escape_path(&dir.to_string_lossy())
+            ));
+            left_out.push(file);
+            continue;
+        }
+        if inspect_only {
+            made.push(file);
+            continue;
+        }
+        // Written beside it and moved into place, so git on the host never
+        // reads a partial file, and never over one that appeared meanwhile.
+        let mut mine = true;
+        let result = open_below_root(&dir, &roots).and_then(|opened| {
+            let opened = std::fs::File::from(opened);
+            mine = opened.metadata()?.uid() == unsafe { libc::getuid() };
+            let held = PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()));
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".cplt-commondir-")
+                .permissions(std::fs::Permissions::from_mode(0o666))
+                .tempfile_in(&held)?;
+            tmp.write_all(if is_linked { b"../..\n" } else { b".\n" })?;
+            tmp.persist_noclobber(held.join("commondir"))
+                .map_err(|e| e.error)
+        });
+        match result {
+            Ok(_) => made.push(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => made.push(file),
+            // Nothing in the session can create it either.
+            Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !mine => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not create {}: {e}. git reads it to find its hooks and config, and \
+                     sandbox.allow_git_config_write = false keeps it read-only, which needs \
+                     the file to exist. Make that directory writable for you, then launch \
+                     again.",
+                    crate::audit::escape_path(&file.to_string_lossy())
+                ));
+            }
+        }
+    }
+    if !inspect_only && !made.is_empty() {
+        let list: Vec<String> = made
+            .iter()
+            .map(|p| crate::audit::escape_path(&p.to_string_lossy()))
+            .collect();
+        ui::info(&format!(
+            "Created {} so Bubblewrap can bind it read-only. It names the directory git \
+             already uses. While the file exists, git ignores core.bare and core.worktree \
+             in the config beside it. Delete it before you set one of those, when no cplt \
+             session runs.",
+            list.join(", ")
+        ));
+    }
+    Ok(made)
+}
+
 /// `<gitdir>/worktrees/<name>` for each linked worktree (#386). Its
 /// `config.worktree` is bound read-only, and both it and `worktrees/` are
 /// rename-pinned so `mv .git/worktrees/wt …` cannot walk around the bind.
 /// Kept here rather than as a `PROTECTED_IN_GITDIR` row because it applies
 /// only with `sandbox.allow_git_config_write = false`; macOS already denies it.
+///
+/// A list that cannot be read is a refusal, not an empty list: the binds would
+/// leave out worktrees that are there. No `worktrees`, or a `.git` file, which
+/// holds none, is empty.
 #[cfg(any(target_os = "linux", test))]
-fn linked_worktree_dirs(git_dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(git_dir.join("worktrees"))
-        .map(|it| it.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default()
+fn linked_worktree_dirs(git_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let dir = git_dir.join("worktrees");
+    let list = std::fs::read_dir(&dir).and_then(|it| it.map(|e| Ok(e?.path())).collect());
+    match list {
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(Vec::new()),
+        Err(e) => Err(format!(
+            "could not list {}: {e}. sandbox.allow_git_config_write = false keeps the git \
+             config of every linked worktree read-only, which needs that list. Make the \
+             directory yours to read (`chmod u+rwx` on it), then launch again.",
+            crate::audit::escape_path(&dir.to_string_lossy())
+        )),
+        Ok(list) => Ok(list),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4841,12 +5088,12 @@ fn ro_protect_paths(
     config: &SandboxConfig,
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut ro_protect = host_run_paths(config, extra_git_dirs, nested_repos);
+) -> Result<Vec<PathBuf>, String> {
+    let mut ro_protect = host_run_paths(config, extra_git_dirs, nested_repos)?;
     agent_and_tool_ro_paths(config, &mut ro_protect);
     ro_protect.sort();
     ro_protect.dedup();
-    ro_protect
+    Ok(ro_protect)
 }
 
 /// The part of [`ro_protect_paths`] whose contents git or an agent runs on the
@@ -4858,7 +5105,7 @@ fn host_run_paths(
     config: &SandboxConfig,
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     // Finding 1: Landlock cannot deny subpaths inside the writable project tree,
     // so the project's .git/hooks (and other git-persistence files) stay
     // writable — a persistence-escape vector. When Bubblewrap is active we
@@ -4904,16 +5151,47 @@ fn host_run_paths(
         for dir in all_git_dirs(&write_roots, &git_dirs) {
             ro_protect.push(dir.join("config"));
             ro_protect.push(dir.join("config.worktree"));
+            // Names the directory git takes `hooks` and `config` from. A
+            // missing one is created first (`create_missing_commondir`).
+            ro_protect.push(dir.join("commondir"));
             ro_protect.extend(
-                linked_worktree_dirs(&dir)
+                linked_worktree_dirs(&dir)?
                     .into_iter()
-                    .map(|w| w.join("config.worktree")),
+                    .flat_map(|w| [w.join("config.worktree"), w.join("commondir")]),
             );
         }
         ro_protect.sort();
         ro_protect.dedup();
     }
-    ro_protect
+    Ok(ro_protect)
+}
+
+/// The agent's [`host_persistence_paths_with`] entries to bind or mask.
+///
+/// A link to another entry is left out: that entry gets its own bind, and
+/// `check_link_target` refuses a launch when a linked overlay ends inside a
+/// writable grant. Antigravity leaves such a link, `antigravity-cli/plugins` to
+/// `config/plugins`, when it moves its plugins.
+///
+/// [`host_persistence_paths_with`]: crate::agent::Agent::host_persistence_paths_with
+#[cfg(any(target_os = "linux", test))]
+fn agent_persistence_binds(config: &SandboxConfig) -> Vec<PathBuf> {
+    let paths = config.agent.host_persistence_paths_with(
+        config.agent_dirs,
+        config.allow_copilot_host_persistence,
+        config.persistence_skip,
+    );
+    let resolve = |p: &Path| crate::config::canonicalize_deepest(p);
+    // Real entries only, so two links to one place are not both left out.
+    let real: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !p.is_symlink())
+        .map(|p| resolve(p))
+        .collect();
+    paths
+        .into_iter()
+        .filter(|p| !(p.is_symlink() && real.contains(&resolve(p))))
+        .collect()
 }
 
 /// The agent-config and tool-dir part of [`ro_protect_paths`].
@@ -4942,11 +5220,7 @@ fn agent_and_tool_ro_paths(config: &SandboxConfig, ro_protect: &mut Vec<PathBuf>
     // file that the agent then reads as an empty config, and a path whose
     // parent is missing (see `is_absent_under_real_dir`; the launch warns).
     // SECURITY.md.
-    ro_protect.extend(
-        config
-            .agent
-            .host_persistence_paths_with(config.agent_dirs, config.allow_copilot_host_persistence),
-    );
+    ro_protect.extend(agent_persistence_binds(config));
 
     // H-13/H-05: an agent's exec-only grant that sits inside a writable tree.
     // macOS denies the write for exactly these dirs in
@@ -5159,6 +5433,8 @@ struct BwrapPlan {
     ro_protect: Vec<PathBuf>,
     pins: Vec<PathBuf>,
     host_run: Vec<PathBuf>,
+    /// Why the three lists above are empty: a launch that wraps stops on it.
+    refusal: Option<String>,
     deny_masks: bubblewrap::DenyMasks,
 }
 
@@ -5225,8 +5501,11 @@ fn bwrap_plan(
         .map(|l| l.target.clone())
         .chain(host_gradle_dirs.iter().cloned())
         .collect();
-    let (ro_protect, pins, host_run) =
-        overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
+    let ((ro_protect, pins, host_run), refusal) =
+        match overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets) {
+            Ok(paths) => (paths, None),
+            Err(e) => (Default::default(), Some(e)),
+        };
 
     // Deny-path masks: Landlock cannot deny subpaths within allowed
     // directories, but Bubblewrap can shadow them at the mount level — denied
@@ -5277,6 +5556,7 @@ fn bwrap_plan(
         ro_protect,
         pins,
         host_run,
+        refusal,
         deny_masks,
     }
 }
@@ -5373,7 +5653,10 @@ fn git_config_enables_worktree_config(git_dir: &Path) -> bool {
 /// `config.worktree` candidates (root gitdir and each existing linked worktree
 /// dir) for gitdirs whose `config` enables `extensions.worktreeConfig`.
 #[cfg(any(target_os = "linux", test))]
-fn missing_worktree_config_masks(write_roots: &[&Path], git_dirs: &[&Path]) -> Vec<PathBuf> {
+fn missing_worktree_config_masks(
+    write_roots: &[&Path],
+    git_dirs: &[&Path],
+) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for dir in all_git_dirs(write_roots, git_dirs) {
         if !git_config_enables_worktree_config(&dir) {
@@ -5387,7 +5670,7 @@ fn missing_worktree_config_masks(write_roots: &[&Path], git_dirs: &[&Path]) -> V
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir())
         {
-            for wt in linked_worktree_dirs(&dir) {
+            for wt in linked_worktree_dirs(&dir)? {
                 if wt.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                     out.push(crate::config::canonicalize_deepest(
                         &wt.join("config.worktree"),
@@ -5398,7 +5681,7 @@ fn missing_worktree_config_masks(write_roots: &[&Path], git_dirs: &[&Path]) -> V
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// The agent's host-persistence directories that `build_bwrap_args` masks
@@ -5413,7 +5696,7 @@ fn missing_worktree_config_masks(write_roots: &[&Path], git_dirs: &[&Path]) -> V
 #[cfg(any(target_os = "linux", test))]
 fn missing_dir_masks(config: &SandboxConfig, inspect_only: bool) -> Vec<PathBuf> {
     let git_dirs = launch_git_dirs(config).unwrap_or_default();
-    missing_dir_masks_with(config, &git_dirs, &[], inspect_only)
+    missing_dir_masks_with(config, &git_dirs, &[], inspect_only).unwrap_or_default()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -5422,23 +5705,21 @@ fn missing_dir_masks_with(
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
     inspect_only: bool,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     if inspect_only {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Not behind `mask_missing_deny_paths`: these masks exist only under a
     // broad `allow.write`, which already changes this launch.
     let persist = host_persistence_missing_masks(config);
     if !config.mask_missing_deny_paths {
-        return persist;
+        return Ok(persist);
     }
     // Resolved, because the writable binds `build_bwrap_args` compares
     // against are canonical: an agent root reached through `XDG_*`,
     // `CLAUDE_CONFIG_DIR` or a symlinked `~/.copilot` would otherwise never
     // match and the mask would be skipped.
-    let mut masks: Vec<PathBuf> = config
-        .agent
-        .host_persistence_paths_with(config.agent_dirs, config.allow_copilot_host_persistence)
+    let mut masks: Vec<PathBuf> = agent_persistence_binds(config)
         .into_iter()
         .filter(|p| {
             p.file_name()
@@ -5450,10 +5731,10 @@ fn missing_dir_masks_with(
     if !config.allow_git_config_write {
         let (mut write_roots, git_dirs) = git_roots(config, extra_git_dirs);
         write_roots.extend(nested_repos.iter().map(PathBuf::as_path));
-        masks.extend(missing_worktree_config_masks(&write_roots, &git_dirs));
+        masks.extend(missing_worktree_config_masks(&write_roots, &git_dirs)?);
     }
     masks.extend(persist);
-    masks
+    Ok(masks)
 }
 
 /// The missing host login and autostart paths under a broad `allow.write`
@@ -5539,6 +5820,10 @@ fn unmasked_missing_dirs(masks: &[PathBuf], bwrap_args: &[String]) -> Vec<PathBu
         .collect()
 }
 
+/// The read-only binds, the rename pins, and the binds that refuse a symlink.
+#[cfg(target_os = "linux")]
+type OverlayPaths = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>);
+
 /// The read-only binds and the rename pins. Built again after #553 creates
 /// files, since both sets only cover paths that exist.
 #[cfg(target_os = "linux")]
@@ -5547,14 +5832,14 @@ fn overlay_paths(
     extra_git_dirs: &[PathBuf],
     nested_repos: &[PathBuf],
     credential_targets: &[PathBuf],
-) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    let ro_protect = ro_protect_paths(config, extra_git_dirs, nested_repos);
-    let host_run = host_run_paths(config, extra_git_dirs, nested_repos);
-    let mut pins = pin_paths(config, extra_git_dirs, nested_repos);
+) -> Result<OverlayPaths, String> {
+    let ro_protect = ro_protect_paths(config, extra_git_dirs, nested_repos)?;
+    let host_run = host_run_paths(config, extra_git_dirs, nested_repos)?;
+    let mut pins = pin_paths(config, extra_git_dirs, nested_repos)?;
     pins.extend(home_config_target_pins(config, credential_targets));
     pins.sort();
     pins.dedup();
-    (ro_protect, pins, host_run)
+    Ok((ro_protect, pins, host_run))
 }
 
 /// #705: remove the Claude hook-script grants (`claude_hook_script_grants`,
@@ -5800,19 +6085,8 @@ fn prepare_impl(
              ends, not blocked.",
         );
     }
-    // With the key on, the `.git` file and config are writable anyway.
-    if !config.allow_git_config_write {
-        for link in git_dir_path_pins(config, extra_git_dirs)
-            .iter()
-            .filter(|p| p.is_symlink())
-        {
-            crate::ui::warn(&format!(
-                "{} is a symbolic link on the way to a git directory. Bubblewrap cannot \
-                 keep a link in place, so the hooks and config behind it are only partly \
-                 write-protected. Make the .git file name the real directory.",
-                crate::audit::escape_path(&link.to_string_lossy())
-            ));
-        }
+    if let Some(e) = git_dir_link_refusal(config) {
+        return Err(e);
     }
     if config.deny_key_files_by_extension {
         crate::ui::warn(
@@ -5867,6 +6141,7 @@ fn prepare_impl(
         mut ro_protect,
         mut pins,
         mut host_run,
+        refusal,
         deny_masks,
     } = {
         if !inspect_only {
@@ -5919,7 +6194,7 @@ fn prepare_impl(
     // `resolve()` only clones `fs_rules`/`net_rules` on the arms that actually
     // build a wrapper (explicit-on, or auto-detect with bwrap available) — the
     // disabled and fallback arms borrow and clone nothing.
-    let mask_missing = missing_dir_masks_with(config, extra_git_dirs, &nested_repos, inspect_only);
+    let mask_missing = missing_dir_masks_with(config, extra_git_dirs, &nested_repos, inspect_only)?;
     let mut bwrap_wrapper = bubblewrap::resolve(
         config.use_bubblewrap,
         config.netns,
@@ -5990,6 +6265,9 @@ fn prepare_impl(
         let Some(w) = bwrap_wrapper.as_mut() else {
             return Err(GIT_CONFIG_NEEDS_BWRAP.to_string());
         };
+        if let Some(e) = refusal {
+            return Err(e);
+        }
         w.strict = true;
     }
 
@@ -6003,6 +6281,16 @@ fn prepare_impl(
     // only inspects the policy creates nothing and says what a launch would.
     if let Some(strict) = bwrap_wrapper.as_ref().map(|w| w.strict) {
         let made = create_missing_home_config(config, inspect_only);
+        let commondirs =
+            create_missing_commondir(config, extra_git_dirs, &nested_repos, inspect_only)?;
+        if inspect_only && !commondirs.is_empty() {
+            use std::fmt::Write as _;
+            profile_text.push_str("## Would create at launch (git commondir for its bind)\n");
+            for p in &commondirs {
+                let _ = writeln!(profile_text, "  {}", p.display());
+            }
+            profile_text.push('\n');
+        }
         if inspect_only && !made.is_empty() {
             use std::fmt::Write as _;
             let (agents, git): (Vec<_>, Vec<_>) =
@@ -6024,9 +6312,9 @@ fn prepare_impl(
                 }
             }
             profile_text.push('\n');
-        } else if !made.is_empty() {
+        } else if !inspect_only && (!made.is_empty() || !commondirs.is_empty()) {
             (ro_protect, pins, host_run) =
-                overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets);
+                overlay_paths(config, extra_git_dirs, &nested_repos, &credential_targets)?;
             let overlays = bubblewrap::Overlays {
                 read_only: &ro_protect,
                 pins: &pins,
@@ -6038,7 +6326,7 @@ fn prepare_impl(
                 bubblewrap::build_wrapper(&policy, overlays, &deny_masks, strict, config.netns)
                     .map_err(|e| {
                         format!(
-                            "Bubblewrap failed after cplt created the empty home Git config files \
+                            "Bubblewrap failed after cplt created the missing git config files \
                          it binds read-only: {e}. Not starting without that bind."
                         )
                     })?;
@@ -6333,6 +6621,7 @@ fn prepare_impl(
         push_hint: None,
         open_url_hosts: Vec::new(),
         extra_env: Vec::new(),
+        drop_user_env: Vec::new(),
         opencode_v2: false,
         policy,
         precomputed,
@@ -7003,6 +7292,41 @@ mod tests {
         assert!(missing_dir_masks(&config, false).is_empty());
     }
 
+    /// Antigravity leaves `antigravity-cli/plugins` as a link to
+    /// `config/plugins`. Only the target is bound or masked; a link that ends
+    /// anywhere else stays in the list.
+    #[test]
+    fn a_link_to_another_persistence_path_is_not_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let new = home.join(".gemini/config/plugins");
+        let old = home.join(".gemini/antigravity-cli/plugins");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+        let dirs = Agent::Antigravity.config_dirs(&home);
+        let mut config = test_config(&home, &[]);
+        config.agent = Agent::Antigravity;
+        config.agent_dirs = &dirs;
+        config.mask_missing_deny_paths = true;
+
+        let masks = missing_dir_masks(&config, false);
+        assert_eq!(masks.iter().filter(|p| **p == new).count(), 1, "{masks:?}");
+        for missing in [true, false] {
+            if !missing {
+                std::fs::create_dir(&new).unwrap();
+            }
+            let binds = agent_persistence_binds(&config);
+            assert!(binds.contains(&new), "missing {missing}: {binds:?}");
+            assert!(!binds.contains(&old), "missing {missing}: {binds:?}");
+        }
+
+        std::fs::remove_file(&old).unwrap();
+        std::fs::create_dir(home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere"), &old).unwrap();
+        assert!(agent_persistence_binds(&config).contains(&old));
+    }
+
     #[test]
     fn missing_dir_masks_worktree_config_candidates_and_untrusted_config() {
         let base = tempfile::tempdir().unwrap();
@@ -7077,15 +7401,15 @@ mod tests {
         // `ro_protect_paths` and `missing_dir_masks` all cover `.git/worktrees/wt`.
         assert!(config.git_common_dir.is_none());
         let (write_roots, git_dirs) = super::git_roots(&config, &[]);
-        let wt_pins = super::linked_worktree_pin_paths(&write_roots, &git_dirs);
+        let wt_pins = super::linked_worktree_pin_paths(&write_roots, &git_dirs).unwrap();
         assert!(wt_pins.contains(&git.join("worktrees")), "{wt_pins:?}");
         assert!(wt_pins.contains(&wt), "{wt_pins:?}");
         #[cfg(target_os = "linux")]
         {
-            let pins = super::pin_paths(&config, &[], &[]);
+            let pins = super::pin_paths(&config, &[], &[]).unwrap();
             assert!(pins.contains(&git.join("worktrees")), "{pins:?}");
             assert!(pins.contains(&wt), "{pins:?}");
-            let ro = super::ro_protect_paths(&config, &[], &[]);
+            let ro = super::ro_protect_paths(&config, &[], &[]).unwrap();
             assert!(ro.contains(&wt_cw), "{ro:?}");
         }
 
@@ -7630,11 +7954,147 @@ mod tests {
                 project_dir: &project,
                 ..test_config(&base, &[])
             };
-            let pins = pin_paths(&config, &launch_git_dirs(&config).unwrap(), &[]);
+            let pins = pin_paths(&config, &launch_git_dirs(&config).unwrap(), &[]).unwrap();
             assert!(pins.contains(&project.join("r")), "{pins:?}");
             assert!(pins.contains(&project.join("r/s")), "{pins:?}");
             assert!(!pins.contains(&project.join("l")), "{pins:?}");
         });
+    }
+
+    /// No list is a refusal, unless there is nothing to list.
+    #[test]
+    fn linked_worktree_dirs_refuses_a_list_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        assert_eq!(linked_worktree_dirs(&git), Ok(vec![]));
+        std::fs::write(&git, "gitdir: elsewhere\n").unwrap();
+        assert_eq!(linked_worktree_dirs(&git), Ok(vec![]));
+        std::fs::remove_file(&git).unwrap();
+        let list = git.join("worktrees");
+        std::fs::create_dir_all(list.join("wt")).unwrap();
+        assert_eq!(linked_worktree_dirs(&git), Ok(vec![list.join("wt")]));
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = linked_worktree_dirs(&git);
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(got.unwrap_err().contains("could not list"));
+    }
+
+    /// A git directory made with `git init`, with `more` added to its config.
+    fn git_dir_with_config(base: &Path, more: &str) -> PathBuf {
+        use std::io::Write as _;
+        std::fs::create_dir_all(base).unwrap();
+        let out = crate::git::try_output(base, &["init", "--quiet"]);
+        let init = out.unwrap_or_else(|_| panic!("git init"));
+        assert!(init.status.success(), "{init:?}");
+        let git_dir = base.join(".git");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"))
+            .unwrap();
+        write!(config, "{more}").unwrap();
+        git_dir
+    }
+
+    /// What `git init` writes, `core.bare = false` included, and a directory
+    /// with no config, read the same with a `commondir`.
+    #[test]
+    fn commondir_changes_nothing_in_an_ordinary_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, more) in [
+            ("plain", ""),
+            ("files", "[extensions]\n\trefStorage = files\n"),
+            ("missing-include", "[include]\n\tpath = nowhere\n"),
+        ] {
+            let git_dir = git_dir_with_config(&dir.path().join(name), more);
+            let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
+            assert!(config.contains("bare = false"), "{config}");
+            assert_eq!(commondir_changes_git(&git_dir), None, "{name}");
+        }
+        assert_eq!(commondir_changes_git(dir.path()), None);
+    }
+
+    #[test]
+    fn commondir_changes_a_repository_with_core_bare() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, more) in [
+            "[core]\n\tbare = true\n",
+            "[CORE]\n\tBare\n",
+            "[core]\nbare=1\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let git_dir = git_dir_with_config(&dir.path().join(i.to_string()), more);
+            let got = commondir_changes_git(&git_dir);
+            assert!(
+                got.is_some_and(|w| w.contains("core.bare")),
+                "{more}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commondir_changes_a_repository_with_core_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir_with_config(dir.path(), "[core]\n\tworktree = ../../other\n");
+        let got = commondir_changes_git(&git_dir);
+        assert!(got.is_some_and(|w| w.contains("core.worktree")), "{got:?}");
+    }
+
+    #[test]
+    fn commondir_changes_a_repository_with_another_ref_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir_with_config(dir.path(), "[extensions]\n\trefStorage = reftable\n");
+        let got = commondir_changes_git(&git_dir);
+        assert!(got.is_some_and(|w| w.contains("refStorage")), "{got:?}");
+    }
+
+    #[test]
+    fn commondir_reads_the_included_config_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir_with_config(dir.path(), "[include]\n\tpath = more\n");
+        std::fs::write(git_dir.join("more"), "[core]\n\tworktree = ../../other\n").unwrap();
+        let got = commondir_changes_git(&git_dir);
+        assert!(got.is_some_and(|w| w.contains("core.worktree")), "{got:?}");
+    }
+
+    /// A config git fails on, and one it cannot open, which git reports with
+    /// the same exit code as a missing key.
+    #[test]
+    fn commondir_is_left_out_when_the_config_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = git_dir_with_config(&dir.path().join("broken"), "[core\n");
+        let unopened = dir.path().join("unopened");
+        std::fs::create_dir_all(unopened.join("config")).unwrap();
+        for git_dir in [broken, unopened] {
+            let got = commondir_changes_git(&git_dir);
+            assert!(
+                got.is_some_and(|w| w.contains("could not read")),
+                "{git_dir:?}: {got:?}"
+            );
+        }
+    }
+
+    /// `commondir` is created only in the git directory itself, never through
+    /// a link that took the place of a directory above it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commondir_is_not_created_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, elsewhere) = (base.join("p"), base.join("elsewhere"));
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("wt")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, project.join(".git/worktrees")).unwrap();
+        let config = SandboxConfig {
+            project_dir: &project,
+            allow_git_config_write: false,
+            ..test_config(&base, &[])
+        };
+        let got = create_missing_commondir(&config, &[], &[], false);
+        assert!(!elsewhere.join("wt/commondir").exists());
+        assert!(got.unwrap_err().contains("could not create"));
     }
 
     pub(super) fn test_config<'a>(home_dir: &'a Path, grants: &'a [PathBuf]) -> SandboxConfig<'a> {
@@ -7688,6 +8148,7 @@ mod tests {
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,
@@ -8726,13 +9187,13 @@ mod tests {
         let home = Path::new("/fake/test");
         let config = test_config(home, &[]);
 
-        let binds = super::ro_protect_paths(&config, &[], std::slice::from_ref(&nested));
+        let binds = super::ro_protect_paths(&config, &[], std::slice::from_ref(&nested)).unwrap();
         assert!(
             binds.contains(&nested.join(".git/hooks")),
             "nested hooks must be bound read-only: {binds:?}"
         );
 
-        let pins = super::pin_paths(&config, &[], std::slice::from_ref(&nested));
+        let pins = super::pin_paths(&config, &[], std::slice::from_ref(&nested)).unwrap();
         assert!(
             pins.contains(&nested.join(".git")),
             "and its .git must be a mountpoint, or the bind can be renamed around: {pins:?}"
@@ -8773,10 +9234,10 @@ mod tests {
         let home = Path::new("/fake/test");
         let mut config = test_config(home, &[]);
         let overlays: Vec<PathBuf> = HOST_TOOL_RO_OVERLAYS.iter().map(|p| home.join(p)).collect();
-        let paths = super::ro_protect_paths(&config, &[], &[]);
+        let paths = super::ro_protect_paths(&config, &[], &[]).unwrap();
         assert!(overlays.iter().all(|o| !paths.contains(o)), "{paths:?}");
         config.readonly_host_tool_paths = true;
-        let paths = super::ro_protect_paths(&config, &[], &[]);
+        let paths = super::ro_protect_paths(&config, &[], &[]).unwrap();
         assert!(overlays.iter().all(|o| paths.contains(o)), "{paths:?}");
     }
 
@@ -8786,7 +9247,7 @@ mod tests {
         let home = Path::new("/fake/test");
         let mut config = test_config(home, &[]);
         config.agent = Agent::Copilot;
-        let paths = super::ro_protect_paths(&config, &[], &[]);
+        let paths = super::ro_protect_paths(&config, &[], &[]).unwrap();
         for expected in [home.join(".copilot/pkg"), home.join(".cache/copilot/pkg")] {
             assert!(
                 paths.contains(&expected),
@@ -8796,7 +9257,7 @@ mod tests {
         }
 
         config.agent = Agent::Claude;
-        let paths = super::ro_protect_paths(&config, &[], &[]);
+        let paths = super::ro_protect_paths(&config, &[], &[]).unwrap();
         assert!(
             !paths.iter().any(|p| p.starts_with(home.join(".copilot"))),
             "no Copilot package binds for a non-Copilot agent, got {paths:?}"
@@ -8821,9 +9282,9 @@ mod tests {
             let grants = [home.join(".local")];
             let mut config = test_config(&home, &[]);
             config.extra_write = &grants;
-            let ro = super::ro_protect_paths(&config, &[], &[]);
+            let ro = super::ro_protect_paths(&config, &[], &[]).unwrap();
             assert!(ro.contains(&shims), "shim dir missing from {ro:?}");
-            let pins = super::pin_paths(&config, &[], &[]);
+            let pins = super::pin_paths(&config, &[], &[]).unwrap();
             for pinned in [home.join(".local/share/cplt"), home.join(".local/share")] {
                 assert!(
                     pins.contains(&pinned),
@@ -8883,9 +9344,9 @@ mod tests {
         let (_tmp, home, project, target) = dotfiles_in_project();
         let mut config = test_config(&home, &[]);
         config.project_dir = &project;
-        let ro = super::ro_protect_paths(&config, &[], &[]);
+        let ro = super::ro_protect_paths(&config, &[], &[]).unwrap();
         assert!(ro.contains(&target), "target missing from {ro:?}");
-        let pins = super::pin_paths(&config, &[], &[]);
+        let pins = super::pin_paths(&config, &[], &[]).unwrap();
         assert!(
             pins.contains(&project.join("dotfiles")),
             "dotfiles dir missing from {pins:?}"
@@ -8899,7 +9360,7 @@ mod tests {
         std::fs::write(xdg.join("config"), "").expect("write xdg config");
         std::fs::create_dir_all(home.join(".config")).expect("mkdir .config");
         std::os::unix::fs::symlink(&xdg, home.join(".config/git")).expect("symlink");
-        let ro = super::ro_protect_paths(&config, &[], &[]);
+        let ro = super::ro_protect_paths(&config, &[], &[]).unwrap();
         assert!(
             ro.contains(&xdg.join("config")),
             "xdg config missing from {ro:?}"
@@ -8911,7 +9372,7 @@ mod tests {
         std::fs::create_dir_all(cached.parent().unwrap()).expect("mkdir cache dots");
         std::fs::write(&cached, "").expect("write cached");
         std::os::unix::fs::symlink(&cached, home.join(".gitconfig.local")).expect("symlink");
-        let pins = super::pin_paths(&config, &[], &[]);
+        let pins = super::pin_paths(&config, &[], &[]).unwrap();
         assert!(
             pins.contains(&home.join(".cache/dots")),
             "cache dots dir missing from {pins:?}"
@@ -9378,8 +9839,8 @@ mod tests {
         // Once they exist, the Linux overlay binds and pins them.
         #[cfg(target_os = "linux")]
         {
-            let ro = super::ro_protect_paths(&config, &[], &[]);
-            let pins = super::pin_paths(&config, &[], &[]);
+            let ro = super::ro_protect_paths(&config, &[], &[]).unwrap();
+            let pins = super::pin_paths(&config, &[], &[]).unwrap();
             for f in &created {
                 assert!(ro.contains(f), "{f:?} missing from {ro:?}");
             }
@@ -9585,7 +10046,7 @@ mod tests {
                 config.agent = agent;
                 config.agent_dirs = &agent_dirs;
 
-                let paths = super::ro_protect_paths(&config, &[], &[]);
+                let paths = super::ro_protect_paths(&config, &[], &[]).unwrap();
                 for sub in agent.host_persistence_denies() {
                     let expected = dir.join(sub);
                     assert!(
@@ -9615,7 +10076,7 @@ mod tests {
             config.agent = Agent::OpenCode;
             config.agent_dirs = &agent_dirs;
 
-            let paths = super::ro_protect_paths(&config, &[], &[]);
+            let paths = super::ro_protect_paths(&config, &[], &[]).unwrap();
             assert!(
                 paths.contains(&home.join(".cache/opencode/bin")),
                 "the managed-binary dir must be re-bound read-only, got {paths:?}"

@@ -312,12 +312,15 @@ while `prevent_push` is active:
   `core.sshCommand`) was recorded at launch, an approved `git push` sets
   `GIT_SSH_COMMAND` to the trusted `ssh` binary found in the system bin
   directories at launch, so `PATH` changes inside the sandbox cannot substitute
-  `ssh` while hooks keep the caller's `PATH`. Under
-  `protect_default_branch_only`, if no trusted `ssh` was found at launch and no
-  SSH program was recorded, an SSH push (`ssh://`, `git+ssh://`, `ssh+git://`,
-  or `host:path`) is refused. **Recovery:** install `ssh` in the system bin
-  directories, set `core.sshCommand` or `GIT_SSH_COMMAND` before starting cplt,
-  or push over HTTPS.
+  `ssh` while hooks keep the caller's `PATH`. When an SSH program was recorded,
+  that program runs, and a `GIT_SSH_COMMAND` set to the trusted `ssh` counts as
+  a changed value. Under `protect_default_branch_only` or `allow_push`, if no
+  trusted `ssh` was found at launch and no SSH program was recorded, an SSH push
+  (`ssh://`, `git+ssh://`, `ssh+git://`, or `host:path`) is refused.
+  **Recovery:** install `ssh` in the system bin directories, push over HTTPS, or
+  name your SSH program before you start cplt: set `core.sshCommand`, or set
+  `GIT_SSH_COMMAND` and start cplt with `--pass-env GIT_SSH_COMMAND`. cplt does
+  not pass that variable on by default.
 
 ## Allowed commands
 

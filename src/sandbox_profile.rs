@@ -312,11 +312,16 @@ fn profile_locked(
         &mut sb,
         &crate::sandbox::git_dir_path_pins(config, extra_git_dirs),
     );
-    emit_repo_hooks_denies(
-        &mut sb,
-        config.repo_hooks_dirs,
-        &writable_roots(&project_roots, config.extra_write),
+    // The git directories outside the roots are writable too.
+    let mut hooks_roots = writable_roots(&project_roots, config.extra_write);
+    hooks_roots.extend(
+        config
+            .git_common_dir
+            .into_iter()
+            .chain(extra_git_dirs.iter().map(PathBuf::as_path))
+            .map(|d| d.to_string_lossy().into_owned()),
     );
+    emit_repo_hooks_denies(&mut sb, config.repo_hooks_dirs, &hooks_roots);
     // Same reason, and the fix for the same bug one tree over: keeps the
     // agent's own auto-executing config unwritable even when a user
     // `allow.write` covers the whole config dir.
@@ -325,6 +330,7 @@ fn profile_locked(
         config.agent,
         config.agent_dirs,
         config.allow_copilot_host_persistence,
+        config.persistence_skip,
     );
     // Same reason: keeps exec-allowed DOTNET_ROOT subtrees non-writable even
     // when a user allow.write covers them (write-then-exec).
@@ -1583,8 +1589,9 @@ fn emit_host_persistence_denies(
     agent: Agent,
     agent_dirs: &[AgentDir],
     allow_copilot_persistence: bool,
+    skip: &[&str],
 ) {
-    let paths = agent.host_persistence_paths_with(agent_dirs, allow_copilot_persistence);
+    let paths = agent.host_persistence_paths_with(agent_dirs, allow_copilot_persistence, skip);
     let exec_only: Vec<&AgentDir> = agent_dirs
         .iter()
         .filter(|d| !d.write && d.process_exec)
@@ -5693,6 +5700,7 @@ mod tests {
             protect_pnpm_config: false,
             deny_copilot_dir_exec: false,
             allow_copilot_host_persistence: false,
+            persistence_skip: &[],
             mask_missing_deny_paths: false,
             allow_jvm_attach: false,
             allow_msbuild: false,
