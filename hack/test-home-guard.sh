@@ -10,6 +10,9 @@ fail() { echo "test-home-guard: $1" >&2; exit 1; }
 HOME=$h sh "$guard" true || fail "clean run should pass"
 HOME=$h sh "$guard" mkdir -p "$h/.cplt-test-home-123/x" "$h/.cargo/registry" \
   || fail "scratch prefix and allowlist should pass"
+mkdir -p "$h/Library/Application Support/CrashReporter"
+HOME=$h sh "$guard" touch "$h/Library/Application Support/CrashReporter/xcodebuild_x.plist" \
+  || fail "macOS crash records of xcodebuild should pass"
 
 set +e
 out=$(HOME=$h sh "$guard" touch "$h/.config/cplt/guard-canary" 2>&1); rc=$?

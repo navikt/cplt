@@ -2175,6 +2175,8 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_developer_dir_the_user_owns_still_gives_its_git() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(developer_dir_git(dir.path()), None, "no git there");
         std::fs::create_dir_all(dir.path().join("usr/bin")).unwrap();
@@ -2185,7 +2187,16 @@ pub(crate) mod tests {
             developer_dir_git(dir.path()),
             Some(std::fs::canonicalize(&git).unwrap())
         );
-        assert_eq!(developer_dir_git(Path::new("")), None, "relative");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(developer_dir_git(dir.path()), None, "not executable");
+
+        // Relative to the working directory, and holding a git.
+        let here = tempfile::tempdir_in(".").expect("tempdir");
+        std::fs::create_dir_all(here.path().join("usr/bin")).unwrap();
+        plant_executable(&here.path().join("usr/bin/git"));
+        let relative = Path::new(here.path().file_name().unwrap());
+        assert!(relative.join("usr/bin/git").is_file());
+        assert_eq!(developer_dir_git(relative), None, "relative");
     }
 
     /// Spelled out independently of the const, like the override table above: a
