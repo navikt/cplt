@@ -6899,60 +6899,68 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_session_starts_with_a_licence_entry_for_apples_shims() {
-        crate::supervisor::test_hooks::isolated(
-            "sandbox::tests::a_session_starts_with_a_licence_entry_for_apples_shims",
-            || {
-                let dir = std::process::Command::new("/usr/bin/xcode-select")
-                    .arg("-p")
-                    .output();
-                let dir = String::from_utf8(dir.unwrap().stdout).unwrap();
-                if !Path::new(dir.trim()).join("usr/bin/xcodebuild").exists() {
-                    eprintln!("needs a full Xcode: the command line tools keep no such entry");
-                    return;
-                }
-                let cache = Path::new(&profile::darwin_user_dirs().unwrap()[0]).join("xcrun_db");
+        // A lookup in another process can drop the entry, so try three times,
+        // each in a new process: a supervised process starts one session.
+        let renewed = (0..3).any(|_| {
+            std::panic::catch_unwind(|| {
+                crate::supervisor::test_hooks::isolated(
+                    "sandbox::tests::a_session_starts_with_a_licence_entry_for_apples_shims",
+                    session_starts_with_a_licence_entry,
+                );
+            })
+            .is_ok()
+        });
+        assert!(renewed, "no session started with a licence entry");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn session_starts_with_a_licence_entry() {
+        let dir = std::process::Command::new("/usr/bin/xcode-select")
+            .arg("-p")
+            .output();
+        let dir = String::from_utf8(dir.unwrap().stdout).unwrap();
+        if !Path::new(dir.trim()).join("usr/bin/xcodebuild").exists() {
+            eprintln!("needs a full Xcode: the command line tools keep no such entry");
+            return;
+        }
+        let cache = Path::new(&profile::darwin_user_dirs().unwrap()[0]).join("xcrun_db");
+        // Looked up before HOME changes, so only the renewal sees the new one.
+        assert_ne!(crate::git::trusted_git(), Some(Path::new("/usr/bin/git")));
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("XDG_") {
                 // SAFETY: `isolated` runs this test alone in its own process.
-                for (k, _) in std::env::vars_os() {
-                    if k.to_string_lossy().starts_with("XDG_") {
-                        unsafe { std::env::remove_var(k) };
-                    }
-                }
-                // Looked up now, so that only the renewal sees the new HOME.
-                assert_ne!(crate::git::trusted_git(), Some(Path::new("/usr/bin/git")));
-                let project = tempfile::tempdir().unwrap();
-                // A lookup in another process can drop the entry: try three HOMEs.
-                let renewed = (0..3).any(|_| {
-                    let home = tempfile::tempdir().unwrap();
-                    unsafe { std::env::set_var("HOME", home.path()) };
-                    let mut config = test_config(home.path(), &[]);
-                    config.project_dir = project.path();
-                    let sandbox = prepare(&config).unwrap();
-                    let found = std::cell::Cell::new(false);
-                    let entry = format!("|{}|", home.path().display());
-                    let code = exec_sandboxed(
-                        &sandbox,
-                        Path::new("/usr/bin/true"),
-                        &[],
-                        project.path(),
-                        &[],
-                        &[],
-                        false,
-                        &[],
-                        &[],
-                        &crate::config::GhGuardPolicy::default(),
-                        &crate::config::GitGuardPolicy::default(),
-                        true,
-                        &|| {
-                            let db = std::fs::read(&cache).unwrap_or_default();
-                            found.set(String::from_utf8_lossy(&db).contains(&entry));
-                        },
-                    );
-                    assert_eq!(code, 0);
-                    found.get()
-                });
-                assert!(renewed, "no licence entry for the session's HOME");
+                unsafe { std::env::remove_var(k) };
+            }
+        }
+        // SAFETY: as above.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let mut config = test_config(home.path(), &[]);
+        config.project_dir = project.path();
+        let sandbox = prepare(&config).unwrap();
+        let entry = format!("|{}|", home.path().display());
+        let found = std::cell::Cell::new(false);
+        let code = exec_sandboxed(
+            &sandbox,
+            Path::new("/usr/bin/true"),
+            &[],
+            project.path(),
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+            &crate::config::GhGuardPolicy::default(),
+            &crate::config::GitGuardPolicy::default(),
+            true,
+            &|| {
+                let db = std::fs::read(&cache).unwrap_or_default();
+                found.set(String::from_utf8_lossy(&db).contains(&entry));
             },
         );
+        assert_eq!(code, 0);
+        assert!(found.get(), "no licence entry for the session's HOME");
     }
 
     #[cfg(target_os = "macos")]
