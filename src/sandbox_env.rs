@@ -192,6 +192,14 @@ pub fn build_sandbox_env(
                 env.remove.push(key.clone());
             }
         }
+        // cplt adds its flags to this one below, and a set value replaces the
+        // inherited one.
+        env.vars.extend(
+            parent_env
+                .iter()
+                .find(|(k, _)| k == "JAVA_TOOL_OPTIONS")
+                .cloned(),
+        );
     } else {
         // Secure mode: only allowlisted vars, filtered by agent
         for &var in ENV_ALLOWLIST {

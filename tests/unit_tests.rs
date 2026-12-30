@@ -8546,6 +8546,42 @@ fn env_scratch_dir_appends_to_existing_java_tool_options() {
     );
 }
 
+/// `--inherit-env` keeps the user's own JVM flags too, before cplt's: the JVM
+/// uses the last value of a repeated property.
+#[test]
+fn env_inherit_appends_to_existing_java_tool_options() {
+    let jto = |own: &str, inherit: bool| {
+        let env = build_sandbox_env(
+            &make_env(&[("HOME", "/Users/test"), ("JAVA_TOOL_OPTIONS", own)]),
+            &[],
+            inherit,
+            &[],
+            Some(std::path::Path::new("/scratch/s1")),
+            Some(18080),
+            cplt::agent::Agent::Shell,
+        );
+        let found: Vec<String> = env
+            .vars
+            .into_iter()
+            .filter(|(k, _)| k == "JAVA_TOOL_OPTIONS")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].clone()
+    };
+    let own = "-Xmx512m -Dhttp.proxyHost=192.0.2.1";
+    let value = jto(own, true);
+    assert_eq!(value, jto(own, false));
+    assert!(
+        value.starts_with(&format!("{own} -Djava.io.tmpdir=/scratch/s1 ")),
+        "{value}"
+    );
+    assert!(
+        value.rfind("-Dhttp.proxyHost=127.0.0.1") > value.find("-Dhttp.proxyHost=192.0.2.1"),
+        "{value}"
+    );
+}
+
 #[test]
 fn env_scratch_dir_java_tool_options_respects_pass_env() {
     let parent = make_env(&[("HOME", "/Users/test"), ("JAVA_TOOL_OPTIONS", "-Xmx1g")]);
