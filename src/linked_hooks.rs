@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::discover::GIT_HOOK_NAMES;
 
-/// Links whose file is read. Past it, only metadata is compared.
+/// Hook links whose file is read. Past it, only metadata is compared.
 const READ_LIMIT: usize = 256;
 
 /// The linked hooks as they were before the session.
@@ -74,15 +74,10 @@ impl LinkedHooks {
             .map(|git_dir| git_dir.join("hooks"))
             .collect();
         let folders: Vec<&PathBuf> = own.iter().chain(hooks_dirs).collect();
-        // A single listed hook is protected itself, not the file it leads to.
-        let protected: Vec<PathBuf> = folders
-            .iter()
-            .flat_map(|f| {
-                let [written, resolved] = spellings(f);
-                [Some(written), (!is_hook_name(f)).then_some(resolved)]
-            })
-            .flatten()
-            .collect();
+        // Each entry itself, not what it leads to: a linked hooks directory can
+        // lead to the project root, which stays writable. Where the directory
+        // at the end is protected, `hooks_dirs` lists it too.
+        let protected: Vec<PathBuf> = folders.iter().filter_map(|f| entry_of(f)).collect();
         let writable: Vec<PathBuf> = write_roots.iter().flat_map(|r| spellings(r)).collect();
         let can_write = |entry: &Path| {
             writable.iter().any(|r| entry.starts_with(r))
@@ -98,10 +93,9 @@ impl LinkedHooks {
                 if !hook.is_symlink() {
                     continue;
                 }
-                let (Some(parent), Some(name)) = (hook.parent(), hook.file_name()) else {
+                let Some(hook) = entry_of(&hook) else {
                     continue;
                 };
-                let hook = crate::config::canonicalize_deepest(parent).join(name);
                 if before.contains_key(&hook)
                     || !crate::sandbox::resolution_entries(&hook)
                         .iter()
@@ -148,7 +142,7 @@ impl LinkedHooks {
             .map(|(what, hooks)| {
                 format!(
                     "{what}. Git runs it outside cplt through the hook link {}. Check the file \
-                     before the next commit.",
+                     before you run git there.",
                     hooks.join(" and ")
                 )
             })
@@ -159,6 +153,11 @@ impl LinkedHooks {
 fn is_hook_name(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| GIT_HOOK_NAMES.iter().any(|hook| n == *hook))
+}
+
+/// The directory entry `path` names: its last component is not followed.
+fn entry_of(path: &Path) -> Option<PathBuf> {
+    Some(crate::config::canonicalize_deepest(path.parent()?).join(path.file_name()?))
 }
 
 /// `path` as written and as it resolves.
@@ -234,7 +233,7 @@ mod tests {
             said.contains(&format!("{}/check.sh changed", f.repo.display())),
             "{said}"
         );
-        assert!(said.contains("before the next commit"), "{said}");
+        assert!(said.contains("before you run git there"), "{said}");
     }
 
     #[test]
@@ -322,6 +321,77 @@ mod tests {
         for hook in ["githooks/commit-msg", "repo/pre-push", "hooks/pre-commit"] {
             assert!(said[0].contains(hook), "{hook}: {said:?}");
         }
+    }
+
+    /// `.git/hooks` leads to the project root, directly or through `middle`.
+    /// Only the hook names there are protected, so the file is writable.
+    #[test]
+    fn a_hooks_directory_that_leads_to_the_project_root_counts() {
+        for middle in [false, true] {
+            let f = Fixture::new();
+            let hooks = f.repo.join(".git/hooks");
+            fs::remove_dir_all(&hooks).unwrap();
+            let mut listed = vec![hooks.clone()];
+            if middle {
+                symlink(".", f.repo.join("middle")).unwrap();
+                symlink("../middle", &hooks).unwrap();
+                listed.push(f.repo.join("middle"));
+            } else {
+                symlink("..", &hooks).unwrap();
+            }
+            listed.extend(GIT_HOOK_NAMES.iter().map(|n| f.repo.join(n)));
+            #[cfg(target_os = "macos")]
+            for dir in &listed {
+                let (found, ..) = crate::discover::repo_hooks_dirs(std::slice::from_ref(&f.repo));
+                assert!(found.contains(dir), "{}: {found:?}", dir.display());
+            }
+            symlink("check.sh", f.repo.join("pre-commit")).unwrap();
+            for hooks_dirs in [&listed[..], &[]] {
+                let hooks = f.capture(hooks_dirs);
+                fs::write(f.repo.join("check.sh"), format!("{}", hooks_dirs.len())).unwrap();
+                let said = hooks.notices().join("\n");
+                assert!(said.contains("check.sh changed"), "{middle}: {said}");
+            }
+        }
+    }
+
+    /// The directory a linked `.git/hooks` leads to is listed when it is
+    /// protected, and then a link that stays inside it is no news.
+    #[test]
+    fn a_link_inside_a_protected_linked_hooks_directory_is_left_out() {
+        let f = Fixture::new();
+        let hooks = f.repo.join(".git/hooks");
+        let shared = f.repo.join("shared");
+        fs::remove_dir_all(&hooks).unwrap();
+        fs::create_dir(&shared).unwrap();
+        symlink("../shared", &hooks).unwrap();
+        fs::write(shared.join("commit-msg"), "one").unwrap();
+        symlink("commit-msg", shared.join("pre-rebase")).unwrap();
+        let listed = [hooks, shared.clone()];
+        #[cfg(target_os = "macos")]
+        for dir in &listed {
+            let (found, ..) = crate::discover::repo_hooks_dirs(std::slice::from_ref(&f.repo));
+            assert!(found.contains(dir), "{}: {found:?}", dir.display());
+        }
+        let hooks = f.capture(&listed);
+        fs::write(shared.join("commit-msg"), "two").unwrap();
+        assert_eq!(hooks.notices(), Vec::<String>::new());
+    }
+
+    /// A project path that goes through a link names the same directory.
+    #[test]
+    fn a_project_reached_through_a_link_keeps_its_protected_hooks() {
+        let f = Fixture::new();
+        let hooks = f.repo.join(".git/hooks");
+        fs::write(hooks.join("commit-msg"), "one").unwrap();
+        symlink("commit-msg", hooks.join("pre-rebase")).unwrap();
+        let alias = f.base.join("alias");
+        symlink(&f.repo, &alias).unwrap();
+        let before = LinkedHooks::capture(&[&alias], &[], std::slice::from_ref(&alias));
+        fs::write(hooks.join("commit-msg"), "two").unwrap();
+        assert_eq!(before.notices(), Vec::<String>::new());
+        fs::write(f.repo.join("check.sh"), "two").unwrap();
+        assert_eq!(before.notices().len(), 1);
     }
 
     #[test]
