@@ -7034,7 +7034,8 @@ enum GateEffect {
     /// denies (#402).
     ExecWithout { notice: String, args: Vec<String> },
     /// Run `args` instead of the invocation, unpinned: a listed extension run
-    /// as `gh extension exec <name>`, so a same-named alias cannot stand in.
+    /// as `gh extension exec <name>`, so a same-named alias cannot stand in, or
+    /// a push with `--no-follow-tags` added.
     ExecArgs(Vec<String>),
     /// Serve the cached token from the scratch dir instead of running `gh`.
     ServeCachedToken,
@@ -7807,6 +7808,41 @@ fn push_without_upstream(args: &[String]) -> Option<Vec<String>> {
     (kept.len() < args.len()).then_some(kept)
 }
 
+/// Whether the policy lets branches be pushed but nothing else. Block mode
+/// only: warn and audit report, they do not change what runs.
+fn push_limited_to_branches(
+    mode: config::EnforcementMode,
+    prevent_push: bool,
+    protect_default_branch_only: bool,
+    allow_push_rules: &[config::ResolvedPushRule],
+) -> bool {
+    mode == config::EnforcementMode::Block
+        && prevent_push
+        && (protect_default_branch_only || !allow_push_rules.is_empty())
+}
+
+/// `git push …` with `--no-follow-tags` as its first option; `None` for any
+/// other command.
+///
+/// The guard refuses `--follow-tags`, but `push.followTags` does the same from
+/// config. The flag overrides every config source, so nothing has to be read.
+fn push_without_tags(args: &[String]) -> Option<Vec<String>> {
+    let i = cplt::gh_proxy::git_subcommand_index(args)?;
+    // git opens the manual only for `--help` directly after the subcommand.
+    if args[i] != "push" || args.get(i + 1).is_some_and(|a| a == "--help") {
+        return None;
+    }
+    let mut args = args.to_vec();
+    args.insert(i + 1, "--no-follow-tags".to_string());
+    Some(args)
+}
+
+/// The note printed when `push.followTags` is on and the push runs without it.
+const TAGS_NOT_PUSHED_NOTICE: &str = concat!(
+    "cplt: push.followTags is on, but this session may only push branches, so no ",
+    "tags are pushed along. Push tags outside the sandbox."
+);
+
 /// The note printed when [`push_without_upstream`] took `-u` out and the
 /// parent will record the upstream at session end (`cplt::upstream`).
 const UPSTREAM_DROPPED_NOTICE: &str = concat!(
@@ -7875,25 +7911,38 @@ fn decide_git_gate(
         Some(real_git),
         repo_facts,
     ) {
-        Ok(()) => match push_without_upstream(args) {
-            Some(args) => GateEffect::ExecWithout {
-                notice: if !repo_facts.is_in_scope(&arg_refs, Some(real_git)) {
-                    UPSTREAM_UNLINKED_NOTICE
-                } else if std::env::var_os(sandbox::SCRATCH_DIR_ENV).is_some() {
-                    UPSTREAM_DROPPED_NOTICE
-                } else {
-                    UPSTREAM_DROPPED_QUIET_NOTICE
-                }
-                .to_string(),
-                args,
-            },
-            None => GateEffect::ExecPlain {
-                // Only where nothing else is being said: a refusal or a
-                // warn-mode notice is the more urgent message, and two notices
-                // on one command is how both get skimmed.
-                notice: tracking_flag(args).then(|| TRACKING_DROPPED_NOTICE.to_string()),
-            },
-        },
+        Ok(()) => {
+            let without_tags = push_limited_to_branches(
+                mode,
+                prevent_push,
+                protect_default_branch_only,
+                allow_push_rules,
+            )
+            .then(|| push_without_tags(args))
+            .flatten();
+            if let Some(args) = push_without_upstream(without_tags.as_deref().unwrap_or(args)) {
+                return GateEffect::ExecWithout {
+                    notice: if !repo_facts.is_in_scope(&arg_refs, Some(real_git)) {
+                        UPSTREAM_UNLINKED_NOTICE
+                    } else if std::env::var_os(sandbox::SCRATCH_DIR_ENV).is_some() {
+                        UPSTREAM_DROPPED_NOTICE
+                    } else {
+                        UPSTREAM_DROPPED_QUIET_NOTICE
+                    }
+                    .to_string(),
+                    args,
+                };
+            }
+            // Only where nothing else is being said: a refusal or a
+            // warn-mode notice is the more urgent message, and two notices
+            // on one command is how both get skimmed.
+            let notice = tracking_flag(args).then(|| TRACKING_DROPPED_NOTICE.to_string());
+            match (without_tags, notice) {
+                (Some(args), Some(notice)) => GateEffect::ExecWithout { notice, args },
+                (Some(args), None) => GateEffect::ExecArgs(args),
+                (None, notice) => GateEffect::ExecPlain { notice },
+            }
+        }
         Err(refusal) => match mode {
             config::EnforcementMode::Block => GateEffect::Refuse(refusal),
             config::EnforcementMode::Warn => GateEffect::ExecPlain {
@@ -7930,6 +7979,16 @@ fn run_git_gate(
         repo_facts,
     );
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if push_limited_to_branches(
+        mode,
+        prevent_push,
+        protect_default_branch_only,
+        allow_push_rules,
+    ) && !matches!(effect, GateEffect::Refuse(_))
+        && gh_proxy::push_follows_tags(&arg_refs, real_git)
+    {
+        eprintln!("{TAGS_NOT_PUSHED_NOTICE}");
+    }
     let ssh = prevent_push
         .then(|| gh_proxy::push_ssh_command(&arg_refs, repo_facts, real_git))
         .flatten();
@@ -21888,6 +21947,35 @@ mod tests {
         }
         let err = validate_flags(&[sub], &project).unwrap_err().to_string();
         assert!(err.contains(&inner.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn tags_are_left_out_only_where_pushing_is_limited_to_branches() {
+        use config::EnforcementMode::{Audit, Block, Warn};
+        let rules =
+            parse_allow_push_rules(r#"[{"remote":"origin","branches":["agent/*"],"force":false}]"#);
+        assert_eq!(rules.len(), 1);
+        assert!(push_limited_to_branches(Block, true, true, &[]));
+        assert!(push_limited_to_branches(Block, true, false, &rules));
+        assert!(!push_limited_to_branches(Block, true, false, &[]));
+        assert!(!push_limited_to_branches(Block, false, true, &rules));
+        assert!(!push_limited_to_branches(Warn, true, true, &rules));
+        assert!(!push_limited_to_branches(Audit, true, true, &rules));
+
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            push_without_tags(&a(&["-C", "push", "push", "origin", "feat"])),
+            Some(a(&[
+                "-C",
+                "push",
+                "push",
+                "--no-follow-tags",
+                "origin",
+                "feat"
+            ]))
+        );
+        assert_eq!(push_without_tags(&a(&["push", "--help"])), None);
+        assert_eq!(push_without_tags(&a(&["fetch", "origin"])), None);
     }
 
     /// `git push -u` runs without the `-u` on macOS, so git has no denied
