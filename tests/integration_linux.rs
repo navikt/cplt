@@ -5662,7 +5662,10 @@ finally:
             }
             let out = doctor_git_config_denied(&project, &[]);
             assert!(
-                out.contains("could not list") && out.contains("the launch refuses to start"),
+                out.contains("could not list")
+                    && out.contains("the launch refuses to start")
+                    && out.contains("do what the message above says")
+                    && !out.contains("install bubblewrap"),
                 "{out}"
             );
             let (code, stdout, stderr) =

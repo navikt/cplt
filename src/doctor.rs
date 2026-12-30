@@ -553,6 +553,26 @@ pub fn disable_userns_finding(servers: &[String], supported: Option<bool>) -> Op
     })
 }
 
+/// The `fix:` line when the launch needs bubblewrap and `state` cannot give it.
+/// A reason that is not from bwrap is cplt's own refusal and names its fix.
+#[must_use]
+pub fn needed_bubblewrap_fix(state: &Bubblewrap) -> &'static str {
+    match state {
+        Bubblewrap::Unusable { reason, .. }
+            if !["bwrap", "Failed to spawn bwrap"]
+                .iter()
+                .any(|p| reason.starts_with(p)) =>
+        {
+            "do what the message above says"
+        }
+        _ => {
+            "install bubblewrap into a trusted system directory such as /usr/bin or \
+             /usr/local/bin, enable user namespaces \
+             (sysctl kernel.unprivileged_userns_clone=1), or drop that key"
+        }
+    }
+}
+
 /// Auto-detect (`use_bubblewrap` unset) found no usable bubblewrap, so the
 /// launch runs Landlock + seccomp only and says so in one line nobody reads.
 /// `use_bubblewrap = true` has its own blocking finding; `false` was a choice.
@@ -2285,6 +2305,25 @@ mod tests {
         ]);
         assert!(shim_findings(&p2, &[("node", shim.as_path())], &tmp).is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn needed_bubblewrap_fix_talks_about_the_install_only_when_bwrap_fails() {
+        let unusable = |reason: &str| Bubblewrap::Unusable {
+            path: "/usr/bin/bwrap".into(),
+            reason: reason.into(),
+        };
+        for state in [
+            Bubblewrap::NotInstalled,
+            unusable("bwrap: setting up uid map: Permission denied"),
+            unusable("bwrap test failed:"),
+            unusable("Failed to spawn bwrap test: Permission denied"),
+        ] {
+            let fix = needed_bubblewrap_fix(&state);
+            assert!(fix.contains("install bubblewrap"), "{state:?}: {fix}");
+        }
+        let fix = needed_bubblewrap_fix(&unusable("could not list ~/namespace/.git/worktrees"));
+        assert!(!fix.contains("bubblewrap"), "{fix}");
     }
 
     #[test]

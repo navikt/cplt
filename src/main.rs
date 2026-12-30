@@ -12127,9 +12127,7 @@ fn run_doctor(cli: &Cli, verbose: bool, fix: bool) -> ExitCode {
                     "{key} but {}: the launch refuses to start.",
                     bubblewrap.describe().trim_end_matches('.')
                 ),
-                "install bubblewrap into a trusted system directory such as /usr/bin or \
-                 /usr/local/bin, enable user namespaces \
-                 (sysctl kernel.unprivileged_userns_clone=1), or drop that key",
+                doctor::needed_bubblewrap_fix(&bubblewrap),
             ));
         }
         findings.extend(doctor::bubblewrap_finding(
