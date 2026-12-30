@@ -13206,7 +13206,7 @@ fn config_hosts(agent: agent::Agent, deny_env: &[String]) -> (Vec<String>, Vec<S
 fn repo_deny_env() -> Vec<String> {
     detect_project_root()
         .and_then(|d| repo_config::load_repo_config(&d).ok().flatten())
-        .map(|l| repo_config::applied_deny_env(&l.config.deny))
+        .map(|l| l.config.deny.env)
         .unwrap_or_default()
 }
 
