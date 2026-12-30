@@ -3644,8 +3644,8 @@ pub fn antigravity_persistence_skip(home: &Path) -> &'static [&'static str] {
 pub fn antigravity_unmoved_plugins_warning(skip: &[&str]) -> Option<String> {
     skip.contains(&"plugins").then(|| {
         "Antigravity still has to move its plugins to ~/.gemini/config/plugins, so its \
-         plugin folders are writable in this session. Start `agy` once outside cplt to \
-         move them. They are read-only from the first launch after the move."
+         plugin folders are writable in this session. Update Antigravity, then start \
+         `agy` once outside cplt to move them. They are read-only from the first launch after the move."
             .to_string()
     })
 }

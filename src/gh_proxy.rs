@@ -6381,7 +6381,8 @@ pub fn gate_git(
             headline: format!("{name} differs from its value when this session started."),
             guidance: format!(
                 "{name} picks the program that connects to the remote, so it is recorded at launch.\n\
-                 Restore it, or start a new session with the value you need."
+                 Restore it, or unset it if it was not set at launch. You can also start a new\n\
+                 session with the value you need."
             ),
             agent_note: &[NOTE],
         });
