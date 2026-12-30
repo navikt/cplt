@@ -361,7 +361,7 @@ pub fn apply(
         .collect();
     let ask_remote = policy.enabled && policy.protect_default_branch_only;
     let (mut facts, _) = gh_proxy::session_repo_facts(project_dir, repo_paths, ask_remote);
-    facts.trusted_ssh = gh_proxy::launch_ssh();
+    facts.record_transport_outside_session();
     let mut seen = HashSet::new();
     // Newest first: a branch pushed twice gets the remote of the last push,
     // which is what the second `-u` would have written.
@@ -723,6 +723,23 @@ mod tests {
             git(&repo, &["config", "--local", "branch.feat.remote"]).trim(),
             "origin"
         );
+    }
+
+    /// The same with `GIT_SSH_COMMAND` set in the shell cplt runs in. In its
+    /// own process, so no other test sees the variable change.
+    #[test]
+    fn apply_records_the_upstream_with_an_ssh_command_in_the_shell() {
+        #[allow(clippy::disallowed_methods)] // absolute path to this test binary
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "upstream::tests::apply_records_the_upstream_of_an_ssh_push",
+            ])
+            .env("GIT_SSH_COMMAND", "ssh -i key")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 
     #[test]

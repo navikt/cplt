@@ -794,7 +794,8 @@ fn cplt_check_matches_the_gate_when_cwd_differs_from_project_dir() {
 }
 
 /// `cplt check exec git push` knows the ssh the launch would record, so it
-/// does not report an ssh push refused that the session allows.
+/// does not report an ssh push refused that the session allows, also with a
+/// `GIT_SSH_COMMAND` in the user's shell.
 #[test]
 fn cplt_check_allows_the_ssh_push_the_session_allows() {
     if cplt::git::trusted_binary("ssh").is_none() {
@@ -810,19 +811,26 @@ fn cplt_check_allows_the_ssh_push_the_session_allows() {
             "ssh://cplt-test.invalid/x.git"
         ]
     ));
-    let output = cplt_cmd()
-        .arg("--project-dir")
-        .arg(&work)
-        .arg("--git-guard")
-        .args(["check", "exec", "git", "push", "origin", "feat"])
-        .current_dir(&work)
-        .env("CPLT_CONFIG", "/dev/null/nonexistent")
-        .env_remove("GIT_SSH")
-        .env_remove("GIT_SSH_COMMAND")
-        .output()
-        .expect("cplt check should run");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("allowed by the git guard"), "{stdout}");
+    for exported in [None, Some("ssh -i key")] {
+        let mut cmd = cplt_cmd();
+        cmd.arg("--project-dir")
+            .arg(&work)
+            .arg("--git-guard")
+            .args(["check", "exec", "git", "push", "origin", "feat"])
+            .current_dir(&work)
+            .env("CPLT_CONFIG", "/dev/null/nonexistent")
+            .env_remove("GIT_SSH")
+            .env_remove("GIT_SSH_COMMAND");
+        if let Some(value) = exported {
+            cmd.env("GIT_SSH_COMMAND", value);
+        }
+        let output = cmd.output().expect("cplt check should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("allowed by the git guard"),
+            "{exported:?}: {stdout}"
+        );
+    }
 }
 
 #[test]
@@ -3381,6 +3389,41 @@ fn real_push_runs_the_launch_ssh_not_one_planted_on_path() {
         &push,
     );
     assert_refused(&stderr, ok, "GIT_SSH_COMMAND");
+}
+
+/// Both ways the "No trusted ssh" refusal says to name an ssh lead to a push.
+#[test]
+fn real_push_without_a_trusted_ssh_runs_the_recorded_one() {
+    for in_config in [true, false] {
+        let (t, work, origin) = pushed_repo("main");
+        assert!(git_ok(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://cplt-test.invalid/x.git"
+            ]
+        ));
+        let marker = t.path().join("recorded-ran");
+        fake_ssh(&t.path().join("mine"), &marker, &origin);
+        let ssh = t.path().join("mine/ssh");
+        let ssh = ssh.to_str().unwrap();
+        if in_config {
+            assert!(git_ok(&work, &["config", "core.sshCommand", ssh]));
+        }
+        let mut facts: serde_json::Value = serde_json::from_str(&launch_facts(&work)).unwrap();
+        let env = [("GIT_SSH_COMMAND", ssh)];
+        let envs = if in_config { &[][..] } else { &env[..] };
+        if !in_config {
+            facts["transport_env"] = serde_json::json!({ "GIT_SSH_COMMAND": ssh });
+        }
+        let push = ["push", "-q", "origin", "feat"];
+        let (stderr, ok) = real_push_gate(&work, &facts.to_string(), PROTECT, envs, &push);
+        assert!(ok, "in config: {in_config}\n{stderr}");
+        assert!(marker.exists(), "in config: {in_config}");
+        assert!(remote_ref(&origin, "refs/heads/feat").is_some());
+    }
 }
 
 #[test]

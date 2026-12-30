@@ -6430,7 +6430,8 @@ pub fn gate_git(
         return Err(Refusal {
             headline: "No trusted ssh was found when this session started.".to_string(),
             guidance: "An ssh push runs the ssh found at launch in the system bin directories, and there was none.\n\
-                       Install ssh there, set core.sshCommand or GIT_SSH_COMMAND before starting cplt, or push over https."
+                       Install ssh there or push over https. Or name your ssh before you start cplt: set core.sshCommand,\n\
+                       or set GIT_SSH_COMMAND and start cplt with --pass-env GIT_SSH_COMMAND."
                 .to_string(),
             agent_note: &[NOTE],
         });
@@ -7629,6 +7630,22 @@ pub fn launch_ssh() -> String {
     crate::git::trusted_binary("ssh")
         .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+impl RepoFacts {
+    /// Record the ssh and the transport variables for a verdict asked outside
+    /// the sandbox (`cplt check`, the upstream recording). The gate compares
+    /// this process's own variables with the recorded ones, so without this a
+    /// `GIT_SSH_COMMAND` in the user's shell looks like a change.
+    ///
+    /// shortcut: records every transport variable of this process, also one
+    /// the launch drops. That can only allow an ssh push the session refuses
+    /// for want of a trusted ssh. To fix it, give the gate the filtered child
+    /// environment instead of `std::env::vars()`.
+    pub fn record_transport_outside_session(&mut self) {
+        self.trusted_ssh = launch_ssh();
+        self.transport_env = transport_env(std::env::vars());
+    }
 }
 
 /// Whether `url` is one git reaches over ssh: an `ssh://` URL or the

@@ -13665,6 +13665,56 @@ paths = [
         );
     }
 
+    /// The launch records and runs the user's ssh when it is in
+    /// `core.sshCommand`, or in `GIT_SSH_COMMAND` with `--pass-env`. Without
+    /// the flag the variable does not reach the session.
+    #[test]
+    fn e2e_exec_push_runs_the_ssh_named_before_launch() {
+        require_sandbox!();
+        // The sandbox denies execution under /private/tmp, see below.
+        let (_tmp, work, _origin) = bare_origin_repo(Path::new(env!("CARGO_TARGET_TMPDIR")));
+        for args in [
+            &["branch", "-M", "main"][..],
+            &["push", "-q", "origin", "main"],
+            &["remote", "set-head", "origin", "main"],
+            &["checkout", "-q", "-b", "feat"],
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://cplt-test.invalid/x.git",
+            ],
+        ] {
+            assert!(git_cmd(&work).args(args).status().unwrap().success());
+        }
+        // Says that it ran, and connects to nothing.
+        let ssh = "sh -c 'echo user-ssh-ran >&2; exit 1' --";
+        let push = |args: &[&str], env: Option<&str>| {
+            let mut cmd = cplt_cmd();
+            cmd.args(["--no-validate", "--git-guard"])
+                .args(args)
+                .args(["exec", "--", "git", "push", "origin", "feat"])
+                .env_remove("GIT_SSH")
+                .env_remove("GIT_SSH_COMMAND")
+                .current_dir(&work);
+            if let Some(value) = env {
+                cmd.env("GIT_SSH_COMMAND", value);
+            }
+            let out = cmd.output().expect("cplt exec should run");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let pass = ["--pass-env", "GIT_SSH_COMMAND"];
+        let passed = push(&pass, Some(ssh));
+        assert!(passed.contains("user-ssh-ran"), "--pass-env: {passed}");
+        let dropped = push(&[], Some(ssh));
+        assert!(!dropped.contains("user-ssh-ran"), "no flag: {dropped}");
+
+        let config = ["config", "core.sshCommand", ssh];
+        assert!(git_cmd(&work).args(config).status().unwrap().success());
+        let from_config = push(&[], None);
+        assert!(from_config.contains("user-ssh-ran"), "{from_config}");
+    }
+
     /// GHSA-qcgr-j4mx-f92r: `cplt exec -- git push …` resolved argv[0] against
     /// the parent PATH and executed the real git, so the git guard never ran —
     /// while `cplt exec -c 'git push …'` was refused, because only the child's
