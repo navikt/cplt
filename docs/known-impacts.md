@@ -305,6 +305,13 @@ macOS only. With this key on:
 
 Recovery: `cplt config set sandbox.strict_macos_reads false`.
 
+## `push.followTags` does not push tags
+
+When the git guard limits pushing to branches, it adds `--no-follow-tags` to the
+pushes it allows, so tags stay behind even if your git config has
+`push.followTags=true`. The gate prints a line about it. Push tags outside the
+sandbox. See [git guard](git-guard.md).
+
 ## Branch tracking is silently dropped
 
 `.git/config` is write-denied on macOS (it is a `core.hooksPath` and

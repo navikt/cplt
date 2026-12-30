@@ -3454,7 +3454,12 @@ fn real_push_feature_branch_still_allowed() {
 #[test]
 fn real_push_limited_to_branches_leaves_tags_behind() {
     // Under the second policy nothing limits tags, so git does as configured.
-    for (policy, tag_pushed) in [(PROTECT, false), (FORCE_ONLY, true)] {
+    // `-u` takes the gate's other rewrite on macOS.
+    for (policy, flag, tag_pushed) in [
+        (PROTECT, "-v", false),
+        (PROTECT, "-u", false),
+        (FORCE_ONLY, "-v", true),
+    ] {
         let (_t, work, origin) = pushed_repo("main");
         assert!(git_ok(&work, &["tag", "-a", "v1", "-m", "v1"]));
         assert!(git_ok(&work, &["config", "push.followTags", "true"]));
@@ -3463,7 +3468,7 @@ fn real_push_limited_to_branches_leaves_tags_behind() {
             &launch_facts(&work),
             policy,
             &[],
-            &["-C", work.to_str().unwrap(), "push", "origin", "feat"],
+            &["-C", work.to_str().unwrap(), "push", flag, "origin", "feat"],
         );
         assert!(ok, "{policy:?}: {stderr}");
         assert!(remote_ref(&origin, "refs/heads/feat").is_some());

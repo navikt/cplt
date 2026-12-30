@@ -7828,7 +7828,8 @@ fn push_limited_to_branches(
 /// config. The flag overrides every config source, so nothing has to be read.
 fn push_without_tags(args: &[String]) -> Option<Vec<String>> {
     let i = cplt::gh_proxy::git_subcommand_index(args)?;
-    if args[i] != "push" {
+    // git opens the manual only for `--help` directly after the subcommand.
+    if args[i] != "push" || args.get(i + 1).is_some_and(|a| a == "--help") {
         return None;
     }
     let mut args = args.to_vec();
@@ -21946,6 +21947,35 @@ mod tests {
         }
         let err = validate_flags(&[sub], &project).unwrap_err().to_string();
         assert!(err.contains(&inner.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn tags_are_left_out_only_where_pushing_is_limited_to_branches() {
+        use config::EnforcementMode::{Audit, Block, Warn};
+        let rules =
+            parse_allow_push_rules(r#"[{"remote":"origin","branches":["agent/*"],"force":false}]"#);
+        assert_eq!(rules.len(), 1);
+        assert!(push_limited_to_branches(Block, true, true, &[]));
+        assert!(push_limited_to_branches(Block, true, false, &rules));
+        assert!(!push_limited_to_branches(Block, true, false, &[]));
+        assert!(!push_limited_to_branches(Block, false, true, &rules));
+        assert!(!push_limited_to_branches(Warn, true, true, &rules));
+        assert!(!push_limited_to_branches(Audit, true, true, &rules));
+
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            push_without_tags(&a(&["-C", "push", "push", "origin", "feat"])),
+            Some(a(&[
+                "-C",
+                "push",
+                "push",
+                "--no-follow-tags",
+                "origin",
+                "feat"
+            ]))
+        );
+        assert_eq!(push_without_tags(&a(&["push", "--help"])), None);
+        assert_eq!(push_without_tags(&a(&["fetch", "origin"])), None);
     }
 
     /// `git push -u` runs without the `-u` on macOS, so git has no denied
