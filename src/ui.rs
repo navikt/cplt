@@ -122,8 +122,16 @@ fn muted() -> bool {
     MUTE_WARN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Not `eprintln!`, which panics when nobody reads stderr any more: a warning
+/// after the session must not replace the exit code of the command.
 fn print_warn(msg: &str) {
-    eprintln!("{}[cplt]{} {msg}", color(YELLOW), color(RESET));
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}[cplt]{} {msg}",
+        color(YELLOW),
+        color(RESET)
+    );
 }
 
 pub fn error(msg: &str) {
