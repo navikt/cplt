@@ -6901,7 +6901,8 @@ mod tests {
     fn a_session_starts_with_a_licence_entry_for_apples_shims() {
         // A lookup in another process can drop the entry, so try three times,
         // each in a new process: a supervised process starts one session.
-        let renewed = (0..3).any(|_| {
+        let child = std::env::var_os("CPLT_SUPERVISOR_UNIT_TEST").is_some();
+        let renewed = (0..if child { 1 } else { 3 }).any(|_| {
             std::panic::catch_unwind(|| {
                 crate::supervisor::test_hooks::isolated(
                     "sandbox::tests::a_session_starts_with_a_licence_entry_for_apples_shims",
