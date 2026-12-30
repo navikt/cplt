@@ -1380,6 +1380,7 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             .unwrap_or_else(|| panic!("the session has a worktree root: {stdout}{stderr}"));
         let root = std::path::PathBuf::from(root);
         let project_home = project.join("g");
+        std::fs::create_dir(&project_home).unwrap();
         let deny = ["--deny-path", project_home.to_str().unwrap()];
         for (gradle_home, extra, warns) in [
             (home.join(".cache/gradle"), &[][..], true),
@@ -1391,6 +1392,9 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
             for args in [&launch[..], &["check"], &["doctor"]] {
                 let (stdout, stderr) = run(&gradle_home, extra, args);
                 let all = format!("{stdout}{stderr}");
+                if args == launch {
+                    assert!(stdout.contains("ROOT:"), "the session starts: {all}");
+                }
                 assert_eq!(
                     all.contains("GRADLE_USER_HOME uses"),
                     warns,
