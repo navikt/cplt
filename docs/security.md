@@ -96,7 +96,7 @@ Both bypasses are one-liners for a hostile agent. A shim would stop an agent tha
 
   On top of those overrides, git that cplt runs outside the sandbox may not start any other program, so nothing depends on the list of keys being complete. On macOS cplt sets `RLIMIT_NPROC` to 0 before git starts, which makes `fork` and `posix_spawn` fail. The kernel ignores that limit for root, so as root git runs under a `sandbox-exec` profile with `(deny process-fork)`. On Linux a seccomp filter refuses `clone` for a new process and `fork`, and sets `no_new_privs`. Threads still work on both. If the rule cannot be applied, git is not run, and the warning gives the reason. Root inside another macOS sandbox is one such case. The rule limits processes only: git keeps your file and network access, and it can still replace itself with another program (`exec`), which a wrapper such as the macOS `/usr/bin/git` needs.
 
-  Three calls may start programs. They are listed with the reason in `MAY_START_PROGRAMS` in `src/git.rs`, and a test fails when a call is missing from the list:
+  Three kinds of call may start programs. They are listed with the reason in `MAY_START_PROGRAMS` in `src/git.rs`. A test fails when a call to one of the unconfined helpers in `src/git.rs` is missing from the list, and a clippy lint covers git started without those helpers:
 
   - `git ls-remote`, which asks a remote for its default branch. Git speaks HTTPS through a separate program.
   - `git clone` of a github.com repository at your request, for the same reason.

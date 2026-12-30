@@ -3724,6 +3724,38 @@ fn warn_unlinked_child_repos(home_dir: &Path, project_dir: &Path, named_roots: &
     }
 }
 
+/// Why the launch uses the current directory as the project.
+fn no_project_root_warning(reason: Option<&str>) -> String {
+    match reason {
+        Some(r) if r.contains(cplt::git::NOT_RUN) => format!(
+            "git could not be run, so the repository was not checked. Using cwd (git: {})",
+            sanitize_terminal_text(r)
+        ),
+        Some(r) => format!(
+            "No git repo detected, using cwd (git: {})",
+            sanitize_terminal_text(r)
+        ),
+        None => "No git repo detected, using cwd".to_string(),
+    }
+}
+
+/// Without git, cplt does not know whether there is a committed `.cplt.toml`.
+fn repo_config_not_loaded_warning(e: &str) -> String {
+    let (what, whose) = if e.contains(cplt::git::NOT_RUN) {
+        (
+            "git could not be run, so the repository was not checked for a .cplt.toml",
+            "If there is one, its",
+        )
+    } else {
+        ("Failed to load .cplt.toml", "Its")
+    };
+    format!(
+        "{what}: {e}\n  \
+         {whose} [deny] section is NOT applied. Set \
+         sandbox.refuse_invalid_repo_config to refuse the launch instead."
+    )
+}
+
 /// Load config, merge CLI flags, resolve paths, detect agent, print info messages.
 fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContext> {
     // Canonicalize CLI paths for consistency with config path handling
@@ -3749,13 +3781,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
         None => match cplt::git::project_root(Path::new(".")) {
             Ok(root) => std::fs::canonicalize(&root).unwrap_or(root),
             Err(reason) => {
-                ui::warn(&match reason {
-                    Some(r) => format!(
-                        "No git repo detected, using cwd (git: {})",
-                        sanitize_terminal_text(&r)
-                    ),
-                    None => "No git repo detected, using cwd".to_string(),
-                });
+                ui::warn(&no_project_root_warning(reason.as_deref()));
                 std::env::current_dir()
                     .and_then(std::fs::canonicalize)
                     .map_err(|e| anyhow::anyhow!("Cannot resolve cwd: {e}"))?
@@ -4309,11 +4335,7 @@ fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContex
             ));
         }
         Err(e) => {
-            ui::warn(&format!(
-                "Failed to load .cplt.toml: {e}\n  \
-                 Its [deny] section is NOT applied. Set \
-                 sandbox.refuse_invalid_repo_config to refuse the launch instead."
-            ));
+            ui::warn(&repo_config_not_loaded_warning(&e));
         }
     }
 
@@ -18256,6 +18278,26 @@ mod pnpm_doctor_tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test code: no unsandboxed parent to protect (#239)
 mod tests {
+    /// A git that did not run says nothing about whether there is a repository.
+    #[test]
+    fn a_git_that_did_not_run_is_not_reported_as_no_repository() {
+        use super::{no_project_root_warning, repo_config_not_loaded_warning};
+        let not_run = format!("{}: some reason", cplt::git::NOT_RUN);
+        for text in [
+            no_project_root_warning(Some(&not_run)),
+            repo_config_not_loaded_warning(&not_run),
+        ] {
+            assert!(
+                text.starts_with("git could not be run, so the repository was not checked"),
+                "{text}"
+            );
+            assert!(text.contains("some reason"), "{text}");
+        }
+        let other = "fatal: not a git repository";
+        assert!(no_project_root_warning(Some(other)).starts_with("No git repo detected"));
+        assert!(repo_config_not_loaded_warning(other).starts_with("Failed to load .cplt.toml"));
+    }
+
     #[test]
     fn prompt_forced_shows_the_table_unless_yes() {
         assert!(super::prompt_forced(false, true));

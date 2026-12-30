@@ -8520,8 +8520,9 @@ fn ls_remote_default_branch(
 
 /// The `ls-remote` for [`ls_remote_default_branch`]. One of the two
 /// parent-side gits that allow a transport (the other is the clone fallback
-/// in main.rs), and like it, it pins `PATH` to the trusted bin dirs: no `git-remote-<helper>` or other helper resolves from an
-/// agent-writable directory. git's own `git-remote-https` is in its exec path.
+/// in main.rs), and like it, it pins `PATH` to the trusted bin dirs: no
+/// `git-remote-<helper>` or other helper resolves from an agent-writable
+/// directory. git's own `git-remote-https` is in its exec path.
 fn ls_remote_command(url: &str, protocols: &str) -> Option<std::process::Command> {
     let mut cmd = crate::git::unconfined_command(
         Path::new("/"),

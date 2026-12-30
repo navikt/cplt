@@ -6893,6 +6893,68 @@ mod tests {
         );
     }
 
+    /// The entry is there before the session starts, also for a HOME that no
+    /// earlier lookup in the launch wrote it for. Reads Apple's cache file and
+    /// runs no shim, so a failure starts no `xcodebuild` in the sandbox.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_session_starts_with_a_licence_entry_for_apples_shims() {
+        crate::supervisor::test_hooks::isolated(
+            "sandbox::tests::a_session_starts_with_a_licence_entry_for_apples_shims",
+            || {
+                let dir = std::process::Command::new("/usr/bin/xcode-select")
+                    .arg("-p")
+                    .output();
+                let dir = String::from_utf8(dir.unwrap().stdout).unwrap();
+                if !Path::new(dir.trim()).join("usr/bin/xcodebuild").exists() {
+                    eprintln!("needs a full Xcode: the command line tools keep no such entry");
+                    return;
+                }
+                let cache = Path::new(&profile::darwin_user_dirs().unwrap()[0]).join("xcrun_db");
+                // SAFETY: `isolated` runs this test alone in its own process.
+                for (k, _) in std::env::vars_os() {
+                    if k.to_string_lossy().starts_with("XDG_") {
+                        unsafe { std::env::remove_var(k) };
+                    }
+                }
+                // Looked up now, so that only the renewal sees the new HOME.
+                assert_ne!(crate::git::trusted_git(), Some(Path::new("/usr/bin/git")));
+                let project = tempfile::tempdir().unwrap();
+                // A lookup in another process can drop the entry: try three HOMEs.
+                let renewed = (0..3).any(|_| {
+                    let home = tempfile::tempdir().unwrap();
+                    unsafe { std::env::set_var("HOME", home.path()) };
+                    let mut config = test_config(home.path(), &[]);
+                    config.project_dir = project.path();
+                    let sandbox = prepare(&config).unwrap();
+                    let found = std::cell::Cell::new(false);
+                    let entry = format!("|{}|", home.path().display());
+                    let code = exec_sandboxed(
+                        &sandbox,
+                        Path::new("/usr/bin/true"),
+                        &[],
+                        project.path(),
+                        &[],
+                        &[],
+                        false,
+                        &[],
+                        &[],
+                        &crate::config::GhGuardPolicy::default(),
+                        &crate::config::GitGuardPolicy::default(),
+                        true,
+                        &|| {
+                            let db = std::fs::read(&cache).unwrap_or_default();
+                            found.set(String::from_utf8_lossy(&db).contains(&entry));
+                        },
+                    );
+                    assert_eq!(code, 0);
+                    found.get()
+                });
+                assert!(renewed, "no licence entry for the session's HOME");
+            },
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn keychain_probe_gets_only_the_helper_env() {

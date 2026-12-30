@@ -375,9 +375,10 @@ fn past_xcrun_shim(git: PathBuf) -> PathBuf {
         .unwrap_or(git)
 }
 
-/// Renew the lookup entry that Apple's shims in `/usr/bin` (git, python3, ...)
-/// need: a session that uses one without a valid entry starts `xcodebuild`,
-/// which cannot run in the sandbox, and the shim exits 71.
+/// Renew the per-HOME licence entry that Apple's shims in `/usr/bin` (git,
+/// python3, ...) share: a session that uses one without a valid entry starts
+/// `xcodebuild`, which cannot run in the sandbox, and the shim exits 71. The
+/// entries for the tools themselves are per tool; this renews only git's.
 ///
 /// Call it right before the session starts. cplt runs git past the shim, so
 /// [`past_xcrun_shim`] is otherwise the only thing that writes the entry, early
@@ -389,16 +390,12 @@ pub(crate) fn renew_shim_lookup() {
     }
 }
 
-/// The path a system tool prints, or `None` when it fails.
+/// The path a system tool prints, or `None` when it fails or hangs.
 #[cfg(target_os = "macos")]
 fn printed_path(tool: &str, args: &[&str]) -> Option<PathBuf> {
-    let out = crate::clean_env::helper_command(tool)
-        .args(args)
-        .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = crate::clean_env::helper_command(tool);
+    cmd.args(args).env("PATH", "/usr/bin:/bin");
+    let out = output_bounded(cmd, GIT_TIMEOUT).ok()?;
     out.status
         .success()
         .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
@@ -1224,8 +1221,12 @@ pub fn confine(cmd: Command) -> std::io::Result<Command> {
     confine_here(cmd).map_err(cannot_confine)
 }
 
+/// Starts the error of a git that [`confine`] refused, so that a caller holding
+/// only the text does not report "not a repository".
+pub const NOT_RUN: &str = "cannot stop git from starting other programs, so it was not run";
+
 fn cannot_confine(why: impl std::fmt::Display) -> std::io::Error {
-    let e = format!("cannot stop git from starting other programs, so it was not run: {why}");
+    let e = format!("{NOT_RUN}: {why}");
     // Many callers only see "no answer", so say why here, once.
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::ui::warn(&e));
@@ -1859,7 +1860,7 @@ pub(crate) mod tests {
             };
             assert!(e.to_string().contains(why), "{e}");
             let e = project_root(repo).unwrap_err().unwrap();
-            assert!(e.contains(why), "{e}");
+            assert!(e.contains(why) && e.contains(NOT_RUN), "{e}");
             let e = content_filter_probe(repo).unwrap_err();
             assert!(e.to_string().contains(why), "{e}");
             let e = filter_names_for(&git_with_a_child(repo), 0).unwrap_err();
@@ -1913,6 +1914,14 @@ pub(crate) mod tests {
         assert_eq!(content_filter_probe(dir.path()).unwrap(), None);
         assert!(repo_defines_content_filter(dir.path()));
         assert!(command(dir.path(), &["status"]).is_none());
+    }
+
+    /// It runs right before the session, so a hung tool must not stop the launch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn printed_path_gives_up_on_a_hung_tool() {
+        // `sleep` exits 0 after 8 s, which would be a (empty) path.
+        assert_eq!(printed_path("/bin/sleep", &["8"]), None);
     }
 
     /// `output_bounded` kills and reaps a child that outlives the deadline.

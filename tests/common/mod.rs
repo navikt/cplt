@@ -546,8 +546,8 @@ pub fn make_config_home(label: &str) -> tempfile::TempDir {
     home
 }
 
-/// Write the lookup entry that Apple's `/usr/bin` shims (git, python3, ...)
-/// need for `home`, one HOME at a time.
+/// Write the licence entry that Apple's `/usr/bin` shims (git, python3, ...)
+/// share for `home`, one HOME at a time.
 ///
 /// With a full Xcode the entry is per HOME, but all HOMEs share one cache
 /// file. A shim that misses its entry reads the file, runs `xcodebuild`, and

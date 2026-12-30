@@ -2035,11 +2035,12 @@ fn try_git_dir_of_with(
         None => unresolved_dot_git(dir).map_or(Ok(None), Err),
     };
     let Some(cmd) = cmd else {
-        // No trusted git on this machine, or one that could not be confined. Before this fallback existed, that
-        // returned `None` and every gitdir-derived deny for a worktree, bare,
-        // or separate-gitdir repo silently vanished — the fail-open the doc
-        // comment above warns about, now reachable on an ordinary machine
-        // whose git simply lives outside the trusted directories.
+        // No trusted git on this machine, or one that could not be confined.
+        // Before this fallback existed, that returned `None` and every
+        // gitdir-derived deny for a worktree, bare, or separate-gitdir repo
+        // silently vanished — the fail-open the doc comment above warns about,
+        // now reachable on an ordinary machine whose git simply lives outside
+        // the trusted directories.
         //
         // Reading `<dir>/.git` and bare-repo metadata via `lstat` / `O_NONBLOCK`
         // recovers all layouts without running anything and is not a
