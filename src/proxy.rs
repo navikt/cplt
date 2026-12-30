@@ -2837,12 +2837,16 @@ fn isatap_v4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
 /// skip byte 8. [`embedded_v4`] reads the /96 layout.
 ///
 /// The address does not say which layout its network uses, so any private
-/// reading counts. A reading in `0/8` or `240/4` does not: no translator sends
-/// there, and it is what the zero and checksum-neutral prefix bits of a /96
-/// address look like (RFC 8215 §6).
+/// reading counts, with two exceptions that keep /96 prefixes working:
+/// - Bytes 8 to 11 all zero is a zero-filled /96, whatever its subnet bits. A
+///   shorter layout has that only for `x.y.0.0`, and with the zero suffix RFC
+///   6052 asks for, the /96 reading `0.0.0.0` still refuses it.
+/// - A reading in `0/8` or `240/4`: no translator sends there, and it is what
+///   checksum-neutral prefix bits look like (RFC 8215 §6).
 fn local_nat64_hides_private_v4(v6: &std::net::Ipv6Addr) -> bool {
     let o = v6.octets();
     v6.segments()[..3] == [0x64, 0xff9b, 1]
+        && o[8..12] != [0; 4]
         && [
             [o[6], o[7], o[9], o[10]],
             [o[7], o[9], o[10], o[11]],
@@ -3819,6 +3823,9 @@ pub(crate) mod tests {
             "64:ff9b:1:a9:fe:a9fe:808:808",   // /56 -> 169.254.169.254
             "64:ff9b:1:0:a:0:108:808",        // /64 -> 10.0.0.1
             "64:ff9b:1:0:c0:a801:508:808",    // /64 -> 192.168.1.5
+            "64:ff9b:1:a::10.0.0.1",          // zero-filled /96
+            "64:ff9b:1:a00::10.0.0.1",
+            "64:ff9b:1:a01::", // /48 -> 10.1.0.0, zero suffix
         ] {
             assert!(is_private_ip(&ip.parse().unwrap()), "{ip} must be private");
         }
@@ -3838,6 +3845,8 @@ pub(crate) mod tests {
             // Local-use NAT64 /96 prefixes: the plain one and the
             // checksum-neutral ones listed in RFC 8215 section 6.
             "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:a::8.8.8.8", // subnet bits that look like 10.x
+            "64:ff9b:1:a00::8.8.8.8",
             "64:ff9b:1:fffe::8.8.8.8",
             "64:ff9b:1:fffd:1::8.8.8.8",
             "64:ff9b:1:fffc:2::8.8.8.8",

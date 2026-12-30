@@ -284,7 +284,8 @@ RFC 1918 — see `is_private_ip` for the authority:
   site-local `fec0::/10`, multicast `ff00::/8`, and v4-mapped, v4-compatible,
   v4-translated (`::ffff:0:a.b.c.d`), NAT64, 6to4, ISATAP and Teredo forms that
   carry a private IPv4 address. In the local-use NAT64 prefix `64:ff9b:1::/48`
-  every RFC 6052 layout is checked, and one private reading is enough to refuse
+  the /48, /56, /64 and /96 layouts of RFC 6052 are checked, and one private
+  reading is enough to refuse. When bits 64 to 95 are zero, only /96 is read
 
 `proxy.allow_private_domains` waives that check for names you trust. Suffix
 matching, like every other list: `nav.cloud.nais.io` covers every subdomain, but
