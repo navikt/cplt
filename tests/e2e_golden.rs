@@ -1782,10 +1782,10 @@ fn golden_session_end_names_a_changed_file_behind_a_configured_hook() {
     );
 }
 
-/// A warning after the session that nobody can read leaves the exit code of
-/// the command alone.
+/// Messages at launch and after the session that nobody can read leave the
+/// exit code of the command alone.
 #[test]
-fn golden_session_end_warning_without_a_reader_keeps_the_exit_code() {
+fn golden_messages_without_a_reader_keep_the_exit_code() {
     require_launch!();
     let home_dir = make_config_home("golden-no-reader");
     let repo = temp_repo("navikt/spleis");
