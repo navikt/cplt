@@ -192,12 +192,12 @@ pub fn build_sandbox_env(
                 env.remove.push(key.clone());
             }
         }
-        // cplt adds its flags to this one below, and a set value replaces the
+        // cplt adds its flags to these below, and a set value replaces the
         // inherited one.
         env.vars.extend(
             parent_env
                 .iter()
-                .find(|(k, _)| k == "JAVA_TOOL_OPTIONS")
+                .filter(|(k, _)| k == "JAVA_TOOL_OPTIONS" || k == "GRADLE_OPTS")
                 .cloned(),
         );
     } else {
