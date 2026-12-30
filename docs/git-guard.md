@@ -220,9 +220,16 @@ A wrapper script lives in the sandbox's scratch directory, which is prepended to
 cplt git-gate --real-git /usr/bin/git --mode=block --prevent-push=true --prevent-force-push=true --protect-default-branch-only=false -- push origin feature/x
 ```
 
-If the gate allows the command, the wrapper `exec`s the real `git` and the agent
-sees no difference. If the gate blocks it, the wrapper prints an error and exits
-non-zero.
+If the gate allows the command, the wrapper `exec`s the real `git`, with the
+changes to `git push` described below. If the gate blocks it, the wrapper prints
+an error and exits non-zero.
+
+When pushing is limited to branches (`protect_default_branch_only` or
+`allow_push`), the gate adds `--no-follow-tags` to every push it allows. The git
+setting `push.followTags` would otherwise push annotated tags along with the
+branch. If the setting is on, the gate says that the tags were left out. Your git
+config is not changed. Push tags outside the sandbox. In `warn` and `audit` mode
+nothing is added.
 
 On macOS the gate runs `git push -u` without `-u`, because the sandbox denies
 the `.git/config` write the flag asks for. It runs this push as a child instead

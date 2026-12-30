@@ -3449,6 +3449,37 @@ fn real_push_feature_branch_still_allowed() {
     assert!(remote_ref(&origin, "refs/heads/feat").is_some());
 }
 
+/// `push.followTags` does what the refused `--follow-tags` does, so a push
+/// limited to branches runs without it.
+#[test]
+fn real_push_limited_to_branches_leaves_tags_behind() {
+    // Under the second policy nothing limits tags, so git does as configured.
+    for (policy, tag_pushed) in [(PROTECT, false), (FORCE_ONLY, true)] {
+        let (_t, work, origin) = pushed_repo("main");
+        assert!(git_ok(&work, &["tag", "-a", "v1", "-m", "v1"]));
+        assert!(git_ok(&work, &["config", "push.followTags", "true"]));
+        let (stderr, ok) = real_push_gate(
+            &work,
+            &launch_facts(&work),
+            policy,
+            &[],
+            &["-C", work.to_str().unwrap(), "push", "origin", "feat"],
+        );
+        assert!(ok, "{policy:?}: {stderr}");
+        assert!(remote_ref(&origin, "refs/heads/feat").is_some());
+        assert_eq!(
+            remote_ref(&origin, "refs/tags/v1").is_some(),
+            tag_pushed,
+            "{policy:?}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("push.followTags is on"),
+            !tag_pushed,
+            "{policy:?}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn real_push_upstream_mode_cannot_reach_default_branch() {
     let (_t, work, origin) = pushed_repo("main");

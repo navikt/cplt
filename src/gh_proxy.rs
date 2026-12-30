@@ -6976,6 +6976,21 @@ fn is_unconstrainable_push_flag(arg: &str) -> bool {
     )
 }
 
+/// Whether this is a `git push` in a repository where `push.followTags` is on.
+/// For the notice only: the gate turns it off without asking.
+#[must_use]
+pub fn push_follows_tags(args: &[&str], real_git: &Path) -> bool {
+    git_subcommand_index(args).is_some_and(|i| {
+        args[i] == "push"
+            && run_git(
+                real_git,
+                &repo_target_args(&args[..i]),
+                &["config", "--bool", "--get", "push.followTags"],
+            )
+            .is_some_and(|o| o.stdout.starts_with(b"true"))
+    })
+}
+
 /// Whether a `git push` would also push submodules. The last
 /// `--[no-]recurse-submodules` wins; without one, either `push.recurseSubmodules`
 /// or `submodule.recurse` being on counts (git lets the later one win, so the
