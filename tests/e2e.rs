@@ -1291,6 +1291,119 @@ print("LEAK" if b"canary-" + b"7f3e" in raw else "clean")
         }
     }
 
+    /// Launch, `check` and `doctor` name a Gradle user home the session can
+    /// write, also under `--quiet`, and the launch goes on.
+    #[test]
+    fn e2e_gradle_home_in_a_writable_folder_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (project, repo) = (base.join("project"), base.join("repo"));
+        let granted = base.join("granted");
+        for d in [&project, &repo, &granted] {
+            std::fs::create_dir(d).unwrap();
+        }
+        git_ok(&project, &["init", "-q"]);
+        git_ok(&repo, &["init", "-q"]);
+        let run = |gradle_home: Option<&std::path::Path>, args: &[&str]| {
+            let mut cmd = cplt_cmd();
+            cmd.env_remove("GRADLE_USER_HOME");
+            if let Some(g) = gradle_home {
+                cmd.env("GRADLE_USER_HOME", g);
+            }
+            cmd.args(["--yes", "--quiet", "--agent", "shell", "--repo-dir"])
+                .arg(&repo)
+                .arg("--allow-write")
+                .arg(&granted)
+                .args(args)
+                .current_dir(&project);
+            let out = cmd.output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let launch = ["--no-validate", "--", "-c", "echo STARTED"];
+        for (home, args) in [
+            (project.join("g"), &launch[..]),
+            (repo.join("g"), &launch[..]),
+            (granted.join("g"), &launch[..]),
+            (project.join("g"), &["doctor"][..]),
+            (repo.join("g"), &["doctor"][..]),
+            (granted.join("g"), &["doctor"][..]),
+            (project.join("g"), &["check"][..]),
+        ] {
+            let (stdout, stderr) = run(Some(&home), args);
+            let all = format!("{stdout}{stderr}");
+            let line = "GRADLE_USER_HOME uses";
+            assert_eq!(all.matches(line).count(), 1, "{args:?} {home:?}: {all}");
+            if args == launch {
+                assert!(stdout.contains("STARTED"), "the session starts: {all}");
+            }
+        }
+        for home in [None, Some(base.join("outside"))] {
+            let (stdout, stderr) = run(home.as_deref(), &launch);
+            assert!(stdout.contains("STARTED"), "{home:?}: {stderr}");
+            assert!(!stderr.contains("GRADLE_USER_HOME"), "{home:?}: {stderr}");
+        }
+    }
+
+    /// Launch, `check` and `doctor` agree on the folders that are writable
+    /// without a grant, `~/.cache` and the managed worktree root, and on a deny.
+    #[test]
+    fn e2e_gradle_home_warning_agrees_across_commands() {
+        let home = home_temp_dir("gradle-home");
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(home.join(".cache")).unwrap();
+        git_ok(&project, &["init", "-q"]);
+        let config = home.join("cplt.toml");
+        std::fs::write(&config, "[sandbox]\nallow_git_worktrees = true\n").unwrap();
+        let run = |gradle_home: &std::path::Path, extra: &[&str], args: &[&str]| {
+            let out = cplt_cmd()
+                .env("HOME", &home)
+                .env("CPLT_CONFIG", &config)
+                .env("GRADLE_USER_HOME", gradle_home)
+                .args(["--yes", "--quiet", "--agent", "shell"])
+                .args(extra)
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let launch = ["--no-validate", "--", "-c", "echo ROOT:$CPLT_WORKTREE_ROOT"];
+        let (stdout, stderr) = run(&home.join("outside"), &[], &launch);
+        let root = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("ROOT:"))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| panic!("the session has a worktree root: {stdout}{stderr}"));
+        let root = std::path::PathBuf::from(root);
+        let project_home = project.join("g");
+        std::fs::create_dir(&project_home).unwrap();
+        let deny = ["--deny-path", project_home.to_str().unwrap()];
+        for (gradle_home, extra, warns) in [
+            (home.join(".cache/gradle"), &[][..], true),
+            (root.join("g"), &[][..], true),
+            (project_home.clone(), &[][..], true),
+            (project_home.clone(), &deny[..], false),
+            (home.join("outside"), &[][..], false),
+        ] {
+            for args in [&launch[..], &["check"], &["doctor"]] {
+                let (stdout, stderr) = run(&gradle_home, extra, args);
+                let all = format!("{stdout}{stderr}");
+                if args == launch {
+                    assert!(stdout.contains("ROOT:"), "the session starts: {all}");
+                }
+                assert_eq!(
+                    all.contains("GRADLE_USER_HOME uses"),
+                    warns,
+                    "{args:?} {extra:?} {gradle_home:?}: {all}"
+                );
+            }
+        }
+    }
+
     /// #604: an allowlist that blocks the agent's hosts failed `cplt check`
     /// while doctor said "No problems found".
     #[test]

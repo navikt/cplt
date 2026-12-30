@@ -102,8 +102,32 @@ your own value.
 **Set `GRADLE_USER_HOME` to an absolute path.** cplt resolves a relative value,
 such as `.gradle`, from the directory you start it in, while Gradle resolves it
 from the directory Gradle runs in. When the two differ, the settings above apply
-to the wrong directory. Keep it outside the project, because the agent can write
-to everything in there.
+to the wrong directory. Keep it out of folders the agent can write to. cplt warns
+at launch, and in `cplt check` and `cplt doctor`, when it is in the project, a
+named repository, the managed worktree root, an `allow.write` folder or a home
+folder that is writable by default, such as `~/.cache`. The session still starts.
+There is no warning when `deny.paths` covers the folder.
+
+The simplest fix is to unset it. Gradle then uses `~/.gradle`, where the agent can
+write only the cache and download folders. If you need another location, create
+the folders below first, then give read access to the whole folder and write
+access only to them:
+
+```toml
+[allow]
+read = ["~/gradle-home"]
+write = [
+  "~/gradle-home/caches",
+  "~/gradle-home/wrapper",
+  "~/gradle-home/native",
+  "~/gradle-home/.tmp",
+  "~/gradle-home/notifications",
+  "~/gradle-home/workers",
+]
+```
+
+The agent can then read `gradle.properties` in that folder too. Add it to
+`deny.paths` if it holds credentials.
 
 **A daemon already running outside cplt:** with `allow_localhost_any` on,
 builds outside cplt are not fully kept apart from the sandbox. When cplt finds
