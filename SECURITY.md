@@ -1691,9 +1691,11 @@ Step 5 is the critical one. We connect to the `SocketAddr` from step 3 rather th
 | `::A.B.C.D` (private v4) | RFC 4291 | IPv4-compatible IPv6 |
 | `64:ff9b::/96`, `64:ff9b:1::/48` (private v4) | RFC 6052, RFC 8215 | NAT64 |
 | `2002::/16` (private v4) | RFC 3056 | 6to4 |
+| `::ffff:0:A.B.C.D` (private v4) | RFC 2765 | IPv4-translated IPv6 (SIIT) |
+| any prefix, then `0000:5efe:A.B.C.D`, or `0100`, `0200` or `0300` in place of `0000` (private v4) | RFC 5214 | ISATAP |
 | `2001::/32` (private server or client v4) | RFC 4380 | Teredo |
 
-IPv6 forms that carry an IPv4 address are classified by that address, so a transition form of a public address stays allowed.
+IPv6 forms that carry an IPv4 address are classified by that address, so a transition form of a public address stays allowed. An address in `64:ff9b:1::/48` does not say which RFC 6052 layout its network uses, so it is read as /48, /56, /64 and /96, and one private reading is enough to refuse it. When bits 64 to 95 are all zero, it is read only as /96, so a zero-filled /96 such as `64:ff9b:1:a::/96` works whatever its subnet bits are. Two limits remain. A /96 with other bits set there can have a public address refused when those bits read as a private IPv4 address; `proxy.allow_private_domains` waives the check for a name, but not for an IP literal or for the remote MCP servers cplt connects to itself. And a private `x.y.0.0` in the /48 layout, or `x.0.0.0` in the /56 layout, is not recognised when the last 32 bits hold a public address instead of the zeros RFC 6052 asks for.
 
 #### Proxy-forced mode (#53)
 
